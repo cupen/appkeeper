@@ -170,7 +170,7 @@ fn setup_workspace(tag: &str) -> Result<Workspace> {
     )?;
     std::fs::write(
         root.join("app-beta/appkeeper.toml"),
-        "[app]\ndescription = \"beta app\"\nrestart = \"always\"\n\n[program.job]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+        "[app]\ndesc = \"beta app\"\nrestart = \"always\"\n\n[program.job]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
     link_registration(
         &root.join("app-alpha/appkeeper.toml"),
@@ -743,7 +743,7 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "offline-demo",
             "--apply",
         ],
@@ -794,7 +794,7 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "env-bad",
             "--env",
             "NOEQUALS",
@@ -815,7 +815,7 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "env-bad",
             "--env",
             "NOEQUALS",
@@ -836,7 +836,7 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "env-bad",
             "--env",
             "=v",
@@ -1080,14 +1080,14 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("the retired start forms are no longer listed: {combined:?}"),
     )?;
     // `run --app <x>` is intercepted pre-clap with exit 2: `--app` was
-    // removed, and the hint names its successor `--name`.
+    // removed, and the hint names its successor `--id`.
     let (ok, code, combined) = cli_try_raw(bin, &["run", "--app", "x"])?;
     expect(
         !ok && code == 2,
         &format!("`run --app x` is rejected with exit 2, got {code}: {combined:?}"),
     )?;
     expect(
-        combined.contains("--app") && combined.contains("--name"),
+        combined.contains("--app") && combined.contains("--id"),
         &format!("the rejection names the removed flag and its successor: {combined:?}"),
     )?;
     // A client form is not intercepted: with the daemon still down it reports
@@ -1927,7 +1927,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     // `ps` DESCRIPTION assertion has a registry value to read).
     std::fs::write(
         ws.root.join("app-beta/appkeeper.toml"),
-        "[app]\ndescription = \"beta app\"\nrestart = \"always\"\n\n[program.job]\ncommand = \"sleep 300000\"\nstartsecs = 0.2\n",
+        "[app]\ndesc = \"beta app\"\nrestart = \"always\"\n\n[program.job]\ncommand = \"sleep 300000\"\nstartsecs = 0.2\n",
     )?;
     let job_pid = pid_of(ws, "job")?.expect("job running");
     std::thread::sleep(Duration::from_secs(2));
@@ -2017,7 +2017,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     let out = cli(
         bin,
         ws,
-        &["compose", gamma.to_str().unwrap(), "--name", "gamma"],
+        &["compose", gamma.to_str().unwrap(), "--id", "gamma"],
     )?;
     expect(
         out.contains("registration is pending"),
@@ -2130,7 +2130,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "abc",
             "--args",
             "100000",
@@ -2191,8 +2191,11 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("work_dir in the file is absolute: {wd:?}"),
     )?;
     // Round-trip through config load: the generated file must validate and
-    // the command must have been written as an absolute path.
-    let generated = cli(bin, ws, &["validate", &abc_file.to_string_lossy()])?;
+    // the command must have been written as an absolute path. Validate the
+    // whole registry: the single-path form derives the app name from the
+    // parent directory, so it cannot address a record stored directly in
+    // `app_dir` (a scaffolded `apps/abc.toml` declares `id = "abc"`).
+    let generated = cli(bin, ws, &["validate"])?;
     expect(
         generated.contains("abc") && generated.contains("program(s)"),
         "generated config passes validate",
@@ -2225,7 +2228,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "abc",
             "--args",
             "100000",
@@ -2246,7 +2249,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "abc",
             "--args",
             "200000",
@@ -2262,7 +2265,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "fox",
             "--args",
             "100000",
@@ -2293,7 +2296,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "delta",
             "--apply",
         ],
@@ -2325,13 +2328,13 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     cli(bin, ws, &["config", "--reload"])?;
     wait_pending_empty(ws)?;
 
-    step("G6. `--name all` is rejected (reserved apply-all keyword)");
+    step("G6. `--id all` is rejected (reserved apply-all keyword)");
     let (ok, _code, combined) = cli_try(
         bin,
         ws,
-        &["compose", sleep.to_str().unwrap(), "--name", "all"],
+        &["compose", sleep.to_str().unwrap(), "--id", "all"],
     )?;
-    expect(!ok, "compose --name all fails")?;
+    expect(!ok, "compose --id all fails")?;
     expect(
         combined.contains("reserved"),
         "error explains the reserved word",
@@ -2903,7 +2906,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     )?;
     wait_running(ws, "web")?;
     // The removed fan-out flag is rejected before clap (exit 2), for all
-    // three verbs; `--name` belongs to `run` and is unknown here.
+    // three verbs; `--id` belongs to `run` and is unknown here.
     for verb in ["start", "stop", "restart"] {
         let (ok, code, combined) = cli_try(bin, ws, &[verb, "--app", "alpha"])?;
         expect(
@@ -2969,11 +2972,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     step("R3. run ad-hoc cold registration + `--cmd`/`--` equivalence + default refusal");
     let sleep = find_sleep()?;
     let sleep_s = sleep.to_string_lossy().replace('\\', "/");
-    let out = cli(
-        bin,
-        ws,
-        &["run", "--", &sleep_s, "123", "--name", "adhoc-a"],
-    )?;
+    let out = cli(bin, ws, &["run", "--", &sleep_s, "123", "--id", "adhoc-a"])?;
     expect(
         out.contains("started") && out.contains("config:") && out.contains("pid:"),
         &format!("run -- registers and reports {{program, config, pid}}: {out:?}"),
@@ -2993,13 +2992,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     let out = cli(
         bin,
         ws,
-        &[
-            "run",
-            "--cmd",
-            &format!("{sleep_s} 123"),
-            "--name",
-            "adhoc-b",
-        ],
+        &["run", "--cmd", &format!("{sleep_s} 123"), "--id", "adhoc-b"],
     )?;
     expect(
         out.contains("started"),
@@ -3024,11 +3017,11 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     let attempts: Vec<(&str, Vec<&str>)> = vec![
         (
             "changed args",
-            vec!["run", "--", &sleep_s, "456", "--name", "adhoc-a"],
+            vec!["run", "--", &sleep_s, "456", "--id", "adhoc-a"],
         ),
         (
             "identical args",
-            vec!["run", "--", &sleep_s, "123", "--name", "adhoc-a"],
+            vec!["run", "--", &sleep_s, "123", "--id", "adhoc-a"],
         ),
         (
             "--restart=no",
@@ -3037,14 +3030,14 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
                 "--",
                 &sleep_s,
                 "456",
-                "--name",
+                "--id",
                 "adhoc-a",
                 "--restart=no",
             ],
         ),
         (
             "--cmd form",
-            vec!["run", "--cmd", &changed_cmd, "--name", "adhoc-a"],
+            vec!["run", "--cmd", &changed_cmd, "--id", "adhoc-a"],
         ),
     ];
     for (label, args) in attempts {
@@ -3111,7 +3104,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
             "--",
             &sleep_s,
             "789",
-            "--name",
+            "--id",
             "adhoc-quiet",
             "--restart=no",
         ],
@@ -3132,7 +3125,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     let (ok, code, combined) = cli_try(
         bin,
         ws,
-        &["run", "--", &sleep_s, "789", "--name", "adhoc-quiet"],
+        &["run", "--", &sleep_s, "789", "--id", "adhoc-quiet"],
     )?;
     expect(
         !ok && code != 0,
@@ -3155,8 +3148,8 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
         "the refused re-run left no placeholder",
     )?;
     // Reserved `all` is refused.
-    let (ok, _code, combined) = cli_try(bin, ws, &["run", "--", &sleep_s, "--name", "all"])?;
-    expect(!ok, "run --name all is rejected")?;
+    let (ok, _code, combined) = cli_try(bin, ws, &["run", "--", &sleep_s, "--id", "all"])?;
+    expect(!ok, "run --id all is rejected")?;
     expect(
         combined.contains("reserved"),
         "the reserved-word error explains",
@@ -3183,7 +3176,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
             "run",
             "--cmd",
             &format!("{sleep_s} 999"),
-            "--name",
+            "--id",
             "adhoc-us",
             "--restart=unless-stopped",
         ],
@@ -3311,7 +3304,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
         cli(
             bin,
             ws,
-            &["compose", echo_file.to_str().unwrap(), "--name", "echo"],
+            &["compose", echo_file.to_str().unwrap(), "--id", "echo"],
         )?;
         cli(bin, ws, &["apply", "echo/all"])?;
         wait_running(ws, "echo-a")?;
@@ -3544,8 +3537,8 @@ fn runfirst_offline(bin: &Path, ws: &Workspace) -> Result<()> {
     let cmd_form = format!("{sleep_s} 1");
     let forms: [&[&str]; 4] = [
         &["start", "web"],
-        &["run", "--", &sleep_s, "--name", "cold"],
-        &["run", "--cmd", &cmd_form, "--name", "cold2"],
+        &["run", "--", &sleep_s, "--id", "cold"],
+        &["run", "--cmd", &cmd_form, "--id", "cold2"],
         &["start", "ghost"],
     ];
     for args in forms {
@@ -3579,7 +3572,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     // -- 8.1: start <app> / ad-hoc run -- / --json / blocking ----------------
 
     step("RDF1. ad-hoc `run --` registers and returns {program, config, pid}");
-    let out = cli(bin, ws, &["run", "--", &sleep_s, "300", "--name", "web"])?;
+    let out = cli(bin, ws, &["run", "--", &sleep_s, "300", "--id", "web"])?;
     expect(
         out.contains("web") && out.contains(&apps_web_seg()) && out.contains("pid:"),
         &format!("run -- reports program/config/pid: {out:?}"),
@@ -3637,7 +3630,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let out = cli(
         bin,
         ws,
-        &["run", "--json", "--", &sleep_s, "301", "--name", "json-web"],
+        &["run", "--json", "--", &sleep_s, "301", "--id", "json-web"],
     )?;
     let v: serde_json::Value = serde_json::from_str(out.trim()).context("adhoc --json parses")?;
     expect(
@@ -3659,7 +3652,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         &[
             "compose",
             ws.root.join("fan-app").to_str().unwrap(),
-            "--name",
+            "--id",
             "fan",
         ],
     )?;
@@ -3716,7 +3709,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         &[
             "compose",
             ws.root.join("mixed-app").to_str().unwrap(),
-            "--name",
+            "--id",
             "mixed",
         ],
     )?;
@@ -3748,7 +3741,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         &[
             "compose",
             ws.root.join("slow-app").to_str().unwrap(),
-            "--name",
+            "--id",
             "slow",
         ],
     )?;
@@ -3783,8 +3776,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     expect_no_residue(ws, "definitely-not-a-real-cmd")?;
 
     step("RDF8. a program that exits before startsecs fails with no residue");
-    let (ok, code, combined) =
-        cli_try(bin, ws, &["run", "--", &sleep_s, "0.05", "--name", "flaky"])?;
+    let (ok, code, combined) = cli_try(bin, ws, &["run", "--", &sleep_s, "0.05", "--id", "flaky"])?;
     expect(!ok, &format!("early-exit ad-hoc fails: {combined:?}"))?;
     expect(code != 0, &format!("non-zero exit, got {code}"))?;
     expect(
@@ -3795,7 +3787,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
 
     step("RDF9. a cross-app program-name collision is refused with no residue");
     // `owner` is a separate app that owns the program name `clash`; an ad-hoc
-    // `--name clash` collides with ANOTHER app and must be refused
+    // `--id clash` collides with ANOTHER app and must be refused
     // (control-plane spec: 名称冲突被拒绝 — 与其他应用冲突).
     std::fs::create_dir_all(ws.root.join("owner-app"))?;
     std::fs::write(
@@ -3808,23 +3800,22 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         &[
             "compose",
             ws.root.join("owner-app").to_str().unwrap(),
-            "--name",
+            "--id",
             "owner",
         ],
     )?;
     cli(bin, ws, &["apply", "owner/all"])?;
-    let (ok, code, combined) =
-        cli_try(bin, ws, &["run", "--", &sleep_s, "302", "--name", "clash"])?;
+    let (ok, code, combined) = cli_try(bin, ws, &["run", "--", &sleep_s, "302", "--id", "clash"])?;
     expect(
         !ok && code != 0,
-        &format!("cross-app colliding --name is refused, got {code}: {combined:?}"),
+        &format!("cross-app colliding --id is refused, got {code}: {combined:?}"),
     )?;
     expect(
         combined.contains("already registered"),
         &format!("the error explains the collision: {combined:?}"),
     )?;
     expect(
-        combined.contains("clash") && combined.contains("--name"),
+        combined.contains("clash") && combined.contains("--id"),
         &format!("the error names the colliding program and the escape: {combined:?}"),
     )?;
     expect_no_residue(ws, "clash")?;
@@ -3840,27 +3831,19 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     for (label, args) in [
         (
             "changed args",
-            vec!["run", "--", &sleep_s, "303", "--name", "web"],
+            vec!["run", "--", &sleep_s, "303", "--id", "web"],
         ),
         (
             "identical args",
-            vec!["run", "--", &sleep_s, "300", "--name", "web"],
+            vec!["run", "--", &sleep_s, "300", "--id", "web"],
         ),
         (
             "--restart=no",
-            vec![
-                "run",
-                "--",
-                &sleep_s,
-                "303",
-                "--name",
-                "web",
-                "--restart=no",
-            ],
+            vec!["run", "--", &sleep_s, "303", "--id", "web", "--restart=no"],
         ),
         (
             "--cmd form",
-            vec!["run", "--cmd", &format!("{sleep_s} 303"), "--name", "web"],
+            vec!["run", "--cmd", &format!("{sleep_s} 303"), "--id", "web"],
         ),
     ] {
         let (ok, code, combined) = cli_try(bin, ws, &args)?;
@@ -3906,7 +3889,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let out = cli(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "303", "--name", "web"],
+        &["run", "--force", "--", &sleep_s, "303", "--id", "web"],
     )?;
     expect(
         out.contains("started") && out.contains("pid:"),
@@ -3950,7 +3933,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let out = cli(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "303", "--name", "web"],
+        &["run", "--force", "--", &sleep_s, "303", "--id", "web"],
     )?;
     expect(
         out.contains("配置无修改，不做任何动作"),
@@ -3995,7 +3978,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
             "--",
             &sleep_s,
             "304",
-            "--name",
+            "--id",
             "web",
             "--restart=no",
         ],
@@ -4028,7 +4011,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
             "--",
             &sleep_s,
             "304",
-            "--name",
+            "--id",
             "web",
             "--restart=no",
         ],
@@ -4048,15 +4031,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     cli(
         bin,
         ws,
-        &[
-            "run",
-            "--",
-            &sleep_s,
-            "305",
-            "--name",
-            "idle",
-            "--restart=no",
-        ],
+        &["run", "--", &sleep_s, "305", "--id", "idle", "--restart=no"],
     )?;
     expect(pid_of(ws, "idle")?.is_none(), "idle starts stopped")?;
     let idle_cfg = apps.join("adhoc/idle.toml");
@@ -4064,7 +4039,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let out = cli(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "306", "--name", "idle"],
+        &["run", "--force", "--", &sleep_s, "306", "--id", "idle"],
     )?;
     expect(
         out.contains("started"),
@@ -4090,7 +4065,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let out = cli(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "306", "--name", "idle"],
+        &["run", "--force", "--", &sleep_s, "306", "--id", "idle"],
     )?;
     expect(
         out.contains("配置无修改，不做任何动作"),
@@ -4119,7 +4094,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let (ok, code, combined) = cli_try(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "302", "--name", "clash"],
+        &["run", "--force", "--", &sleep_s, "302", "--id", "clash"],
     )?;
     expect(
         !ok && code != 0,
@@ -4142,7 +4117,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
             "--",
             &sleep_s,
             "308",
-            "--name",
+            "--id",
             "doomed",
             "--restart=no",
         ],
@@ -4151,7 +4126,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let (ok, code, combined) = cli_try(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "0.05", "--name", "doomed"],
+        &["run", "--force", "--", &sleep_s, "0.05", "--id", "doomed"],
     )?;
     expect(
         !ok && code != 0,
@@ -4181,7 +4156,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let out = cli(
         bin,
         ws,
-        &["run", "--json", "--", &sleep_s, "310", "--name", "jf"],
+        &["run", "--json", "--", &sleep_s, "310", "--id", "jf"],
     )?;
     let v: serde_json::Value = serde_json::from_str(out.trim()).context("jf json parses")?;
     let jf_pid = v["pid"].as_u64().context("jf initial pid")? as u32;
@@ -4193,7 +4168,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         bin,
         ws,
         &[
-            "run", "--json", "--force", "--", &sleep_s, "311", "--name", "jf",
+            "run", "--json", "--force", "--", &sleep_s, "311", "--id", "jf",
         ],
     )?;
     let v: serde_json::Value = serde_json::from_str(out.trim()).context("jf changed json")?;
@@ -4214,7 +4189,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         bin,
         ws,
         &[
-            "run", "--json", "--force", "--", &sleep_s, "311", "--name", "jf",
+            "run", "--json", "--force", "--", &sleep_s, "311", "--id", "jf",
         ],
     )?;
     let v: serde_json::Value = serde_json::from_str(out.trim()).context("jf unchanged json")?;
@@ -4239,8 +4214,8 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     )?;
 
     step("RDF10. the reserved `all` name is refused with no residue");
-    let (ok, _code, combined) = cli_try(bin, ws, &["run", "--", &sleep_s, "303", "--name", "all"])?;
-    expect(!ok, "run --name all is refused")?;
+    let (ok, _code, combined) = cli_try(bin, ws, &["run", "--", &sleep_s, "303", "--id", "all"])?;
+    expect(!ok, "run --id all is refused")?;
     expect(
         combined.contains("reserved"),
         &format!("the error explains the reserved word: {combined:?}"),
@@ -4255,7 +4230,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let mut atomic = Command::new(bin)
         .arg("--config")
         .arg(ws.config_arg())
-        .args(["run", "--", &sleep_s, "400", "--name", "atomic"])
+        .args(["run", "--", &sleep_s, "400", "--id", "atomic"])
         .stdout(Stdio::from(atomic_log))
         .stderr(Stdio::null())
         .spawn()
@@ -4480,7 +4455,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     let (ok, code, combined) = cli_try(
         bin,
         ws,
-        &["run", "--force", "--", &sleep_s, "307", "--name", "ext"],
+        &["run", "--force", "--", &sleep_s, "307", "--id", "ext"],
     )?;
     expect(
         !ok && code != 0,
@@ -4516,7 +4491,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         // startup already succeeded — exactly the partial-failure path.
         std::fs::create_dir_all(apps.join("adhoc/weird.toml"))?;
         let (ok, code, combined) =
-            cli_try(bin, ws, &["run", "--", &sleep_s, "400", "--name", "weird"])?;
+            cli_try(bin, ws, &["run", "--", &sleep_s, "400", "--id", "weird"])?;
         expect(
             !ok && code != 0,
             &format!("the partial failure exits non-zero, got {code}: {combined:?}"),
@@ -4539,7 +4514,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
 
         step("RDF15. a re-run detects the residual state and asks (non-TTY refuses)");
         let (ok, code, combined) =
-            cli_try(bin, ws, &["run", "--", &sleep_s, "400", "--name", "weird"])?;
+            cli_try(bin, ws, &["run", "--", &sleep_s, "400", "--id", "weird"])?;
         expect(
             !ok && code != 0,
             &format!("a non-interactive re-run refuses, got {code}: {combined:?}"),
@@ -4560,7 +4535,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         step("RDF16. confirming the residual re-lands the record without restarting");
         std::fs::remove_dir(apps.join("adhoc/weird.toml"))?;
         let cmd = format!(
-            "{} --config {} run -- {} 400 --name weird",
+            "{} --config {} run -- {} 400 --id weird",
             bin.display(),
             ws.config_arg(),
             sleep_s
@@ -4744,13 +4719,12 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     wait_running(ws, &dedup)?;
 
     step("SA2. an explicit duplicate name is a 409 with zero side effects");
-    let out = cli(bin, ws, &["run", "--name", "dup", "--", &sleep_s, "100000"])?;
+    let out = cli(bin, ws, &["run", "--id", "dup", "--", &sleep_s, "100000"])?;
     expect(out.contains("started"), "dup starts")?;
     let dup_pid = wait_running(ws, "dup")?;
     let dup_cfg = apps.join("adhoc/dup.toml");
     let dup_before = std::fs::read_to_string(&dup_cfg)?;
-    let (ok, code, combined) =
-        cli_try(bin, ws, &["run", "--name", "dup", "--", &sleep_s, "200000"])?;
+    let (ok, code, combined) = cli_try(bin, ws, &["run", "--id", "dup", "--", &sleep_s, "200000"])?;
     expect(
         !ok && code != 0,
         &format!("the explicit duplicate is refused, got {code}: {combined:?}"),
@@ -4772,7 +4746,7 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         "the refused run left no placeholder",
     )?;
 
-    step("SA3. the removed `--app` flag exits 2 with the `--name` migration hint");
+    step("SA3. the removed `--app` flag exits 2 with the `--id` migration hint");
     let (ok, code, combined) = cli_try(
         bin,
         ws,
@@ -4783,8 +4757,8 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("run --app exits 2, got {code}: {combined:?}"),
     )?;
     expect(
-        combined.contains("--app") && combined.contains("--name"),
-        &format!("the error points at --name: {combined:?}"),
+        combined.contains("--app") && combined.contains("--id"),
+        &format!("the error points at --id: {combined:?}"),
     )?;
     expect_no_residue(ws, "legacy-app")?;
 
@@ -4792,7 +4766,7 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     let out = cli(
         bin,
         ws,
-        &["run", "--name", "forced", "--", &sleep_s, "100000"],
+        &["run", "--id", "forced", "--", &sleep_s, "100000"],
     )?;
     expect(out.contains("started"), "forced starts")?;
     let forced_pid = wait_running(ws, "forced")?;
@@ -4800,9 +4774,7 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     let out = cli(
         bin,
         ws,
-        &[
-            "run", "--force", "--name", "forced", "--", &sleep_s, "200000",
-        ],
+        &["run", "--force", "--id", "forced", "--", &sleep_s, "200000"],
     )?;
     expect(
         out.contains("started"),
@@ -4820,9 +4792,7 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     let out = cli(
         bin,
         ws,
-        &[
-            "run", "--force", "--name", "forced", "--", &sleep_s, "200000",
-        ],
+        &["run", "--force", "--id", "forced", "--", &sleep_s, "200000"],
     )?;
     expect(
         out.contains("配置无修改，不做任何动作"),
@@ -4838,7 +4808,7 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     std::fs::write(
         &legacy_cfg,
         format!(
-            "[app]\ndescription = \"legacy record\"\nrestart = \"no\"\n\n\
+            "[app]\ndesc = \"legacy record\"\nrestart = \"no\"\n\n\
              [program.legacy]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\n"
         ),
     )?;
@@ -4874,11 +4844,7 @@ fn standalone_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
 
     step("SA6. standalone stop/start/remove and the unified target grammar");
     // solo: register → stop → start → stop → remove (record + projection gone).
-    cli(
-        bin,
-        ws,
-        &["run", "--name", "solo", "--", &sleep_s, "100000"],
-    )?;
+    cli(bin, ws, &["run", "--id", "solo", "--", &sleep_s, "100000"])?;
     wait_running(ws, "solo")?;
     cli(bin, ws, &["stop", "solo"])?;
     wait_state(ws, "solo", "stopped")?;
@@ -5058,12 +5024,12 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         combined.contains("--restart") && combined.contains("single source"),
         &format!("the refusal names the flag and the reason: {combined:?}"),
     )?;
-    // The reserved `all` is refused via --name and via the directory stem
+    // The reserved `all` is refused via --id and via the directory stem
     // (spec scenario 保留字与非法名拒绝).
-    let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &proj_s, "--name", "all"])?;
+    let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &proj_s, "--id", "all"])?;
     expect(
         !ok && code == 2,
-        &format!("--name all is refused (exit 2), got {code}: {combined:?}"),
+        &format!("--id all is refused (exit 2), got {code}: {combined:?}"),
     )?;
     expect(
         combined.contains("reserved"),
@@ -5096,6 +5062,39 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         combined.contains("K=V"),
         &format!("the refusal states the NAME=VALUE shape: {combined:?}"),
     )?;
+    // `ak compose --name X up` / `ak compose up --name X` (and `--desc`) are a
+    // usage error: the display name and desc only ride the declaration file's
+    // `[app]` table, and the flag must not be silently ignored (app-registry
+    // spec: 显示名与描述旗标在 compose up 被拒绝). Both positions are checked.
+    step("CU0b. `compose up` refuses `--name` / `--desc` before the subcommand and after it");
+    for (flag, value) in [("--name", "商城前台"), ("--desc", "面向顾客")] {
+        let (ok, code, combined) = cli_try(
+            bin,
+            ws,
+            &["compose", flag, value, "up", &proj_s],
+        )?;
+        expect(
+            !ok && code == 2,
+            &format!("`compose {flag} X up` is a usage error (exit 2), got {code}: {combined:?}"),
+        )?;
+        expect(
+            combined.contains(flag) && combined.contains("[app]"),
+            &format!("the refusal names {flag} and the declaration `[app]` table: {combined:?}"),
+        )?;
+        let (ok, code, combined) = cli_try(
+            bin,
+            ws,
+            &["compose", "up", &proj_s, flag, value],
+        )?;
+        expect(
+            !ok && code == 2,
+            &format!("`compose up {flag} X` is a usage error (exit 2), got {code}: {combined:?}"),
+        )?;
+        expect(
+            combined.contains(flag) && combined.contains("[app]"),
+            &format!("the refusal names {flag} and the declaration `[app]` table: {combined:?}"),
+        )?;
+    }
     // None of the refusals contacted the daemon (the control endpoint is
     // still down) and no registration artifact exists anywhere.
     expect(
@@ -5640,17 +5639,13 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     wait_running(ws, "p2_worker")?;
 
     step("CU8. an adhoc/ run record is adopted (adhoc record deleted, top-level lands)");
-    cli(
-        bin,
-        ws,
-        &["run", "--", &sleep_s, "100000", "--name", "taken"],
-    )?;
+    cli(bin, ws, &["run", "--", &sleep_s, "100000", "--id", "taken"])?;
     wait_running(ws, "taken")?;
     expect(
         apps.join("adhoc/taken.toml").is_file(),
         "the run product lives in adhoc/",
     )?;
-    let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &take_s, "--name", "taken"])?;
+    let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &take_s, "--id", "taken"])?;
     expect(
         !ok && code != 0,
         &format!("the takeover needs a confirmation (non-TTY refuses), got {code}: {combined:?}"),
@@ -5666,7 +5661,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let out = cli(
         bin,
         ws,
-        &["compose", "up", &take_s, "--name", "taken", "--force"],
+        &["compose", "up", &take_s, "--id", "taken", "--force"],
     )?;
     expect(
         out.contains("app[taken] registered"),
@@ -5700,7 +5695,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     )?;
     link_registration(&ext_dir.join("appkeeper.toml"), &apps.join("ext.toml"))?;
     let ext_before = mtime_of(&apps.join("ext.toml"));
-    let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &proj2_s, "--name", "ext"])?;
+    let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &proj2_s, "--id", "ext"])?;
     expect(
         !ok && code != 0,
         &format!("the external record is refused, got {code}: {combined:?}"),
@@ -5713,7 +5708,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let (ok, code, combined) = cli_try(
         bin,
         ws,
-        &["compose", "up", &proj2_s, "--name", "ext", "--force"],
+        &["compose", "up", &proj2_s, "--id", "ext", "--force"],
     )?;
     expect(
         !ok && code != 0,
@@ -5769,7 +5764,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     cli(
         bin,
         ws,
-        &["run", "--", &sleep_s, "100000", "--name", "remnant"],
+        &["run", "--", &sleep_s, "100000", "--id", "remnant"],
     )?;
     wait_running(ws, "remnant")?;
     let out = cli(bin, ws, &["ps", "--all"])?;
@@ -5804,7 +5799,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     std::fs::write(
         apps.join("legacy.toml"),
         format!(
-            "[app]\ndescription = \"pre-partition run file\"\n\n\
+            "[app]\ndesc = \"pre-partition run file\"\n\n\
              [program.legacy]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nwork_dir = \"{}\"\nrestart = \"always\"\n",
             ws.root.display()
         ),
@@ -5838,9 +5833,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let (ok, code, combined) = cli_try(
         bin,
         ws,
-        &[
-            "run", "--force", "--", &sleep_s, "100000", "--name", "proj2",
-        ],
+        &["run", "--force", "--", &sleep_s, "100000", "--id", "proj2"],
     )?;
     expect(
         !ok && code != 0,
@@ -5863,7 +5856,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     cli(
         bin,
         ws,
-        &["run", "--", &sleep_s, "100000", "--name", "mortal"],
+        &["run", "--", &sleep_s, "100000", "--id", "mortal"],
     )?;
     wait_running(ws, "mortal")?;
     expect(
@@ -7229,25 +7222,20 @@ fn actions_offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     let (ok, _code, combined) = cli_try(
         bin,
         ws,
-        &["compose", &acts_file.to_string_lossy(), "--name", "my.app"],
+        &["compose", &acts_file.to_string_lossy(), "--id", "my.app"],
     )?;
     expect(
         !ok && combined.contains("[A-Za-z0-9_-]"),
-        "`compose --name my.app` is refused (dots are not identifiers)",
+        "`compose --id my.app` is refused (dots are not identifiers)",
     )?;
     let (ok, _code, combined) = cli_try(
         bin,
         ws,
-        &[
-            "compose",
-            &acts_file.to_string_lossy(),
-            "--name",
-            "bad name",
-        ],
+        &["compose", &acts_file.to_string_lossy(), "--id", "bad name"],
     )?;
     expect(
         !ok && combined.contains("[A-Za-z0-9_-]"),
-        "`compose --name \"bad name\"` is refused (spaces are not identifiers)",
+        "`compose --id \"bad name\"` is refused (spaces are not identifiers)",
     )?;
 
     step("H2. unknown action variables are refused at validate time");
@@ -8428,7 +8416,7 @@ fn bench_webui_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &[
             "compose",
             bench.to_str().unwrap(),
-            "--name",
+            "--id",
             BENCH_WEBUI_APP,
             "--args",
             BENCH_WEBUI_ARGS,
@@ -8445,7 +8433,9 @@ fn bench_webui_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         generated.contains("__generate") && generated.contains("restart"),
         "the generated config carries the generator args and restart policy",
     )?;
-    let validated = cli(bin, ws, &["validate", &cfg.to_string_lossy()])?;
+    // Whole-registry validate (the single-path form derives the app name from
+    // the parent directory, which cannot address an `app_dir` record).
+    let validated = cli(bin, ws, &["validate"])?;
     expect(
         validated.contains(BENCH_WEBUI_APP),
         "the bench app config validates",
@@ -8961,7 +8951,7 @@ fn tcp_control_scenarios(bin: &Path, ws: &TcpWs, root: &Path) -> Result<()> {
         &[
             "compose",
             sleep.to_str().unwrap(),
-            "--name",
+            "--id",
             "tcpdemo",
             "--args",
             "100000",
@@ -9005,7 +8995,7 @@ fn tcp_control_scenarios(bin: &Path, ws: &TcpWs, root: &Path) -> Result<()> {
             "--",
             sleep.to_str().unwrap(),
             "100000",
-            "--name",
+            "--id",
             "tcpadhoc",
         ],
     )?;
@@ -9152,22 +9142,40 @@ fn tcp_control_scenarios(bin: &Path, ws: &TcpWs, root: &Path) -> Result<()> {
 
 /// Drive the embedded console with playwright (node script via npx-resolved
 /// module). Kept as a subprocess so xtask carries no node dependency.
-fn browser_pass(ws: &Workspace) -> Result<()> {
+///
+/// app-id-name-desc ⑩ needs an app with a declared display name, so alpha's
+/// config is rewritten (metadata only — no pending, no restart) before the
+/// script runs and restored afterwards.
+fn browser_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     step("F. browser: badge appears, app-scoped apply works, result renders");
-    // add-webui-launch-command 7.2: enter through the same URL `ak webui`
-    // produces — the auto token comes from GET /v1/webui over the control
-    // socket, never from the config or this harness.
-    let (launch, token) = webui_launch_target(ws)?;
-    let token_literal = token
-        .as_deref()
-        .map(|t| format!("'{t}'"))
-        .unwrap_or_else(|| "null".to_string());
-    run_playwright_script(
-        ws,
-        "e2e-browser.mjs",
-        browser_script(ws, &launch, &token_literal),
+    let alpha = ws.root.join("app-alpha/appkeeper.toml");
+    let original = std::fs::read_to_string(&alpha)?;
+    std::fs::write(
+        &alpha,
+        "[app]\nname = \"商城前台\"\ndesc = \"面向顾客的 Web 前端\\n第二行说明\"\nrestart = \"always\"\n\n\
+         [program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n\
+         [program.worker]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
-    Ok(())
+    let run_pass = (|| -> Result<()> {
+        cli(bin, ws, &["config", "--reload"])?;
+        wait_projected_app_name(ws, "web", "商城前台")?;
+        // add-webui-launch-command 7.2: enter through the same URL `ak webui`
+        // produces — the auto token comes from GET /v1/webui over the control
+        // socket, never from the config or this harness.
+        let (launch, token) = webui_launch_target(ws)?;
+        let token_literal = token
+            .as_deref()
+            .map(|t| format!("'{t}'"))
+            .unwrap_or_else(|| "null".to_string());
+        run_playwright_script(
+            ws,
+            "e2e-browser.mjs",
+            browser_script(ws, &launch, &token_literal),
+        )
+    })();
+    std::fs::write(&alpha, &original)?;
+    let _ = cli(bin, ws, &["config", "--reload"]);
+    run_pass
 }
 
 /// Resolve playwright from the npx cache (no fresh install) and run one
@@ -9230,6 +9238,9 @@ fn repo_root() -> PathBuf {
 /// The browser script asserts the webui-ui spec scenarios. Node-side asserts
 /// print `ok:` lines; failures throw and exit non-zero.
 fn browser_script(ws: &Workspace, launch_url: &str, token_literal: &str) -> String {
+    // app-id-name-desc ⑩: the metadata browser_pass installs on alpha.
+    let alpha_name = "商城前台";
+    let alpha_desc_first = "面向顾客的 Web 前端";
     format!(
         r###"// Generated by xtask e2e — drives the embedded console UI.
 import {{ createRequire }} from 'node:module';
@@ -9242,6 +9253,8 @@ const LAUNCH_URL = '{launch_url}';
 const TOKEN = {token_literal};
 const URL = 'http://127.0.0.1:{webui}/';
 const ALPHA_CFG = '{alpha}';
+const ALPHA_NAME = '{alpha_name}';
+const ALPHA_DESC_FIRST = '{alpha_desc_first}';
 const ok = (m) => console.log('    ok: ' + m);
 
 // The overview bar and app view live in shadow roots; pierce with a helper.
@@ -9643,6 +9656,107 @@ try {{
   if (!longName.countStable) throw new Error('long app name pushed the program count out of its slot');
   if (!longName.title) throw new Error('app link must keep the full name in title');
   ok('long app name stays one line, ellipsized, row height unchanged');
+
+  // app-id-name-desc ⑩: the sidebar and the app overview lead with the
+  // display name while the app id stays the addressing key (link + route).
+  const labelTree = await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const tree = app?.shadowRoot?.querySelector('ak-console-tree');
+    const link = [...(tree?.shadowRoot?.querySelectorAll('a.app-link') ?? [])].find((a) =>
+      a.getAttribute('href')?.includes('/app/alpha'),
+    );
+    if (!link) throw new Error('alpha app link missing from the sidebar');
+    return {{
+      name: link.querySelector('.name')?.textContent?.trim() ?? '',
+      id: link.querySelector('.id')?.textContent?.trim() ?? null,
+      href: link.getAttribute('href'),
+      title: link.getAttribute('title') ?? '',
+      aria: link.getAttribute('aria-label') ?? '',
+    }};
+  }});
+  if (labelTree.name !== ALPHA_NAME) {{
+    throw new Error(
+      'sidebar label should lead with the display name, got ' + JSON.stringify(labelTree.name),
+    );
+  }}
+  if (labelTree.id !== 'alpha') {{
+    throw new Error(
+      'sidebar must keep the app id as the weak secondary label, got ' + JSON.stringify(labelTree.id),
+    );
+  }}
+  if (labelTree.href !== '/app/alpha') {{
+    throw new Error('sidebar link must address the app id, got ' + JSON.stringify(labelTree.href));
+  }}
+  if (
+    !labelTree.title.includes(ALPHA_NAME + ' (alpha)') ||
+    !labelTree.title.includes(ALPHA_DESC_FIRST)
+  ) {{
+    throw new Error(
+      'sidebar title should carry 显示名 (id) and the desc, got ' + JSON.stringify(labelTree.title),
+    );
+  }}
+  if (!labelTree.aria.includes('alpha')) {{
+    throw new Error(
+      'sidebar accessible name should include the app id, got ' + JSON.stringify(labelTree.aria),
+    );
+  }}
+  ok('sidebar: 显示名 leads, app id stays secondary and addresses the link');
+
+  // Open the app overview from the tree; the route stays the app id.
+  await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const tree = app?.shadowRoot?.querySelector('ak-console-tree');
+    [...(tree?.shadowRoot?.querySelectorAll('a.app-link') ?? [])]
+      .find((a) => a.getAttribute('href')?.includes('/app/alpha'))
+      ?.click();
+  }});
+  await page.waitForFunction(() => {{
+    const app = document.querySelector('ak-app');
+    const view = app?.shadowRoot?.querySelector('ak-app-overview');
+    return view?.shadowRoot?.querySelector('h1.page-title')?.textContent?.trim() === '{alpha_name}';
+  }});
+  const overviewHead = await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const view = app?.shadowRoot?.querySelector('ak-app-overview');
+    const desc = view?.shadowRoot?.querySelector('.page-desc');
+    return {{
+      title: view?.shadowRoot?.querySelector('h1.page-title')?.textContent?.trim() ?? '',
+      id: view?.shadowRoot?.querySelector('.app-id')?.textContent?.trim() ?? null,
+      desc: desc?.textContent ?? '',
+      whiteSpace: desc ? getComputedStyle(desc).whiteSpace : null,
+      route: location.pathname + location.hash,
+    }};
+  }});
+  if (overviewHead.title !== ALPHA_NAME) {{
+    throw new Error(
+      'overview title should be the display name, got ' + JSON.stringify(overviewHead.title),
+    );
+  }}
+  if (overviewHead.id !== 'alpha') {{
+    throw new Error(
+      'overview must keep the app id beside the title, got ' + JSON.stringify(overviewHead.id),
+    );
+  }}
+  if (!overviewHead.desc.includes(ALPHA_DESC_FIRST) || !overviewHead.desc.includes('第二行说明')) {{
+    throw new Error('overview should show the full desc, got ' + JSON.stringify(overviewHead.desc));
+  }}
+  if (overviewHead.whiteSpace !== 'pre-wrap') {{
+    throw new Error(
+      'the desc line breaks must be preserved (pre-wrap), got ' + overviewHead.whiteSpace,
+    );
+  }}
+  if (!overviewHead.route.includes('/app/alpha') || overviewHead.route.includes(ALPHA_NAME)) {{
+    throw new Error('the route must stay the app id, got ' + overviewHead.route);
+  }}
+  ok('app overview: display-name title + weak id, full pre-wrap desc, id-based route');
+
+  // Back to the dashboard for the remaining dashboard-level scenarios.
+  await page.goto(URL);
+  await page.waitForFunction(() => {{
+    const app = document.querySelector('ak-app');
+    const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+    return !!dash?.shadowRoot?.querySelector('ak-program-table');
+  }});
 
   // Row quick actions: a single ⋯ trigger, hidden at rest, revealed by
   // hover/focus, never shifting another column (webui-ui: 列表行快捷操作).
@@ -10712,6 +10826,504 @@ fn windows_service_pass(bin: &Path) -> Result<()> {
     win_service::roundtrip(bin)
 }
 
+// -- app identity (app-id-name-desc) ---------------------------------------------
+
+/// Run the CLI from inside a directory (the `compose .` shape addresses the
+/// current directory, so the scenarios need a real cwd, not a path argument).
+fn cli_in_dir(bin: &Path, ws: &Workspace, dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new(bin)
+        .arg("--config")
+        .arg(ws.config_arg())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("run appkeeper {:?} in {}", args, dir.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        bail!(
+            "appkeeper {:?} in {} failed ({}): {}{}",
+            args,
+            dir.display(),
+            out.status,
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(stdout)
+}
+
+/// Same as [`cli_in_dir`] but expects failure: (success, exit code, output).
+fn cli_try_in_dir(
+    bin: &Path,
+    ws: &Workspace,
+    dir: &Path,
+    args: &[&str],
+) -> Result<(bool, i32, String)> {
+    let out = Command::new(bin)
+        .arg("--config")
+        .arg(ws.config_arg())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("run appkeeper {:?} in {}", args, dir.display()))?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((
+        out.status.success(),
+        out.status.code().unwrap_or(-1),
+        combined,
+    ))
+}
+
+/// Display columns of a prefix (East Asian wide characters count 2), used to
+/// assert that CJK labels do not shift the following columns.
+fn display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let cp = c as u32;
+            let wide = (0x1100..=0x115f).contains(&cp)
+                || (0x2e80..=0xa4cf).contains(&cp)
+                || (0xac00..=0xd7a3).contains(&cp)
+                || (0xf900..=0xfaff).contains(&cp)
+                || (0xfe30..=0xfe4f).contains(&cp)
+                || (0xff00..=0xff60).contains(&cp)
+                || (0xffe0..=0xffe6).contains(&cp)
+                || (0x20000..=0x3fffd).contains(&cp);
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// Display columns before `needle` on a rendered table line.
+fn prefix_width(line: &str, needle: &str) -> Result<usize> {
+    let at = line
+        .find(needle)
+        .with_context(|| format!("no {needle:?} in {line:?}"))?;
+    Ok(display_width(&line[..at]))
+}
+
+/// Poll `/v1/pending` until one of its `errors` entries contains every needle.
+fn wait_pending_errors(ws: &Workspace, needles: &[&str]) -> Result<usize> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let v: serde_json::Value = serde_json::from_str(&api(ws, "/v1/pending")?)?;
+        let errors: Vec<String> = v
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if errors.iter().any(|e| needles.iter().all(|n| e.contains(n))) {
+            return Ok(errors.len());
+        }
+        if Instant::now() > deadline {
+            bail!("pending errors never carried {needles:?}: {errors:?}");
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Poll `/v1/status` until the named program's `app_name` equals `want`.
+fn wait_projected_app_name(ws: &Workspace, program: &str, want: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let v: serde_json::Value = serde_json::from_str(&api(ws, "/v1/status")?)?;
+        let seen = v["programs"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["name"] == program))
+            .and_then(|p| p.get("app_name"))
+            .and_then(|n| n.as_str())
+            .map(str::to_string);
+        if seen.as_deref() == Some(want) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            bail!("{program} app_name never became {want:?}: {seen:?}");
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// app-id-name-desc task 6.2 ①–⑨, on its own isolated workspace (own daemon,
+/// registry and console port) so it cannot disturb the browser pass fixtures.
+fn identity_pass(bin: &Path) -> Result<()> {
+    step("ID. app identity: id / name / desc across config, CLI, ps and the projection");
+    let ws = setup_workspace("identity")?;
+    let daemon = spawn_daemon(bin, &ws)?;
+    let result = identity_scenarios(bin, &ws);
+    let mut daemon = daemon;
+    shutdown_daemon(&ws, &mut daemon);
+    let _ = std::fs::remove_dir_all(&ws.root);
+    result
+}
+
+fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
+    let apps = ws.root.join("apps");
+    let sleep = find_sleep()?;
+    let sleep_s = sleep.to_string_lossy().replace('\\', "/");
+    let write_app = |dir_name: &str, body: &str| -> Result<PathBuf> {
+        let dir = ws.root.join(dir_name);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("appkeeper.toml"), body)?;
+        Ok(dir)
+    };
+    let read = |p: &Path| -> Result<String> { Ok(std::fs::read_to_string(p)?) };
+
+    let alpha_pid = wait_running(ws, "web")?;
+
+    // -- ② a declared id pins the identity ----------------------------------
+    step(
+        "ID1. a declared [app] id pins the identity; a conflicting --id is refused with zero side effects",
+    );
+    let conflict = write_app(
+        "conflict-dir",
+        "[app]\nid = \"conflict-a\"\n\n[program.cf_a]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    let conflict_body = read(&conflict.join("appkeeper.toml"))?;
+    let conflict_file = conflict.join("appkeeper.toml");
+    let conflict_file_s = conflict_file.to_string_lossy().replace('\\', "/");
+    let (ok, code, combined) = cli_try(
+        bin,
+        ws,
+        &["compose", "up", "-f", &conflict_file_s, "--id", "other"],
+    )?;
+    expect(
+        !ok && code != 0,
+        &format!(
+            "`compose up --id` conflicting with the declared id exits non-zero, got {code}: {combined:?}"
+        ),
+    )?;
+    expect(
+        combined.contains("conflict-a") && combined.contains("other"),
+        &format!("the refusal names the declared and the explicit id: {combined:?}"),
+    )?;
+    expect(
+        !apps.join("other.toml").exists() && !apps.join("conflict-a.toml").exists(),
+        "no registration link was created",
+    )?;
+    expect(
+        read(&conflict.join("appkeeper.toml"))? == conflict_body,
+        "the deployment file is untouched",
+    )?;
+    let (ok, code, combined) =
+        cli_try_in_dir(bin, ws, &conflict, &["compose", ".", "--id", "other"])?;
+    expect(
+        !ok && code != 0,
+        &format!(
+            "`compose . --id` conflicting with the declared id exits non-zero, got {code}: {combined:?}"
+        ),
+    )?;
+    expect(
+        combined.contains("conflict-a") && combined.contains("other"),
+        &format!("the compose . refusal names both ids: {combined:?}"),
+    )?;
+    expect(
+        !apps.join("other.toml").exists(),
+        "the compose . refusal created no link",
+    )?;
+    expect(
+        pid_of(ws, "web")? == Some(alpha_pid),
+        "the existing program (alpha web) was not stopped or restarted",
+    )?;
+
+    // -- ① declared id is the default name ----------------------------------
+    step("ID2. the declared id is the default app id (`compose .` and `compose up`)");
+    let out = cli_in_dir(bin, ws, &conflict, &["compose", "."])?;
+    expect(
+        out.contains("app[conflict-a] registered"),
+        &format!("`compose .` registers the declared id: {out:?}"),
+    )?;
+    expect(
+        apps.join("conflict-a.toml").is_file(),
+        "the registration link uses the declared id",
+    )?;
+    let up = write_app(
+        "up-shop-v2",
+        "[app]\nid = \"shop-up\"\nname = \"商城\"\ndesc = \"面向顾客\"\n\n[program.up_a]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    let up_s = up
+        .join("appkeeper.toml")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let out = cli(bin, ws, &["compose", "up", "-f", &up_s])?;
+    expect(
+        out.contains("app[shop-up] registered"),
+        &format!("`compose up` registers the declared id: {out:?}"),
+    )?;
+    expect(
+        apps.join("shop-up.toml").is_file(),
+        "the compose up snapshot lives under the declared id",
+    )?;
+    let snapshot = read(&apps.join("shop-up.toml"))?;
+    expect(
+        snapshot.contains("id = \"shop-up\"")
+            && snapshot.contains("name = \"商城\"")
+            && snapshot.contains("desc = \"面向顾客\""),
+        &format!("the declaration metadata lands in the record: {snapshot:?}"),
+    )?;
+
+    // -- ③ compose flags land in the deployment [app] table -----------------
+    step(
+        "ID3. `compose --name/--desc` land in the deployment [app]; `--id` is written only when undeclared",
+    );
+    let flag_dir = write_app(
+        "flag-dir",
+        "[program.flag_p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    let out = cli_in_dir(
+        bin,
+        ws,
+        &flag_dir,
+        &[
+            "compose",
+            ".",
+            "--id",
+            "shop-flag",
+            "--name",
+            "商城前台",
+            "--desc",
+            "面向顾客的 Web 前端",
+        ],
+    )?;
+    expect(
+        out.contains("app[shop-flag] registered") && out.contains("商城前台"),
+        &format!("the report names the id and the display name: {out:?}"),
+    )?;
+    let flag_file = flag_dir.join("appkeeper.toml");
+    let flag_text = read(&flag_file)?;
+    expect(
+        flag_text.contains("id = \"shop-flag\"")
+            && flag_text.contains("name = \"商城前台\"")
+            && flag_text.contains("desc = \"面向顾客的 Web 前端\""),
+        &format!("the identity keys landed in [app]: {flag_text:?}"),
+    )?;
+    expect(
+        !flag_text.contains("description"),
+        "the retired `description` key is never written",
+    )?;
+    let disp_dir = write_app(
+        "display-dir",
+        "[program.disp_p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    let out = cli_in_dir(bin, ws, &disp_dir, &["compose", ".", "--name", "仅显示名"])?;
+    expect(
+        out.contains("app[display-dir] registered"),
+        &format!("`--name` never names the app: the directory does: {out:?}"),
+    )?;
+    let disp_text = read(&disp_dir.join("appkeeper.toml"))?;
+    expect(
+        disp_text.contains("name = \"仅显示名\"") && !disp_text.contains("id = "),
+        &format!("the display-only flag writes name but no id: {disp_text:?}"),
+    )?;
+
+    // -- ④ executable scaffold always writes id -----------------------------
+    step("ID4. the executable scaffold always writes `id`");
+    let out = cli(
+        bin,
+        ws,
+        &["compose", &sleep_s, "--id", "scaf-a", "--name", "Scaffold"],
+    )?;
+    expect(
+        out.contains("app[scaf-a]") && out.contains("Scaffold"),
+        &format!("the scaffold report names the id and display name: {out:?}"),
+    )?;
+    let scaffold = read(&apps.join("scaf-a.toml"))?;
+    expect(
+        scaffold.contains("id = \"scaf-a\"") && scaffold.contains("name = \"Scaffold\""),
+        &format!("the scaffold always carries id and the given name: {scaffold:?}"),
+    )?;
+
+    // -- ⑥ run: retired --name, --desc-only standalone table, adhoc rejects --
+    step(
+        "ID5. `run --name` is retired; `run --desc` writes a desc-only [app]; adhoc records reject id/name",
+    );
+    let (ok, code, combined) = cli_try(
+        bin,
+        ws,
+        &["run", "--name", "legacy", "--", &sleep_s, "100000"],
+    )?;
+    expect(
+        !ok && code == 2,
+        &format!("`run --name` is an unknown argument (exit 2), got {code}: {combined:?}"),
+    )?;
+    let out = cli(
+        bin,
+        ws,
+        &[
+            "run",
+            "--id",
+            "adhoc-desc",
+            "--desc",
+            "本机采集代理",
+            "--",
+            &sleep_s,
+            "100000",
+        ],
+    )?;
+    expect(
+        out.contains("adhoc-desc") && out.contains("started"),
+        &format!("`run --id --desc` registers and starts: {out:?}"),
+    )?;
+    wait_running(ws, "adhoc-desc")?;
+    let adhoc_text = read(&apps.join("adhoc/adhoc-desc.toml"))?;
+    expect(
+        adhoc_text.contains("desc = \"本机采集代理\""),
+        &format!("the standalone record carries the desc: {adhoc_text:?}"),
+    )?;
+    expect(
+        !adhoc_text.contains("id = ") && !adhoc_text.contains("name = "),
+        &format!("the standalone [app] table carries desc only: {adhoc_text:?}"),
+    )?;
+    std::fs::create_dir_all(apps.join("adhoc"))?;
+    std::fs::write(
+        apps.join("adhoc/adhoc-bad-id.toml"),
+        "[app]\nid = \"adhoc-bad-id\"\n\n[program.adhoc_bad_id]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    std::fs::write(
+        apps.join("adhoc/adhoc-bad-name.toml"),
+        "[app]\nname = \"采集代理\"\n\n[program.adhoc_bad_name]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    wait_pending_errors(ws, &["adhoc-bad-id", "not an app", "only accepts `desc`"])?;
+    wait_pending_errors(ws, &["adhoc-bad-name", "not an app", "only accepts `desc`"])?;
+    expect(
+        pid_of(ws, "adhoc_bad_id")?.is_none() && pid_of(ws, "adhoc_bad_name")?.is_none(),
+        "the rejected standalone records were not loaded",
+    )?;
+    std::fs::remove_file(apps.join("adhoc/adhoc-bad-id.toml"))?;
+    std::fs::remove_file(apps.join("adhoc/adhoc-bad-name.toml"))?;
+    cli(bin, ws, &["config", "--reload"])?;
+
+    // -- ⑤ the retired `description` key ------------------------------------
+    step("ID6. `[app] description` is refused with a desc rewrite; the daemon isolates it");
+    let legacy_dir = write_app(
+        "legacy-desc",
+        "[app]\ndescription = \"演示应用\"\n\n[program.legacy_p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
+    )?;
+    let legacy_file = legacy_dir.join("appkeeper.toml");
+    let (ok, code, combined) = cli_try(bin, ws, &["validate", legacy_file.to_str().unwrap()])?;
+    expect(
+        !ok && code == 1,
+        &format!("`validate` rejects the old key (exit 1), got {code}: {combined:?}"),
+    )?;
+    expect(
+        combined.contains("description") && combined.contains("desc = \"演示应用\""),
+        &format!("the error names the old key and the rewrite snippet: {combined:?}"),
+    )?;
+    link_registration(&legacy_file, &apps.join("legacy-desc.toml"))?;
+    wait_pending_errors(ws, &["legacy-desc", "description", "desc = \"演示应用\""])?;
+    expect(
+        pid_of(ws, "web")? == Some(alpha_pid),
+        "the other app (alpha web) is unaffected by the isolated detection error",
+    )?;
+    std::fs::remove_file(apps.join("legacy-desc.toml"))?;
+    cli(bin, ws, &["config", "--reload"])?;
+
+    // -- settle every registration so PENDING is genuinely empty -------------
+    // The scaffolded `sleep` has no args (it exits immediately), so drop it
+    // instead of applying it.
+    cli(bin, ws, &["remove", "scaf-a/all"])?;
+    cli(bin, ws, &["apply"])?;
+    wait_pending_empty(ws)?;
+    wait_running(ws, "flag_p")?;
+    wait_state(ws, "flag_p", "running")?;
+
+    // -- ⑦ ps APP column -----------------------------------------------------
+    step("ID7. `ps` shows `显示名 (id)`, the bare id when undeclared, and stays aligned with CJK");
+    let table = cli(bin, ws, &["ps"])?;
+    let named_row = row_in(&table, "flag_p").context("no ps row for flag_p")?;
+    expect(
+        named_row.contains("商城前台 (shop-flag)") && named_row.contains("面向顾客的 Web 前端"),
+        &format!("the APP cell pairs the display name with the id: {table:?}"),
+    )?;
+    let bare_row = table
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("web"))
+        .context("no ps row for alpha web")?;
+    let bare_cols: Vec<&str> = bare_row.split_whitespace().collect();
+    expect(
+        bare_cols.get(1) == Some(&"alpha"),
+        &format!("an undeclared display name keeps the bare id: {bare_row:?}"),
+    )?;
+    let adhoc_row = table
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("adhoc-desc"))
+        .context("no ps row for adhoc-desc")?;
+    let adhoc_cols: Vec<&str> = adhoc_row.split_whitespace().collect();
+    expect(
+        adhoc_cols.get(1) == Some(&"-"),
+        &format!("a standalone program keeps the `-` APP cell: {adhoc_row:?}"),
+    )?;
+    let header = table.lines().next().context("ps has a header")?;
+    let state_at = prefix_width(header, "STATE")?;
+    expect(
+        prefix_width(&named_row, "running")? == state_at,
+        &format!("the wide display name does not shift the STATE column: {named_row:?}"),
+    )?;
+    expect(
+        prefix_width(bare_row, "running")? == state_at,
+        &format!("the ASCII id row aligns with it: {bare_row:?}"),
+    )?;
+
+    // -- ⑨ /v1/status and /api/overview carry the same app_name --------------
+    step("ID8. `/v1/status` and `/api/overview` carry the same `app_name`");
+    let status: serde_json::Value = serde_json::from_str(&api(ws, "/v1/status")?)?;
+    let overview: serde_json::Value = serde_json::from_str(&web_get(ws, "/api/overview")?)?;
+    for (surface, doc) in [("/v1/status", &status), ("/api/overview", &overview)] {
+        let named = doc["programs"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["name"] == "flag_p"))
+            .with_context(|| format!("{surface}: no flag_p row"))?;
+        expect(
+            named["app"] == "shop-flag" && named["app_name"] == "商城前台",
+            &format!("{surface}: app + app_name are same-source: {named}"),
+        )?;
+        let standalone = doc["programs"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["name"] == "adhoc-desc"))
+            .with_context(|| format!("{surface}: no adhoc-desc row"))?;
+        expect(
+            standalone["app_name"].is_null(),
+            &format!("{surface}: a standalone program has a null app_name: {standalone}"),
+        )?;
+    }
+
+    // -- ⑧ metadata-only edit hot-applies without pending --------------------
+    step("ID9. a metadata-only edit refreshes `app_name` with no pending and no restart");
+    let pid_before = wait_running(ws, "flag_p")?;
+    std::fs::write(
+        &flag_file,
+        "[program.flag_p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n\
+         [app]\nid = \"shop-flag\"\nname = \"商城前台二\"\ndesc = \"面向顾客的 Web 前端\"\n",
+    )?;
+    wait_projected_app_name(ws, "flag_p", "商城前台二")?;
+    let pending: serde_json::Value = serde_json::from_str(&api(ws, "/v1/pending")?)?;
+    expect(
+        pending["programs"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true),
+        &format!("a metadata-only edit produces no pending: {pending}"),
+    )?;
+    expect(
+        pid_of(ws, "flag_p")? == Some(pid_before),
+        "the program pid is unchanged by the metadata refresh",
+    )?;
+    let table = cli(bin, ws, &["ps"])?;
+    let row = row_in(&table, "flag_p").context("no ps row after the metadata edit")?;
+    expect(
+        row.contains("商城前台二 (shop-flag)"),
+        &format!("`ps` reflects the refreshed display name: {row:?}"),
+    )?;
+
+    Ok(())
+}
+
 // -- entry ----------------------------------------------------------------------
 
 pub(crate) fn run(args: Args) -> Result<()> {
@@ -10755,11 +11367,12 @@ pub(crate) fn run(args: Args) -> Result<()> {
         state_dir_pass(&bin)?;
         stop_signal_pass(&bin)?;
         webui_pass(&bin, &ws)?;
+        identity_pass(&bin)?;
         if args.no_browser {
             println!("\n(--no-browser: skipping browser pass)");
             println!("(--no-browser: skipping bench webui pass)");
         } else {
-            browser_pass(&ws)?;
+            browser_pass(&bin, &ws)?;
             bench_webui_pass(&bin, &ws)?;
         }
         bench_pass(&bin, &ws)?;

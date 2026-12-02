@@ -113,7 +113,7 @@ fn spawn_daemon(bin: &Path, _args: &Args) -> Result<Daemon> {
         .arg(workspace.join("daemon.toml"))
         .arg("compose")
         .arg(&app_dir)
-        .arg("--name")
+        .arg("--id")
         .arg("stress")
         .status()
         .context("register app")?;
