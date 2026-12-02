@@ -9150,15 +9150,19 @@ fn browser_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     step("F. browser: badge appears, app-scoped apply works, result renders");
     let alpha = ws.root.join("app-alpha/appkeeper.toml");
     let original = std::fs::read_to_string(&alpha)?;
-    std::fs::write(
-        &alpha,
-        "[app]\nname = \"商城前台\"\ndesc = \"面向顾客的 Web 前端\\n第二行说明\"\nrestart = \"always\"\n\n\
-         [program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n\
-         [program.worker]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
-    )?;
+    // Metadata-only injection: the script starts from "no pending", so the
+    // `[program.*]` definitions on disk must stay byte-identical to what the
+    // daemon already loaded (only `[app] name` / `desc` are added).
+    let injected = inject_app_identity(
+        &original,
+        "商城前台",
+        "面向顾客的 Web 前端\n第二行说明",
+    );
+    std::fs::write(&alpha, injected)?;
     let run_pass = (|| -> Result<()> {
         cli(bin, ws, &["config", "--reload"])?;
         wait_projected_app_name(ws, "web", "商城前台")?;
+        wait_pending_empty(ws)?;
         // add-webui-launch-command 7.2: enter through the same URL `ak webui`
         // produces — the auto token comes from GET /v1/webui over the control
         // socket, never from the config or this harness.
@@ -10948,6 +10952,78 @@ fn wait_projected_app_name(ws: &Workspace, program: &str, want: &str) -> Result<
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+/// Inject `[app] name` / `desc` metadata into a declaration without touching a
+/// single byte of the `[program.*]` content: the browser pass needs the display
+/// name in the projection, but a rewritten program definition would surface as
+/// pending and break the script's "no pending initially" precondition.
+fn inject_app_identity(text: &str, display: &str, desc: &str) -> String {
+    fn is_app_header(trimmed: &str) -> bool {
+        trimmed == "[app]" || trimmed.starts_with("[app] ") || trimmed.starts_with("[app]#")
+    }
+    fn toml_string(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+    let keys = format!(
+        "name = {}\ndesc = {}\n",
+        toml_string(display),
+        toml_string(desc)
+    );
+    let has_app = text
+        .lines()
+        .any(|l| is_app_header(l.trim()));
+    let mut out = String::with_capacity(text.len() + keys.len() + 8);
+    let mut in_app = false;
+    let mut inserted = false;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        let trimmed = bare.trim();
+        if trimmed.starts_with('[') {
+            in_app = is_app_header(trimmed);
+            if !has_app && !inserted && trimmed.starts_with("[program.") {
+                out.push_str("[app]\n");
+                out.push_str(&keys);
+                out.push('\n');
+                inserted = true;
+            }
+            if in_app {
+                // Drop a previous injection so the keys never duplicate; the
+                // rest of the table stays as-is.
+                out.push_str(line);
+                if !line.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&keys);
+                inserted = true;
+                continue;
+            }
+        }
+        if in_app && (trimmed.starts_with("name =") || trimmed.starts_with("desc =")) {
+            continue;
+        }
+        out.push_str(line);
+    }
+    if !inserted {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("[app]\n");
+        out.push_str(&keys);
+    }
+    out
 }
 
 /// app-id-name-desc task 6.2 ①–⑨, on its own isolated workspace (own daemon,
