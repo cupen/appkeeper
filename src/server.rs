@@ -47,6 +47,10 @@ static FOLLOWS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct ProgramInfo {
     /// Owning app name; empty for a standalone program (never forged).
     pub app: String,
+    /// `[app] name` of the owning app (display only); `null` for a standalone
+    /// program or an app that declares no display name (design D6).
+    #[serde(default)]
+    pub app_name: Option<String>,
     pub name: String,
     /// True when the program comes from an `app_dir/adhoc/` record and is not
     /// part of an app (add-standalone-programs D7). Backward-compatible
@@ -257,13 +261,14 @@ pub(crate) fn webui_console_url(listen: &str) -> String {
 
 /// Build the status projection of one program. `metrics` is the shared
 /// sampler table; passing `None` leaves metric fields empty (used by tests).
-/// `config_path` is the app's config file path (run-daemon-first D7) and
-/// `description` the app's `[app] description`; both are looked up by the
-/// caller from the app records.
+/// `config_path` is the app's config file path (run-daemon-first D7),
+/// `app_name` the app's `[app] name` and `description` its `[app] desc`; all
+/// are looked up by the caller from the app records.
 pub(crate) fn program_info(
     p: &crate::program::ManagedProgram,
     metrics: Option<&crate::metrics::MetricsTable>,
     config_path: Option<&str>,
+    app_name: Option<&str>,
     description: Option<&str>,
 ) -> ProgramInfo {
     let m = metrics
@@ -271,6 +276,7 @@ pub(crate) fn program_info(
         .unwrap_or_default();
     ProgramInfo {
         app: p.def.app.clone().unwrap_or_default(),
+        app_name: app_name.map(String::from),
         standalone: p.def.is_standalone(),
         name: p.def.name.clone(),
         state: p.state().to_string(),
@@ -346,12 +352,19 @@ pub(crate) fn program_info_state(
     metrics: Option<&crate::metrics::MetricsTable>,
 ) -> ProgramInfo {
     let config_path = program_config_path(st, p);
-    let description = st
+    let record = st
         .apps
         .iter()
-        .find(|a| p.def.owner() == Some(a.name.as_str()))
-        .and_then(|a| a.description.clone());
-    program_info(p, metrics, config_path.as_deref(), description.as_deref())
+        .find(|a| p.def.owner() == Some(a.name.as_str()));
+    let app_name = record.and_then(|a| a.display_name.clone());
+    let description = record.and_then(|a| a.desc.clone());
+    program_info(
+        p,
+        metrics,
+        config_path.as_deref(),
+        app_name.as_deref(),
+        description.as_deref(),
+    )
 }
 
 fn json_bytes(status: u16, body: impl Serialize) -> Vec<u8> {
@@ -1120,7 +1133,7 @@ fn parse_adhoc_spec(body: &[u8]) -> std::result::Result<crate::supervisor::Adhoc
             .and_then(|w| w.as_str())
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from),
-        description: v
+        desc: v
             .get("description")
             .and_then(|d| d.as_str())
             .map(String::from),
@@ -1903,6 +1916,7 @@ mod tests {
     fn sample_doc() -> StatusDoc {
         let info = ProgramInfo {
             app: "app".into(),
+            app_name: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
@@ -2112,21 +2126,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// control-plane: the projection carries `[app] description`, so `ps` can
-    /// show it without reading the local registry (the default view's only
-    /// data source is the daemon).
+    /// control-plane: the projection carries the app id, its `[app] name` and
+    /// its `[app] desc`, so `ps` can show them without reading the local
+    /// registry (the default view's only data source is the daemon).
     #[test]
-    fn projection_carries_the_app_description() {
+    fn projection_carries_the_app_identity_and_description() {
         let dir = std::env::temp_dir().join(format!("ak-test-projdesc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::config::DaemonConfig::default();
         let sup = Supervisor::new(config, &dir).unwrap();
         let raw: AppRaw = toml::from_str(
-            "[app]\ndescription = \"the demo app\"\n\n[program.p]\ncommand = 'true'\n",
+            "[app]\nname = \"Demo\"\ndesc = \"the demo app\"\n\n[program.p]\ncommand = 'true'\n",
         )
         .unwrap();
         let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
-        let description = app.description.clone();
+        let display_name = app.display_name.clone();
+        let desc = app.desc.clone();
         let def = app.programs.into_iter().next().unwrap();
         {
             let mut st = sup.state.lock().unwrap();
@@ -2137,12 +2152,15 @@ mod tests {
             st.apps.push(crate::supervisor::AppRecord {
                 name: "demo".into(),
                 path: std::path::PathBuf::from("x.toml"),
-                description,
+                display_name,
+                desc,
                 priority: 0,
             });
         }
         let doc = status_doc(&sup);
         let info = doc.programs.iter().find(|p| p.name == def.name).unwrap();
+        assert_eq!(info.app, "demo");
+        assert_eq!(info.app_name.as_deref(), Some("Demo"));
         assert_eq!(info.description.as_deref(), Some("the demo app"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2664,7 +2682,7 @@ mod tests {
         std::fs::write(
             &record,
             format!(
-                "[app]\ndescription = 'old run'\n\n[program.legacy]\ncommand = {cmd:?}\n\
+                "[app]\ndesc = 'old run'\n\n[program.legacy]\ncommand = {cmd:?}\n\
                  args = [{args}]\nrestart = 'no'\n"
             ),
         )
@@ -2693,8 +2711,9 @@ mod tests {
                 record.display().to_string(),
                 "{route}: the adhoc record path: {p}"
             );
-            // The old `[app].description` is metadata, not an app identity.
+            // The old `[app]` desc is metadata, not an app identity.
             assert!(p["app"] != "legacy", "{route}: {p}");
+            assert!(p["app_name"].is_null(), "{route}: no display name: {p}");
         }
         // The app namespace does not see it: a start fan-out is a 404.
         let fanout = ep.post("/v1/apps/legacy/start", &serde_json::json!({}));

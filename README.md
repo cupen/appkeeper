@@ -14,8 +14,8 @@ ak stop python/all                                    # 4. 停止整个 app
 ak start python/all                                   # 5. 再启动
 ```
 
-> `ak run` 只创建**散装程序**（不属于任何 app）：未给 `--name` 时取命令首
-> token 的 stem 作基名，被占用则自动顺延为 `<基名>-N`；显式 `--name` 只接受
+> `ak run` 只创建**散装程序**（不属于任何 app）：未给 `--id` 时取命令首
+> token 的 stem 作基名，被占用则自动顺延为 `<基名>-N`；显式 `--id` 只接受
 > 单个程序名（含 `/` 以退出码 2 拒绝）。管理面把单 token 视为程序名，整组
 > 用 `<app>/all`，`all` 为保留字。
 
@@ -64,20 +64,20 @@ ak start python/all                                   # 5. 再启动
 | 命令 | 意图 |
 | --- | --- |
 | `ak run -- python -m http.server 8000` | 注册散装程序并立即启动（成功才落盘）；缺省名取 stem `python`，被占用则 `python-1`… |
-| `ak run --name web -- python -m http.server 8000` | 显式命名散装程序 `web`（不排重；同名已注册回 409） |
-| `ak run --cmd "python -m http.server 8000" --name web` | 等价的 `--cmd` 单字符串写法（`--` 与 `--cmd` 二选一） |
-| `ak run --force --name web -- python -m http.server 9000` | 覆盖已注册的 `adhoc/web` 记录（有差异则重写并重启，无差异仅提示；顶层记录与链接仍拒绝） |
+| `ak run --id web -- python -m http.server 8000` | 显式命名散装程序 `web`（不排重；同名已注册回 409） |
+| `ak run --cmd "python -m http.server 8000" --id web` | 等价的 `--cmd` 单字符串写法（`--` 与 `--cmd` 二选一） |
+| `ak run --force --id web -- python -m http.server 9000` | 覆盖已注册的 `adhoc/web` 记录（有差异则重写并重启，无差异仅提示；顶层记录与链接仍拒绝） |
 | `ak run … --json` | 机器可读输出：`name / config_path / pid / status / standalone / auto_named` |
 
 `ak run` 只承载 ad-hoc 注册；启动/停止已注册的 app 或程序请用
 `ak start|stop|restart <program> | <app>/<program> | <app>/all`。ad-hoc 形态可附加
-`--name <程序名>`（可选）、`--restart <no\|on-failure\|always\|unless-stopped>`、
-`--env K=V`、`--workdir`、`--description`。
+`--id <程序名>`（可选）、`--desc <描述>`（可选）、
+`--restart <no\|on-failure\|always\|unless-stopped>`、`--env K=V`、`--workdir`。
 
-命名规则：未给 `--name` 时基名取命令首 token 的文件名 stem，基名空闲则直接
+命名规则：未给 `--id` 时基名取命令首 token 的文件名 stem，基名空闲则直接
 使用，被占用则顺延为 `<基名>-N`（N 取现有最大编号 + 1，不填中间空号）；
 人类输出提示「自动命名：<最终名>（基名 <stem> 已被占用）」，`--json` 标记
-`auto_named: true`。显式 `--name` 不排重，只接受单个程序名（`/`、空值、
+`auto_named: true`。显式 `--id` 不排重，只接受单个程序名（`/`、空值、
 保留字 `all` 及非法字符以退出码 2 拒绝）。
 
 同名默认拒绝：程序名已注册（或在内存中）时，未带 `--force` 的 `ak run` 以
@@ -155,9 +155,10 @@ ak compose up            # 当前目录；守护离线时自动后台拉起后�
 - **发现**：只在 `dir`（缺省 `.`）下找 `.appkeeper.toml`，**不向上级递归**；
   找不到即报错并列出查找路径。`-f/--file <路径>` 显式指定声明文件（文件名
   不受限，目录恰好叫 `up` 时用 `-f` 绕开保留字）。
-- **命名**：应用名缺省取声明文件所在目录名，`--name` 覆盖；保留字 `all`
-  拒绝。同一份声明可以用不同 `--name` 部署多份。
-- **旗标**：仅 `-f/--file`、`--name`、`--force`、`--json` 与可重复的
+- **命名**：app id 缺省取声明文件所在目录名，`--id` 覆盖；保留字 `all`
+  拒绝。同一份声明可以用不同 `--id` 部署多份。显示名（`[app] name`）与
+  描述（`[app] desc`）随声明文件生效，`up` 不提供对应旗标。
+- **旗标**：仅 `-f/--file`、`--id`、`--force`、`--json` 与可重复的
   `-e/--env NAME=VALUE` 五类。内容微调旗标（`--restart`、`--priority` 等）
   以用法错误拒绝——声明文件是唯一内容事实源。
 - **占位符**：声明里可写 `${NAME}` 引用本次调用的变量，用
@@ -289,7 +290,9 @@ app 配置（部署目录 `appkeeper.toml`，`ak compose <目录>` 注册）：
 
 ```toml
 [app]
-description = "演示应用"
+id = "demo"                         # 可选；声明时必须等于注册记录文件名（缺省取目录名）
+name = "演示应用"                   # 显示名：控制台/ps 的 APP 列展示，不参与寻址
+desc = "面向内部的服务，可多行"     # 描述：ps 的描述列、控制台 App 概况标题下方展示
 
 [program.api]                       # 键即程序名；绝大多数字段可省略
 command = "python -m http.server 8000"       # 词法拆分直 spawn，不经 shell
@@ -297,6 +300,12 @@ restart = "on-failure"
 depends_on = ["db"]                 # 依赖编排；可跨应用（程序名全局唯一）
 health_check = "http://127.0.0.1:8000/health"  # http(s):// | tcp://host:port | exec 命令
 ```
+
+`[app]` 的 `id` / `name` / `desc` 都是元数据：**寻址、链接、路由与全部操作
+一律用 app id**（`name` 只用于展示，允许与其它应用重名）。CLI 注册旗标对应
+关系：`compose --id/--name/--desc` 写 `id`/`name`/`desc`；`compose up` 只有
+`--id`（显示名与描述随声明文件生效）；`run` 只有 `--id/--desc`。旧键
+`description` 已移除，见文末迁移说明。
 
 ### 自定义动作
 
@@ -352,6 +361,12 @@ ak config --delete webui                              # 删段 = 关闭
 
 ## 升级速览（历史 BREAKING 摘要）
 
+- **BREAKING（app 标识与显示名分离）**：`[app]` 的 `description` 键改为 `desc`
+  （旧键升级后会被拒绝并给出改写片段）；`compose` 的 `--name` 语义变为
+  **显示名**，标识改用 `--id`；`compose up` 与 `run` 的 `--name` 改为 `--id`；
+  `--description` 改为 `--desc`。脚本迁移：标识/命名参数一律换成 `--id`，
+  描述换成 `--desc`；需要显示名时给 `compose` 加 `--name`（`compose up`
+  只能写进声明文件）。回滚二进制时须同时把配置改回旧键。
 - Web 控制台不再有免鉴权模式：`[webui]` 未写 `auth_token` 时按保留值 `auto`
   在启动时随机生成 token，`/api/*` 与 `/ws` 一律要求凭据。升级后旧书签会落到
   凭据门，执行一次 `ak webui` 即可进入（`ak validate` 不再对无 token 的
@@ -362,7 +377,7 @@ ak config --delete webui                              # 删段 = 关闭
 - 启动面收敛到 `start|stop|restart <program> | <app>/<program> | <app>/all`：
   `ak run <name>` → `ak start <program>`；单 token 恒为程序名，整组只写
   `<app>/all`（裸 app 名报未知程序并提示）。`--app` 旗标已移除：`run` 的命名
-  参数为 `--name <程序名>`（只接受单程序名，`app/program` 复合名以退出码 2
+  参数为 `--id <程序名>`（只接受单程序名，`app/program` 复合名以退出码 2
   拒绝）；`ak start|stop|restart|apply|remove` 改为位置目标参数。`ak run` 只
   创建散装程序（`app_dir/adhoc/`），不再有 app 维度。
 - 顶层 `reload` 已删：`ak reload` → `ak config --reload`（可与 `--set` /

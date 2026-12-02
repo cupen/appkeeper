@@ -2324,7 +2324,8 @@ mod tests {
             crate::registry::ListedApp {
                 name: "broken".into(),
                 path: PathBuf::from("/x/broken.toml"),
-                description: None,
+                display_name: None,
+                desc: None,
                 broken: Some("cannot parse: missing command".into()),
                 origin: crate::registry::Origin::Compose,
                 standalone: false,
@@ -2332,7 +2333,8 @@ mod tests {
             crate::registry::ListedApp {
                 name: "good".into(),
                 path: PathBuf::from("/x/good.toml"),
-                description: None,
+                display_name: None,
+                desc: None,
                 broken: None,
                 origin: crate::registry::Origin::Compose,
                 standalone: false,

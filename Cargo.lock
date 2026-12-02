@@ -99,6 +99,7 @@ dependencies = [
  "toml_edit",
  "tower",
  "tower-http",
+ "unicode-width",
  "ureq",
  "windows-service",
  "windows-sys",
