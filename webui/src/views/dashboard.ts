@@ -14,6 +14,7 @@ import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
 import { isStandalone, type ProgramInfo } from '../lib/types.js'
+import { appLabel, appSecondary, appTitle, type AppLabelled } from '../lib/app-label.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
 import '../components/program-table.js'
@@ -30,6 +31,11 @@ interface AppGroup {
   app: string
   programs: ProgramInfo[]
   worst: number
+}
+
+/** The group's app metadata for the label helpers (groups are non-empty). */
+function groupMeta(group: AppGroup): AppLabelled {
+  return group.programs[0] ?? { app: group.app, app_name: null, description: null }
 }
 
 @customElement('ak-dashboard')
@@ -187,7 +193,9 @@ export class AkDashboard extends LitElement {
               .programs=${g.programs}
               .pending=${this.pendingOf(g.app)}
               .store=${this.store}
-              heading=${g.app}
+              heading=${appLabel(groupMeta(g))}
+              headingSecondary=${appSecondary(groupMeta(g)) ?? ''}
+              headingTitle=${appTitle(groupMeta(g))}
               caption=${`${g.programs.length} 个程序`}
               .showApp=${true}
               @program-select=${this.onSelect}

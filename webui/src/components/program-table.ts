@@ -21,6 +21,7 @@
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, query, state } from 'lit/decorators.js'
 import { isStandalone, type ProgramInfo } from '../lib/types.js'
+import { appLabel, appTitle } from '../lib/app-label.js'
 import {
   formatBytes,
   formatPercent,
@@ -61,6 +62,11 @@ export class AkProgramTable extends LitElement {
   /** Row-tail quick actions; views may turn them off for a read-only table. */
   @property({ type: Boolean }) actions = true
   @property() heading = ''
+  /** Weak secondary text beside the heading (the app id, when a display name
+      is declared). Empty renders the heading alone. */
+  @property() headingSecondary = ''
+  /** Heading hover title (defaults to the heading itself). */
+  @property() headingTitle = ''
   @property() caption = ''
   @property() emptyText = '暂无程序'
 
@@ -122,6 +128,12 @@ export class AkProgramTable extends LitElement {
       font-size: var(--ak-fs-lg);
       font-weight: 600;
       color: var(--ak-text-bright);
+    }
+    .table-title .secondary {
+      margin-left: var(--ak-space-2);
+      font-size: var(--ak-fs-sm);
+      font-weight: 500;
+      color: var(--ak-text-faint);
     }
     .caption {
       flex: 0 0 auto;
@@ -490,7 +502,11 @@ export class AkProgramTable extends LitElement {
       <div class="table-head">
         <div class="titles">
           ${this.heading
-            ? html`<h2 class="table-title" title=${this.heading}>${this.heading}</h2>`
+            ? html`<h2 class="table-title" title=${this.headingTitle || this.heading}>
+                ${this.heading}${this.headingSecondary
+                  ? html`<span class="secondary">${this.headingSecondary}</span>`
+                  : nothing}
+              </h2>`
             : nothing}
           <span class="caption">${this.caption || `${this.programs.length} 个程序`}</span>
         </div>
@@ -565,7 +581,9 @@ export class AkProgramTable extends LitElement {
                       </span>
                     </td>
                     ${this.showApp
-                      ? html`<td class="app-cell" title=${p.app}>${p.app}</td>`
+                      ? html`<td class="app-cell" title=${appTitle(p)}>
+                          ${isStandalone(p) ? '-' : appLabel(p)}
+                        </td>`
                       : nothing}
                     <td class="status">
                       <ak-status-badge

@@ -148,6 +148,30 @@ describe('program-table', () => {
     withApp.remove()
   })
 
+  it('shows the app display name while the title keeps the app id', async () => {
+    const el = await mount({
+      showApp: true,
+      programs: [
+        program('web', { app_name: '商城前台', description: '面向顾客的前端' }),
+        program('api', { app_name: null }),
+      ],
+    })
+    const rows = [...el.shadowRoot!.querySelectorAll('tbody tr[data-program]')]
+    const named = rows.find((r) => r.getAttribute('data-program') === 'web')!
+    const cell = named.querySelector('td.app-cell')!
+    expect(cell.textContent?.trim()).toBe('商城前台')
+    expect(cell.getAttribute('title')).toContain('demo')
+    expect(cell.getAttribute('title')).toContain('面向顾客的前端')
+    // Undeclared display name: the bare app id, title stays the id.
+    const bare = rows.find((r) => r.getAttribute('data-program') === 'api')!
+    const bareCell = bare.querySelector('td.app-cell')!
+    expect(bareCell.textContent?.trim()).toBe('demo')
+    expect(bareCell.getAttribute('title')).toBe('demo')
+    // Row identity is still the app id.
+    expect(named.getAttribute('data-app')).toBe('demo')
+    el.remove()
+  })
+
   it('shows placeholders for absent metrics and keeps the restart count real', async () => {
     const el = await mount({
       programs: [

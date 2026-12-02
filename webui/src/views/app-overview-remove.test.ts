@@ -7,7 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '../views/app-overview.js'
-import type { AkAppOverview } from './app-overview.js'
+import { AkAppOverview } from './app-overview.js'
 import type { AkProgramTable } from '../components/program-table.js'
 import { ConsoleStore } from '../lib/store.js'
 import { MSG, type ProgramInfo, type StatusDoc } from '../lib/types.js'
@@ -328,6 +328,44 @@ describe('app overview program table (redesign)', () => {
     expect(table.shadowRoot!.textContent).toContain('restart budget exhausted')
     // Page-level summary alert so a fatal program is not only a tinted row.
     expect(view.shadowRoot!.querySelector('.callout-error')!.textContent).toContain('sick')
+    view.remove()
+  })
+
+  it('titles the app with its display name, shows the full desc, and confirms removal by 显示名 (id)', async () => {
+    ws.serverFrame(
+      snapshotFrame(
+        baseDoc([
+          {
+            ...program('alpha', 'web', 'running'),
+            app_name: '商城前台',
+            description: '面向顾客的前端\n第二行说明',
+          },
+          program('beta', 'job', 'running'),
+        ]),
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 0))
+    await new Promise((r) => setTimeout(r, 0))
+    const { view } = await mount()
+
+    expect(view.shadowRoot!.querySelector('h1')!.textContent).toBe('商城前台')
+    expect(view.shadowRoot!.querySelector('.app-id')!.textContent).toBe('alpha')
+    const desc = view.shadowRoot!.querySelector('.page-desc')!
+    expect(desc.textContent).toContain('面向顾客的前端')
+    expect(desc.textContent).toContain('第二行说明')
+    // The line break is preserved by layout, not collapsed.
+    const styleText = (AkAppOverview.styles as unknown as Array<{ cssText: string }>)
+      .map((s) => s.cssText)
+      .join('')
+    expect(styleText).toContain('white-space: pre-wrap')
+
+    // Routing/actions keep the app id; only the confirmation text is prettier.
+    const confirm = vi.fn().mockReturnValue(false)
+    vi.stubGlobal('confirm', confirm)
+    view.shadowRoot!.querySelector<HTMLButtonElement>('button[data-kind="remove"]')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(String(confirm.mock.calls[0]![0])).toContain('商城前台 (alpha)')
+    expect(fetch).not.toHaveBeenCalled()
     view.remove()
   })
 
