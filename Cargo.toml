@@ -35,6 +35,9 @@ tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "syn
 toml = "1.1"
 toml_edit = "0.25"
 tower-http = { version = "0.7", features = ["compression-gzip"] }
+# Display-width aware table layout (app-id-name-desc D8): East Asian wide
+# characters occupy two columns, so mixed CJK/ASCII tables stay aligned.
+unicode-width = "0.2"
 # 控制面/健康探测均为本地 http，无需 TLS（砍掉 rustls + ring）
 ureq = { version = "3.4", default-features = false }
 

@@ -14,6 +14,7 @@ import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 import { ApiError } from '../lib/api.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
+import { appLabel, appQualified, appSecondary, type AppLabelled } from '../lib/app-label.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
@@ -63,6 +64,26 @@ export class AkAppOverview extends LitElement {
         align-items: center;
         gap: var(--ak-space-2);
         flex-wrap: wrap;
+      }
+      .title-row {
+        display: flex;
+        align-items: baseline;
+        gap: var(--ak-space-2);
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+      .app-id {
+        color: var(--ak-text-faint);
+        font-size: var(--ak-fs-sm);
+        font-weight: 500;
+      }
+      /* The declared desc is shown in full under the title, line breaks kept. */
+      .page-desc {
+        margin: var(--ak-space-1) 0 0;
+        color: var(--ak-text-dim);
+        font-size: var(--ak-fs-sm);
+        white-space: pre-wrap;
+        max-width: 80ch;
       }
       .btn {
         display: inline-flex;
@@ -172,6 +193,12 @@ export class AkAppOverview extends LitElement {
     return this.console?.snapshot.doc?.programs.filter((p) => p.app === app) ?? []
   }
 
+  /** The app's metadata carriers for the label helpers (app id fallback when
+      the projection has no row for this app yet). */
+  private appMeta(programs: ProgramInfo[]): AppLabelled {
+    return programs[0] ?? { app: this.app, app_name: null, description: null }
+  }
+
   private pendingSet(): Set<string> {
     return new Set(
       (this.console?.snapshot.doc?.pending.programs ?? [])
@@ -213,6 +240,9 @@ export class AkAppOverview extends LitElement {
   private async onRemove(): Promise<void> {
     if (this.removing) return
     const programs = this.programsOf(this.app)
+    // Confirmation names the target as `显示名 (app id)` (bare id when the
+    // app declares no display name); the request still addresses the id.
+    const target = appQualified(this.appMeta(programs))
     const live = programs.filter(
       (p) => p.state === 'running' || p.state === 'starting' || p.state === 'backoff',
     )
@@ -223,7 +253,7 @@ export class AkAppOverview extends LitElement {
       : ''
     if (
       !window.confirm(
-        `移除 app「${this.app}」？\n` +
+        `移除 app「${target}」？\n` +
           '将删除其注册记录；若配置位于 app_dir 内且由脚手架生成，该配置文件会一并删除；\n' +
           '外部部署配置本体保留，日志文件不受影响。\n' +
           '移除不会自动停止任何程序，也不影响其他应用。' +
@@ -277,12 +307,18 @@ export class AkAppOverview extends LitElement {
 
   render() {
     const programs = this.programsOf(this.app)
+    const meta = this.appMeta(programs)
+    const secondary = appSecondary(meta)
     const pendingSet = this.pendingSet()
     const fatal = programs.filter((p) => p.state === 'fatal')
     return html`
       <header class="page-head">
         <div>
-          <h1 class="page-title">${this.app}</h1>
+          <div class="title-row">
+            <h1 class="page-title">${appLabel(meta)}</h1>
+            ${secondary ? html`<span class="app-id">${secondary}</span>` : nothing}
+          </div>
+          ${meta.description ? html`<p class="page-desc">${meta.description}</p>` : nothing}
           <p class="page-sub">${programs.length} 个程序</p>
         </div>
         <div class="head-actions">

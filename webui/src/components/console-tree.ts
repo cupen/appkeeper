@@ -17,6 +17,7 @@
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
 import { navigate } from '../router.js'
+import { appLabel, appSecondary, appTitle, type AppLabelled } from '../lib/app-label.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { stateLabel } from '../lib/format.js'
 
@@ -67,6 +68,18 @@ export class AkConsoleTree extends LitElement {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    /* App id beside the display name: present only when a display name is
+       declared, weak enough to stay secondary, single-line with ellipsis. */
+    .app-link .id {
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: var(--ak-fs-xs, 0.72rem);
+      font-weight: 500;
+      color: var(--ak-text-faint);
     }
     .app-link .count {
       flex: 0 0 auto;
@@ -193,34 +206,45 @@ export class AkConsoleTree extends LitElement {
     `
   }
 
+  /** A tree app always has at least one program in practice; fall back to the
+      bare id if not, so the label helpers still have an input. */
+  private appMeta(app: TreeApp): AppLabelled {
+    return app.programs[0] ?? { app: app.name, app_name: null, description: null }
+  }
+
+  private renderApp(app: TreeApp) {
+    const meta = this.appMeta(app)
+    const secondary = appSecondary(meta)
+    return html`
+      <section class="app" data-app=${app.name}>
+        <a
+          class="app-link"
+          href=${`/app/${encodeURIComponent(app.name)}`}
+          data-active=${app.name === this.selectedApp}
+          aria-label=${`${appTitle(meta)}，${app.programs.length} 个程序`}
+          title=${appTitle(meta)}
+          @click=${(e: MouseEvent) => this.go(e, `/app/${encodeURIComponent(app.name)}`)}
+        >
+          <span aria-hidden="true">▤</span>
+          <span class="name">${appLabel(meta)}</span>
+          ${secondary ? html`<span class="id">${secondary}</span>` : nothing}
+          <span class="count">${app.programs.length}</span>
+        </a>
+        ${app.programs.length > 0
+          ? html`<div class="progs" role="group" aria-label=${`${app.name} 的程序`}>
+              ${app.programs.map((p) => this.renderProgram(p, app.name))}
+            </div>`
+          : nothing}
+      </section>
+    `
+  }
+
   render() {
     if (this.apps.length === 0 && this.standalonePrograms.length === 0) {
       return html`<div class="empty">没有已注册的应用或散装程序（ak add / ak run 注册后出现在这里）</div>`
     }
     return html`
-      ${this.apps.map(
-        (app) => html`
-          <section class="app" data-app=${app.name}>
-            <a
-              class="app-link"
-              href=${`/app/${encodeURIComponent(app.name)}`}
-              data-active=${app.name === this.selectedApp}
-              aria-label=${`${app.name}，${app.programs.length} 个程序`}
-              title=${app.name}
-              @click=${(e: MouseEvent) => this.go(e, `/app/${encodeURIComponent(app.name)}`)}
-            >
-              <span aria-hidden="true">▤</span>
-              <span class="name">${app.name}</span>
-              <span class="count">${app.programs.length}</span>
-            </a>
-            ${app.programs.length > 0
-              ? html`<div class="progs" role="group" aria-label=${`${app.name} 的程序`}>
-                  ${app.programs.map((p) => this.renderProgram(p, app.name))}
-                </div>`
-              : nothing}
-          </section>
-        `,
-      )}
+      ${this.apps.map((app) => this.renderApp(app))}
       ${this.standalonePrograms.length > 0
         ? html`<section class="standalone" aria-label="散装程序">
             <div class="section-label">散装程序</div>

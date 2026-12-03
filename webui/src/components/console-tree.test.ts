@@ -166,4 +166,43 @@ describe('ak-console-tree', () => {
     expect(el.shadowRoot!.querySelectorAll('.app .progs a.prog')).toHaveLength(5)
     el.remove()
   })
+
+  it('labels app nodes with the display name and a secondary app id', async () => {
+    const named = (app: string, appName: string, desc: string | null): TreeApp => ({
+      name: app,
+      programs: [{ ...program(app, 'web', 'running'), app_name: appName, description: desc }],
+    })
+    const el = document.createElement('ak-console-tree') as AkConsoleTree
+    // Same display name: the secondary app id must keep them distinguishable.
+    el.apps = [
+      named('shop-web', '同名应用', '面向顾客的前端\n第二行'),
+      named('shop-admin', '同名应用', null),
+    ]
+    document.body.appendChild(el)
+    await el.updateComplete
+
+    const links = [...el.shadowRoot!.querySelectorAll('a.app-link')]
+    expect(links.map((a) => a.querySelector('.name')!.textContent)).toEqual([
+      '同名应用',
+      '同名应用',
+    ])
+    expect(links.map((a) => a.querySelector('.id')!.textContent)).toEqual(['shop-web', 'shop-admin'])
+    // Addressing still uses the app id, never the display name.
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(['/app/shop-web', '/app/shop-admin'])
+    expect(links[0]!.getAttribute('title')).toContain('同名应用 (shop-web)')
+    expect(links[0]!.getAttribute('title')).toContain('面向顾客的前端')
+    expect(links[0]!.getAttribute('aria-label')).toContain('shop-web')
+
+    // An undeclared display name renders the bare app id and no secondary id.
+    const bare = document.createElement('ak-console-tree') as AkConsoleTree
+    bare.apps = apps()
+    document.body.appendChild(bare)
+    await bare.updateComplete
+    const bareLink = bare.shadowRoot!.querySelector('.app-link')!
+    expect(bareLink.querySelector('.name')!.textContent).toBe('demo')
+    expect(bareLink.querySelector('.id')).toBeNull()
+    expect(bareLink.getAttribute('title')).toBe('demo')
+    el.remove()
+    bare.remove()
+  })
 })

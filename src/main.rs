@@ -94,10 +94,10 @@ enum Cmd {
     },
     /// Register and start a new command line as a standalone program (daemon
     /// required). The record lives in `app_dir/adhoc/` and is addressed by its
-    /// program name; `--name` is optional (the command stem is used, and an
-    /// occupied name advances to `<stem>-N`). A same-name record is refused
-    /// with 409; `--force` overwrites a tool-generated `adhoc/` record
-    /// (identical config is a no-op)
+    /// app id; `--id` is optional (the command stem is used, and an occupied
+    /// name advances to `<stem>-N`). A same-name record is refused with 409;
+    /// `--force` overwrites a tool-generated `adhoc/` record (identical config
+    /// is a no-op)
     Run {
         /// The command line: everything after `--`
         #[arg(
@@ -111,13 +111,13 @@ enum Cmd {
         /// The command line as one shell-like string
         #[arg(long = "cmd", value_name = "COMMAND")]
         cmd_str: Option<String>,
-        /// Standalone program name (default: the command stem, deduplicated
-        /// as `<stem>-N`; a single program name — `/` is not allowed)
-        #[arg(long = "name", value_name = "PROGRAM")]
-        name: Option<String>,
-        /// Standalone program description
-        #[arg(long = "description")]
-        description: Option<String>,
+        /// App id (default: the command stem, deduplicated as `<stem>-N`;
+        /// a single name — `/` is not allowed)
+        #[arg(long = "id", value_name = "APP")]
+        id: Option<String>,
+        /// Human-facing description of the standalone program
+        #[arg(long = "desc")]
+        desc: Option<String>,
         /// Ad-hoc restart policy: no | on-failure | always | unless-stopped
         #[arg(long = "restart", value_parser = ["no", "on-failure", "always", "unless-stopped"])]
         restart: Option<String>,
@@ -253,11 +253,16 @@ enum Cmd {
         /// or `compose ./up`)
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// App name (default: directory or executable name; `all` is reserved)
-        #[arg(long = "name")]
+        /// App id (default: the config's declared id, else the directory or
+        /// executable name; `all` is reserved)
+        #[arg(long = "id", value_name = "APP")]
+        id: Option<String>,
+        /// Human-facing display name (never used for addressing)
+        #[arg(long = "name", value_name = "NAME")]
         name: Option<String>,
-        #[arg(long = "description")]
-        description: Option<String>,
+        /// Human-facing description
+        #[arg(long = "desc", value_name = "TEXT")]
+        desc: Option<String>,
         /// Restart policy for this app: no | on-failure | always | unless-stopped
         #[arg(long = "restart", value_parser = ["no", "on-failure", "always", "unless-stopped"])]
         restart: Option<String>,
@@ -329,9 +334,11 @@ is the single source of truth."
         /// Declaration file (any name; default: <DIR>/.appkeeper.toml)
         #[arg(short = 'f', long = "file", value_name = "FILE")]
         file: Option<PathBuf>,
-        /// App name (default: the declaration directory's name; `all` is reserved)
-        #[arg(long = "name", value_name = "APP")]
-        name: Option<String>,
+        /// App id (default: the declared `[app] id`, else the declaration
+        /// directory's name; `all` is reserved). The declaration is the single
+        /// source of truth for the display name (`[app] name`) and `desc`.
+        #[arg(long = "id", value_name = "APP")]
+        id: Option<String>,
         /// Skip the update confirmation (the non-interactive yes: stop, rewrite,
         /// restart on a same-name record)
         #[arg(long = "force")]
@@ -411,7 +418,7 @@ fn main() {
     // same reason — the error must carry the per-form migration hint.
     reject_removed_run();
     // The `--app` flag was removed (add-standalone-programs D1/D6): `run`
-    // names with `--name`, the management verbs address a positional target.
+    // names with `--id`, the management verbs address a positional target.
     // Intercepted so the error carries the migration hint instead of clap's
     // generic "unexpected argument" (control-plane spec).
     reject_removed_app_flag();
@@ -608,7 +615,7 @@ fn removed_run_hint(detach: bool) -> String {
 }
 
 /// The verbs whose target grammar replaced the `--app` flag
-/// (add-standalone-programs D6): `run` names with `--name`, the management
+/// (add-standalone-programs D6): `run` names with `--id`, the management
 /// verbs address a positional target.
 const TARGET_GRAMMAR_VERBS: [&str; 6] = ["start", "stop", "restart", "apply", "remove", "run"];
 
@@ -654,12 +661,12 @@ fn removed_app_flag_form(args: &[String]) -> Option<&str> {
 }
 
 /// The migration hint for the removed `--app` flag (add-standalone-programs
-/// D1/D6): `run` registers a standalone program by `--name`; the management
+/// D1/D6): `run` registers a standalone program by `--id`; the management
 /// verbs take the target positionally.
 fn removed_app_flag_hint(verb: &str) -> String {
     if verb == "run" {
         "`--app` has been removed — `run` registers a standalone program; \
-         use `--name <program>`"
+         use `--id <app>`"
             .to_string()
     } else {
         format!(
@@ -703,14 +710,13 @@ fn daemon_usage_error(old_unit: bool) -> String {
 /// The content-tuning flags the `compose` path form carries and `compose up`
 /// MUST refuse (app-registry spec: the declaration file is the single content
 /// source of truth).
-const COMPOSE_UP_TWEAK_FLAGS: [&str; 8] = [
+const COMPOSE_UP_TWEAK_FLAGS: [&str; 7] = [
     "--restart",
     "--restart-backoff",
     "--priority",
     "--args",
     "--env",
     "--workdir",
-    "--description",
     "--apply",
 ];
 
@@ -738,9 +744,15 @@ fn compose_up_form_end(args: &[String]) -> Option<usize> {
     let mut j = i + 1;
     while j < args.len() {
         match args[j].as_str() {
-            "--name" | "--description" | "--restart" | "--restart-backoff" | "--args" | "--env"
-            | "--workdir" => j += 2, // flag + its value
-            _ if args[j].starts_with("--name=") || args[j].starts_with("--env=") => j += 1,
+            "--id" | "--name" | "--desc" | "--restart" | "--restart-backoff" | "--args"
+            | "--env" | "--workdir" => j += 2, // flag + its value
+            _ if args[j].starts_with("--id=")
+                || args[j].starts_with("--name=")
+                || args[j].starts_with("--desc=")
+                || args[j].starts_with("--env=") =>
+            {
+                j += 1
+            }
             _ if args[j].starts_with('-') => j += 1,
             _ => break,
         }
@@ -759,10 +771,16 @@ fn compose_up_tweak_flags(args: &[String]) -> Vec<String> {
     while i < args.len() {
         let tok = args[i].as_str();
         match tok {
-            // Legal value-taking flags: skip the value so a file named
-            // `--restart` is not misread as a flag.
-            "-f" | "--file" | "--name" => i += 2,
-            _ if tok.starts_with("--file=") || tok.starts_with("--name=") => i += 1,
+            // Value-taking flags: skip the value so a file named `--restart`
+            // is not misread (`--name`/`--desc` are refused separately).
+            "-f" | "--file" | "--id" | "--name" | "--desc" => i += 2,
+            _ if tok.starts_with("--file=")
+                || tok.starts_with("--id=")
+                || tok.starts_with("--name=")
+                || tok.starts_with("--desc=") =>
+            {
+                i += 1
+            }
             other => {
                 let flag = other.split('=').next().unwrap_or(other);
                 if COMPOSE_UP_TWEAK_FLAGS.contains(&flag) && !found.iter().any(|f| f == flag) {
@@ -785,14 +803,76 @@ fn compose_up_tweak_error(flags: &[String]) -> String {
     )
 }
 
+/// The identity flags `compose up` refuses: the display name and `desc` ride
+/// the declaration file's `[app]` table (app-registry spec).
+const COMPOSE_UP_IDENTITY_FLAGS: [&str; 2] = ["--name", "--desc"];
+
+/// The identity flags present on the `compose up` form (empty when the form
+/// does not match). Both positions count: `compose --name X up` and
+/// `compose up --name X` are the same usage error.
+fn compose_up_identity_flags(args: &[String]) -> Vec<String> {
+    let Some(up_end) = compose_up_form_end(args) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for tok in &args[..up_end] {
+        let flag = tok.split('=').next().unwrap_or(tok);
+        if COMPOSE_UP_IDENTITY_FLAGS.contains(&flag) && !found.iter().any(|f| f == flag) {
+            found.push(flag.to_string());
+        }
+    }
+    let mut i = up_end;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match tok {
+            // Skip the values of the legal value-taking flags.
+            "-f" | "--file" | "--id" | "-e" | "--env" => i += 2,
+            _ if tok.starts_with("--file=")
+                || tok.starts_with("--id=")
+                || tok.starts_with("--env=") =>
+            {
+                i += 1
+            }
+            other => {
+                let flag = other.split('=').next().unwrap_or(other);
+                if COMPOSE_UP_IDENTITY_FLAGS.contains(&flag) && !found.iter().any(|f| f == flag) {
+                    found.push(flag.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    found
+}
+
+/// The usage error for identity flags on `compose up` (app-registry spec:
+/// the display name and `desc` are declaration content, not CLI overrides).
+fn compose_up_identity_error(flags: &[String]) -> String {
+    format!(
+        "`compose up` does not accept {} — set the display name and desc in the \
+         declaration file's `[app]` table (`name` / `desc`), then run `compose up` again",
+        flags.join(", ")
+    )
+}
+
+/// The usage error the `compose up` form deserves, if any: identity flags
+/// first (their own message), then content-tuning flags.
+fn compose_up_flag_error(args: &[String]) -> Option<String> {
+    let identity = compose_up_identity_flags(args);
+    if !identity.is_empty() {
+        return Some(compose_up_identity_error(&identity));
+    }
+    let tweaks = compose_up_tweak_flags(args);
+    (!tweaks.is_empty()).then(|| compose_up_tweak_error(&tweaks))
+}
+
 /// Exit-2 interception of the tweak flags on the `compose up` form.
 fn reject_compose_up_tweak_flags() {
     let args = argv();
-    let flags = compose_up_tweak_flags(&args);
-    if flags.is_empty() {
+    let Some(msg) = compose_up_flag_error(&args) else {
         return;
-    }
-    eprintln!("ak: error: {}", compose_up_tweak_error(&flags));
+    };
+    eprintln!("ak: error: {msg}");
     std::process::exit(EXIT_CONFIG);
 }
 
@@ -896,8 +976,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Some(Cmd::Run {
             cmd,
             cmd_str,
-            name,
-            description,
+            id,
+            desc,
             restart,
             restart_backoff,
             envs,
@@ -920,8 +1000,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 &config_path,
                 cmd,
                 cmd_str.as_deref(),
-                name.as_deref(),
-                description.as_deref(),
+                id.as_deref(),
+                desc.as_deref(),
                 restart.as_deref(),
                 *restart_backoff,
                 envs,
@@ -1069,7 +1149,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 Some(ComposeSub::Up {
                     dir,
                     file,
-                    name,
+                    id,
                     force,
                     envs,
                     json,
@@ -1079,15 +1159,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
             &config_path,
             dir.as_deref(),
             file.as_deref(),
-            name.as_deref(),
+            id.as_deref(),
             *force,
             envs,
             *json,
         ),
         Some(Cmd::Compose {
             path,
+            id,
             name,
-            description,
+            desc,
             restart,
             restart_backoff,
             priority,
@@ -1138,8 +1219,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             };
 
             let opts = AddOptions {
-                name: name.clone(),
-                description: description.clone(),
+                id: id.clone(),
+                display_name: name.clone(),
+                desc: desc.clone(),
                 restart: restart_policy,
                 restart_backoff: *restart_backoff,
                 priority: *priority,
@@ -1197,6 +1279,9 @@ fn print_add_result(result: &registry::AddResult) {
     if result.scaffolded {
         println!("generated {}", result.file.display());
         println!("app[{}] program[{}]", result.app, result.program);
+        if let Some(name) = &result.display_name {
+            println!("  name:     {name}");
+        }
         println!("  command:  {}", result.command);
         if result.args.is_empty() {
             println!("  args:     (none)");
@@ -1220,6 +1305,9 @@ fn print_add_result(result: &registry::AddResult) {
         }
     } else {
         println!("app[{}] registered", result.app);
+        if let Some(name) = &result.display_name {
+            println!("  name:     {name}");
+        }
     }
 }
 
@@ -1346,8 +1434,9 @@ fn ps_registry_rows(config: &DaemonConfig, config_dir: &Path) -> Result<Vec<shel
             .into_iter()
             .map(|a| shell::RegistryRow {
                 name: a.name,
+                display_name: a.display_name,
                 path: a.path.display().to_string(),
-                description: a.description,
+                description: a.desc,
                 origin: a.origin,
             })
             .collect(),
@@ -1489,9 +1578,10 @@ fn ps_cmd(config_path: &Path, all: bool, out: &str) -> Result<()> {
 /// recognized flag (design D1 / app-registry spec examples).
 #[derive(Debug, Default, PartialEq)]
 struct AdhocFlags {
-    /// The standalone program name (`--name`; `--app` was removed).
-    name: Option<String>,
-    description: Option<String>,
+    /// The app id (`--id`; `--name` was retired to the display-name flag of
+    /// `compose` and `--app` was removed).
+    id: Option<String>,
+    desc: Option<String>,
     restart: Option<String>,
     restart_backoff: Option<f64>,
     envs: Vec<String>,
@@ -1509,8 +1599,8 @@ fn split_adhoc_trailing(
     trailing: &[String],
 ) -> std::result::Result<(Vec<String>, AdhocFlags), String> {
     const FLAGS: [&str; 7] = [
-        "--name",
-        "--description",
+        "--id",
+        "--desc",
         "--restart",
         "--restart-backoff",
         "--env",
@@ -1545,8 +1635,8 @@ fn split_adhoc_trailing(
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match flag.as_str() {
-            "--name" => flags.name = Some(take_value(&mut i)?),
-            "--description" => flags.description = Some(take_value(&mut i)?),
+            "--id" => flags.id = Some(take_value(&mut i)?),
+            "--desc" => flags.desc = Some(take_value(&mut i)?),
             "--restart" => flags.restart = Some(take_value(&mut i)?),
             "--restart-backoff" => {
                 let v = take_value(&mut i)?;
@@ -1579,8 +1669,8 @@ fn run_adhoc(
     config_path: &Path,
     trailing: &[String],
     cmd_str: Option<&str>,
-    name: Option<&str>,
-    description: Option<&str>,
+    id: Option<&str>,
+    desc: Option<&str>,
     restart: Option<&str>,
     restart_backoff: Option<f64>,
     envs: &[String],
@@ -1589,7 +1679,7 @@ fn run_adhoc(
     json: bool,
 ) -> Result<()> {
     // For the `--` form the scaffold flags may ride after the command line
-    // (`run -- node server.js --name worker`); split them out here.
+    // (`run -- node server.js --id worker`); split them out here.
     let (argv, flags) = if cmd_str.is_some() {
         (Vec::new(), AdhocFlags::default())
     } else {
@@ -1602,8 +1692,8 @@ fn run_adhoc(
         }
     };
     // clap-level flags (before `--`) win when set; otherwise the trailing ones.
-    let name = flags.name.as_deref().or(name);
-    let description = flags.description.as_deref().or(description);
+    let id = flags.id.as_deref().or(id);
+    let desc = flags.desc.as_deref().or(desc);
     let restart = flags.restart.as_deref().or(restart);
     let restart_backoff = flags.restart_backoff.or(restart_backoff);
     let workdir = flags.workdir.as_deref().or(workdir);
@@ -1613,7 +1703,7 @@ fn run_adhoc(
     // A run name is a program name, never a target expression: `/`, empty
     // values and the reserved `all` are exit-2 usage errors with no request
     // sent and no `app_dir` side effects (add-standalone-programs D1).
-    if let Some(n) = name
+    if let Some(n) = id
         && let Err(e) = crate::supervisor::validate_standalone_name(n)
     {
         eprintln!("ak: error: {e}");
@@ -1669,12 +1759,12 @@ fn run_adhoc(
         std::process::exit(EXIT_UNREACHABLE);
     }
     let body = serde_json::json!({
-        "name": name,
+        "name": id,
         "command": command.display().to_string(),
         "args": args,
         "env": env,
         "work_dir": workdir.map(|p| p.display().to_string()),
-        "description": description,
+        "description": desc,
         "restart": restart,
         "restart_backoff": restart_backoff,
         "register_only": register_only,
@@ -2514,7 +2604,7 @@ fn compose_up_cmd(
     config_path: &Path,
     dir: Option<&Path>,
     file: Option<&Path>,
-    name: Option<&str>,
+    id: Option<&str>,
     force: bool,
     envs: &[String],
     json: bool,
@@ -2526,7 +2616,7 @@ fn compose_up_cmd(
         Ok(v) => v,
         Err(code) => std::process::exit(code),
     };
-    // 1. Client-side resolution: declaration file, base dir, app name. All
+    // 1. Client-side resolution: declaration file, base dir, app id. All
     //    failures here are config-class errors with zero side effects and no
     //    daemon contact (app-registry spec: 找不到声明文件 / 保留字与非法名).
     let decl = match compose_up_declaration_path(dir, file) {
@@ -2545,7 +2635,7 @@ fn compose_up_cmd(
             std::process::exit(EXIT_CONFIG);
         }
     };
-    let app = match compose_up_app_name(&base_dir, name) {
+    let app = match compose_up_app_name(&base_dir, id, declared_id(&content)) {
         Ok(n) => n,
         Err(msg) => {
             eprintln!("ak: error: {msg}");
@@ -2744,33 +2834,43 @@ fn compose_up_base_dir(decl: &Path) -> std::result::Result<PathBuf, String> {
     })
 }
 
-/// The compose-up app name: `--name` wins; the default is the declaration
-/// directory's name. Both must pass the shared naming rules and never be the
-/// reserved `all` — validated before any daemon contact (zero side effects).
+/// The declaration's `[app] id`, if the declaration parses. A parse failure is
+/// treated as "undeclared" here: the daemon reports the real parse error at
+/// the preview stage (design D3).
+fn declared_id(content: &str) -> Option<String> {
+    toml::from_str::<config::AppRaw>(content)
+        .ok()
+        .and_then(|raw| raw.app.and_then(|m| m.id))
+}
+
+/// The compose-up app id (design D3): `--id` wins, else the declared
+/// `[app] id`, else the declaration directory's name. The shared cascade
+/// rejects a declared/explicit mismatch before any daemon contact; the final
+/// id must pass the naming rules and never be the reserved `all`.
 fn compose_up_app_name(
     base_dir: &Path,
-    override_name: Option<&str>,
+    override_id: Option<&str>,
+    declared: Option<String>,
 ) -> std::result::Result<String, String> {
-    let name = match override_name {
-        Some(n) => n.to_string(),
-        None => base_dir
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "app".to_string()),
-    };
-    if config::RESERVED_APP_NAMES.contains(&name.as_str()) {
+    let fallback = base_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "app".to_string());
+    let id = registry::app_id(override_id, declared.as_deref(), &fallback)
+        .map_err(|e| format!("{e:#}"))?;
+    if config::RESERVED_APP_NAMES.contains(&id.as_str()) {
         return Err(format!(
-            "app name {name:?} is reserved: `ak apply all` means apply-all; choose another --name"
+            "app id {id:?} is reserved: `ak apply all` means apply-all; choose another --id"
         ));
     }
-    if !config::is_valid_name(&name) {
+    if !config::is_valid_name(&id) {
         return Err(format!(
-            "app name {name:?} is invalid: {} (pass --name to choose one)",
+            "app id {id:?} is invalid: {} (pass --id to choose one)",
             config::NAME_RULE
         ));
     }
-    Ok(name)
+    Ok(id)
 }
 
 /// What `compose up` does after the preview (add-compose-up D6 / app-registry
@@ -4482,7 +4582,7 @@ mod cli_verb_tests {
     }
 
     /// 5.4 / D6: the removed `--app` flag is intercepted with the migration
-    /// hint (`run` names with `--name`, management verbs take a positional
+    /// hint (`run` names with `--id`, management verbs take a positional
     /// target).
     #[test]
     fn removed_app_flag_migration_hints() {
@@ -4505,18 +4605,74 @@ mod cli_verb_tests {
         assert_eq!(s(&["compose", "--app", "x"]), None);
         assert_eq!(s(&[]), None);
         let run_hint = removed_app_flag_hint("run");
-        assert!(run_hint.contains("--name"), "{run_hint}");
+        assert!(run_hint.contains("--id"), "{run_hint}");
         let start_hint = removed_app_flag_hint("start");
         assert!(start_hint.contains("<app>/all"), "{start_hint}");
     }
 
-    /// 5.1 / D1: a run `--name` is a program name — `/` (target syntax) is
+    /// 5.1 / D1: a run `--id` is a program name — `/` (target syntax) is
     /// rejected with exit 2 by the shared validator.
     #[test]
     fn run_name_rejects_target_syntax() {
         assert!(crate::supervisor::validate_standalone_name("gateway/api").is_err());
         assert!(crate::supervisor::validate_standalone_name("all").is_err());
         assert!(crate::supervisor::validate_standalone_name("agent").is_ok());
+    }
+
+    /// 2.4: the retired `run` flags are unknown arguments (clap exits 2), the
+    /// same path the removed `--app` takes.
+    #[test]
+    fn run_retired_identity_flags_are_unknown() {
+        assert!(parse_err(&["run", "--name", "x", "--", "true"]).contains("unexpected argument"));
+        assert!(
+            parse_err(&["run", "--description", "x", "--", "true"]).contains("unexpected argument")
+        );
+        // The new flags parse: `--id` names, `--desc` describes.
+        match parse(&["run", "--id", "web", "--desc", "demo", "--cmd", "true"]).cmd {
+            Some(Cmd::Run { id, desc, .. }) => {
+                assert_eq!(id.as_deref(), Some("web"));
+                assert_eq!(desc.as_deref(), Some("demo"));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    /// 2.5: the help text uses "app id" for identity and exposes the new flag
+    /// sets (`compose`/`compose up`: --id; `compose`: --name/--desc; `run`:
+    /// --id/--desc).
+    #[test]
+    fn identity_help_uses_app_id_wording_and_new_flags() {
+        let mut root = Cli::command();
+        let compose = root
+            .find_subcommand_mut("compose")
+            .expect("compose subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(compose.contains("--id"), "{compose}");
+        assert!(compose.to_lowercase().contains("app id"), "{compose}");
+        assert!(compose.contains("--name"), "{compose}");
+        assert!(compose.contains("--desc"), "{compose}");
+        assert!(!compose.contains("--description"), "{compose}");
+
+        let mut root = Cli::command();
+        let run = root
+            .find_subcommand_mut("run")
+            .expect("run subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(run.contains("--id"), "{run}");
+        assert!(run.contains("--desc"), "{run}");
+        assert!(!run.contains("--name"), "{run}");
+        assert!(!run.contains("--description"), "{run}");
+
+        let mut root = Cli::command();
+        let up = root
+            .find_subcommand_mut("compose")
+            .and_then(|c| c.find_subcommand_mut("up"))
+            .expect("compose up subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(up.contains("--id"), "{up}");
     }
 
     /// The removed daemon form of `run` is recognized before clap (design D2):
@@ -4569,7 +4725,7 @@ mod cli_verb_tests {
     }
 
     /// `run` carries no positional start form and no `--app` flag: the
-    /// naming flag is `--name`; a trailing `--app` belongs to the command
+    /// naming flag is `--id`; a trailing `--app` belongs to the command
     /// line (add-standalone-programs D1).
     #[test]
     fn run_start_forms_are_gone() {
@@ -4585,17 +4741,17 @@ mod cli_verb_tests {
         };
         let (argv, flags) = split_adhoc_trailing(&cmd).unwrap();
         assert_eq!(argv, vec!["python", "-c", "x", "--app", "demo"]);
-        assert!(flags.name.is_none());
-        // `--name` is the naming flag in the trailing region too.
+        assert!(flags.id.is_none());
+        // `--id` is the naming flag in the trailing region too.
         let (argv, flags) = split_adhoc_trailing(&[
             "node".into(),
             "server.js".into(),
-            "--name".into(),
+            "--id".into(),
             "worker".into(),
         ])
         .unwrap();
         assert_eq!(argv, vec!["node", "server.js"]);
-        assert_eq!(flags.name.as_deref(), Some("worker"));
+        assert_eq!(flags.id.as_deref(), Some("worker"));
     }
 
     /// The ad-hoc `--` form captures everything after `--` as the command
@@ -4606,10 +4762,10 @@ mod cli_verb_tests {
         let cli = parse(&["run", "--", "python", "-m", "http.server", "8000"]);
         match cli.cmd {
             Some(Cmd::Run {
-                cmd, cmd_str, name, ..
+                cmd, cmd_str, id, ..
             }) => {
                 assert_eq!(cmd, vec!["python", "-m", "http.server", "8000"]);
-                assert!(cmd_str.is_none() && name.is_none());
+                assert!(cmd_str.is_none() && id.is_none());
             }
             other => panic!("expected Run, got {other:?}"),
         }
@@ -4619,7 +4775,7 @@ mod cli_verb_tests {
             "--",
             "node",
             "server.js",
-            "--name",
+            "--id",
             "worker",
             "--restart",
             "unless-stopped",
@@ -4630,30 +4786,24 @@ mod cli_verb_tests {
         };
         let (argv, flags) = split_adhoc_trailing(&cmd).unwrap();
         assert_eq!(argv, vec!["node", "server.js"]);
-        assert_eq!(flags.name.as_deref(), Some("worker"));
+        assert_eq!(flags.id.as_deref(), Some("worker"));
         assert_eq!(flags.restart.as_deref(), Some("unless-stopped"));
         // `--flag=value` form too.
         let (argv, flags) =
-            split_adhoc_trailing(&["/bin/echo".into(), "hi".into(), "--name=w2".into()]).unwrap();
+            split_adhoc_trailing(&["/bin/echo".into(), "hi".into(), "--id=w2".into()]).unwrap();
         assert_eq!(argv, vec!["/bin/echo", "hi"]);
-        assert_eq!(flags.name.as_deref(), Some("w2"));
+        assert_eq!(flags.id.as_deref(), Some("w2"));
         // A missing value is a diagnostic error.
-        assert!(split_adhoc_trailing(&["x".into(), "--name".into()]).is_err());
+        assert!(split_adhoc_trailing(&["x".into(), "--id".into()]).is_err());
         // `--cmd "<string>"` is the equivalent single-string entry.
-        let cli = parse(&[
-            "run",
-            "--cmd",
-            "python -m http.server 8000",
-            "--name",
-            "web",
-        ]);
+        let cli = parse(&["run", "--cmd", "python -m http.server 8000", "--id", "web"]);
         match cli.cmd {
             Some(Cmd::Run {
-                cmd, cmd_str, name, ..
+                cmd, cmd_str, id, ..
             }) => {
                 assert!(cmd.is_empty());
                 assert_eq!(cmd_str.as_deref(), Some("python -m http.server 8000"));
-                assert_eq!(name.as_deref(), Some("web"));
+                assert_eq!(id.as_deref(), Some("web"));
             }
             other => panic!("expected Run, got {other:?}"),
         }
@@ -4679,11 +4829,11 @@ mod cli_verb_tests {
             other => panic!("expected Run, got {other:?}"),
         }
         // Trailing position: once the flag region starts (the first recognized
-        // flag), `--force` may sit at any point inside it — same as `--name`.
+        // flag), `--force` may sit at any point inside it — same as `--id`.
         for trailing in [
             vec!["python", "-m", "http.server", "--force"],
-            vec!["python", "-m", "http.server", "--name", "web", "--force"],
-            vec!["python", "-m", "http.server", "--force", "--name", "web"],
+            vec!["python", "-m", "http.server", "--id", "web", "--force"],
+            vec!["python", "-m", "http.server", "--force", "--id", "web"],
             vec!["python", "-m", "http.server", "--restart", "no", "--force"],
         ] {
             let owned: Vec<String> = trailing.iter().map(|s| s.to_string()).collect();
@@ -5432,13 +5582,13 @@ mod compose_up_tests {
             ComposeSub::Up {
                 dir,
                 file,
-                name,
+                id,
                 force,
                 envs,
                 json,
             } => {
                 assert_eq!(dir.as_deref(), None, "dir defaults to `.` in dispatch");
-                assert!(file.is_none() && name.is_none());
+                assert!(file.is_none() && id.is_none());
                 assert!(!force && !json);
                 assert!(envs.is_empty(), "no -e by default");
             }
@@ -5454,11 +5604,11 @@ mod compose_up_tests {
         match up_of(&cli) {
             ComposeSub::Up { dir, .. } => assert_eq!(dir.as_deref(), Some(Path::new("proj"))),
         }
-        let cli = parse(&["compose", "up", "-f", "up/.appkeeper.toml", "--name", "x"]);
+        let cli = parse(&["compose", "up", "-f", "up/.appkeeper.toml", "--id", "x"]);
         match up_of(&cli) {
-            ComposeSub::Up { file, name, .. } => {
+            ComposeSub::Up { file, id, .. } => {
                 assert_eq!(file.as_deref(), Some(Path::new("up/.appkeeper.toml")));
-                assert_eq!(name.as_deref(), Some("x"));
+                assert_eq!(id.as_deref(), Some("x"));
             }
         }
         let cli = parse(&["compose", "up", "--force", "--json"]);
@@ -5536,6 +5686,38 @@ mod compose_up_tests {
         assert!(compose_up_tweak_flags(&args).is_empty());
     }
 
+    /// RDF9: `--name`/`--desc` on the `compose up` form are a usage error
+    /// (exit 2) wherever they sit — clap would otherwise hand them to the
+    /// parent `compose` and drop them silently.
+    #[test]
+    fn compose_up_refuses_identity_flags() {
+        assert_eq!(EXIT_CONFIG, 2, "the usage-error exit code is 2");
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // `ak compose --name X up`: the parent flag must not be dropped.
+        let err = compose_up_flag_error(&args(&["compose", "--name", "X", "up"])).expect("refused");
+        assert!(err.contains("--name"), "{err}");
+        assert!(err.contains("`[app]`"), "{err}");
+        // `ak compose up --name X`, and the `=` form.
+        assert!(compose_up_flag_error(&args(&["compose", "up", "--name", "X"])).is_some());
+        assert!(compose_up_flag_error(&args(&["compose", "up", "--name=X"])).is_some());
+        // `--desc` likewise, on either side.
+        assert_eq!(
+            compose_up_identity_flags(&args(&["compose", "--desc", "d", "up"])),
+            vec!["--desc".to_string()]
+        );
+        assert!(compose_up_flag_error(&args(&["compose", "up", "--desc", "d"])).is_some());
+        // The path form still takes both (it is not the `up` form).
+        assert!(compose_up_flag_error(&args(&["compose", "--name", "X", "."])).is_none());
+        assert!(compose_up_flag_error(&args(&["compose", ".", "--desc", "d"])).is_none());
+        // Legal `up` flags stay legal, and `-f` keeps eating its value.
+        assert!(
+            compose_up_flag_error(&args(&[
+                "compose", "up", "--id", "x", "-f", "d.toml", "--force"
+            ]))
+            .is_none()
+        );
+    }
+
     /// 4.1: the `up` reserved word is documented where the user meets it —
     /// the subcommand's help names the `-f` escape hatch.
     #[test]
@@ -5550,19 +5732,31 @@ mod compose_up_tests {
         );
     }
 
-    /// 4.1: the app name defaults to the declaration directory's name,
-    /// `--name` overrides, `all` and invalid names are refused.
+    /// 4.1: the app id defaults to the declaration directory's name (or the
+    /// declared `[app] id`), `--id` overrides, `all` and invalid names are
+    /// refused.
     #[test]
     fn compose_up_app_name_rules() {
         let dir = Path::new("/opt/shop");
-        assert_eq!(compose_up_app_name(dir, None).unwrap(), "shop");
-        assert_eq!(compose_up_app_name(dir, Some("other")).unwrap(), "other");
-        let err = compose_up_app_name(dir, Some("all")).unwrap_err();
+        assert_eq!(compose_up_app_name(dir, None, None).unwrap(), "shop");
+        assert_eq!(
+            compose_up_app_name(dir, None, Some("declared".into())).unwrap(),
+            "declared"
+        );
+        assert_eq!(
+            compose_up_app_name(dir, Some("other"), None).unwrap(),
+            "other"
+        );
+        let err = compose_up_app_name(dir, Some("all"), None).unwrap_err();
         assert!(err.contains("reserved"), "{err}");
-        let err = compose_up_app_name(dir, Some("bad name")).unwrap_err();
+        let err = compose_up_app_name(dir, Some("bad name"), None).unwrap_err();
         assert!(err.contains("invalid"), "{err}");
-        // A directory named `all` is refused even without --name.
-        assert!(compose_up_app_name(Path::new("/srv/all"), None).is_err());
+        // A directory named `all` is refused even without --id.
+        assert!(compose_up_app_name(Path::new("/srv/all"), None, None).is_err());
+        // A declared id pins the identity: a different --id is refused and
+        // names both values (zero side effects happen at this stage).
+        let err = compose_up_app_name(dir, Some("other"), Some("shop-web".into())).unwrap_err();
+        assert!(err.contains("shop-web") && err.contains("other"), "{err}");
     }
 
     /// 4.1: the declaration lookup names the searched path(s) and never goes

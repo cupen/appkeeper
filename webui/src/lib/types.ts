@@ -55,6 +55,13 @@ export interface DaemonInfo {
 export interface ProgramInfo {
   /** Owning app name; empty for a standalone program (never forged). */
   app: string
+  /**
+   * Display name of the owning app (`[app] name`); `null` when undeclared or
+   * for a standalone program. Display only — addressing always uses `app`.
+   */
+  app_name?: string | null
+  /** `[app] desc` of the owning app (may span lines); display only. */
+  description?: string | null
   name: string
   /**
    * True for an `app_dir/adhoc/` run product, which belongs to no app

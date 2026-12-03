@@ -190,6 +190,32 @@ describe('dashboard (global program table)', () => {
     el.remove()
   })
 
+  it('headings pair the display name with the app id as secondary text', async () => {
+    const named = (app: string, name: string, appName: string, desc: string | null) => ({
+      ...program(app, name, 'running'),
+      app_name: appName,
+      description: desc,
+    })
+    const { store, el } = await withSnapshot(
+      doc([
+        named('alpha', 'web', '同名应用', '面向顾客的前端'),
+        named('beta', 'job', '同名应用', null),
+      ]),
+    )
+    const tables = [
+      ...el.shadowRoot!.querySelectorAll('ak-program-table'),
+    ] as AkProgramTable[]
+    // Same display name twice: the secondary id keeps the groups distinct and
+    // ordering remains by app id (alpha before beta).
+    expect(tables.map((t) => t.heading)).toEqual(['同名应用', '同名应用'])
+    expect(tables.map((t) => t.headingSecondary)).toEqual(['alpha', 'beta'])
+    expect(tables[0]!.headingTitle).toContain('同名应用 (alpha)')
+    expect(tables[0]!.headingTitle).toContain('面向顾客的前端')
+    expect(tables[1]!.headingTitle).toBe('同名应用 (beta)')
+    store.stop()
+    el.remove()
+  })
+
   it('has no app-card list and keeps the rate switch in the table title bar', async () => {
     const { store, el } = await withSnapshot()
     expect(el.shadowRoot!.querySelector('section.app')).toBeNull()

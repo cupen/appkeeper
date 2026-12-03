@@ -1294,6 +1294,7 @@ mod tests {
     fn status_delta_reports_only_changes() {
         let a = ProgramInfo {
             app: "app".into(),
+            app_name: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
@@ -1331,6 +1332,7 @@ mod tests {
         // produce a delta entry (the STATUS event then carries the new value).
         let a = ProgramInfo {
             app: "app".into(),
+            app_name: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
@@ -1365,6 +1367,7 @@ mod tests {
     fn status_removed_names_dropped_programs_only() {
         let mk = |app: &str, name: &str| ProgramInfo {
             app: app.into(),
+            app_name: None,
             standalone: false,
             name: name.into(),
             state: "stopped".into(),

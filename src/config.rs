@@ -1229,7 +1229,15 @@ pub struct ActionRaw {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppMeta {
-    pub description: Option<String>,
+    /// App id: when present it MUST equal the registration record's file stem.
+    /// Pure identity metadata; addressing always uses it.
+    pub id: Option<String>,
+    /// Human-facing display name. Never used for addressing or uniqueness.
+    pub name: Option<String>,
+    /// Longer human-facing description (may span lines).
+    pub desc: Option<String>,
+    /// Removed key: parsed only so the error can name the `desc` rewrite.
+    pub description: Option<toml::Value>,
     pub restart: Option<RestartPolicy>,
     /// Deprecated alias (read-only).
     pub autostart: Option<bool>,
@@ -1842,10 +1850,13 @@ pub struct ResolvedProgram {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedApp {
+    /// The app id (for a standalone record: the record's file stem).
     pub name: String,
     pub path: PathBuf,
-    #[allow(dead_code)]
-    pub description: Option<String>,
+    /// `[app] name` (trimmed); `None` when undeclared. Display only.
+    pub display_name: Option<String>,
+    /// `[app] desc`; `None` when undeclared.
+    pub desc: Option<String>,
     pub priority: i32,
     /// True for a **standalone program record** (`app_dir/adhoc/<name>.toml`):
     /// the record is not an app, its programs carry `app = None`, and callers
@@ -2178,7 +2189,7 @@ pub fn resolve_app(
 /// The record name (the file stem) is the program-facing name; the field
 /// merging is exactly [`resolve_app`]'s, but every program's owner is `None`
 /// and the result is flagged `standalone = true`. An older record's `[app]`
-/// table is therefore only a metadata/fallback source: its `description` is
+/// table is therefore only a metadata/fallback source: its `desc` is
 /// kept, and its `restart` / `restart_backoff` / … values apply only where the
 /// program table did not set them. Callers MUST NOT turn the result into an
 /// app record.
@@ -2211,13 +2222,16 @@ fn resolve_record(
 ) -> Result<ResolvedApp> {
     if !is_valid_name(name) {
         let what = if owner.is_some() {
-            "app name"
+            "app id"
         } else {
             "standalone record name"
         };
         bail!("{what} {name:?} is invalid: {NAME_RULE}");
     }
     let meta = raw.app.as_ref();
+    if let Some(m) = meta {
+        validate_app_identity(name, owner.is_some(), m)?;
+    }
     let priority = meta
         .and_then(|m| m.priority)
         .or(defaults.and_then(|d| d.priority))
@@ -2247,11 +2261,78 @@ fn resolve_record(
     Ok(ResolvedApp {
         name: name.to_string(),
         path: path.to_path_buf(),
-        description: meta.and_then(|m| m.description.clone()),
+        display_name: meta
+            .and_then(|m| m.name.as_deref())
+            .map(|s| s.trim().to_string()),
+        desc: meta.and_then(|m| m.desc.clone()),
         priority,
         standalone: owner.is_none(),
         programs,
     })
+}
+
+/// Max characters of `[app] name` / `[app] desc` (configuration spec).
+const DISPLAY_NAME_MAX_CHARS: usize = 128;
+const DESC_MAX_CHARS: usize = 2048;
+
+/// Validate the `[app]` identity keys against one record (design D1/D2).
+/// `is_app` is `false` for an `app_dir/adhoc/` standalone record, which is
+/// not an app and only accepts `desc`.
+fn validate_app_identity(name: &str, is_app: bool, meta: &AppMeta) -> Result<()> {
+    let label = if is_app {
+        format!("app[{name}]")
+    } else {
+        format!("standalone record[{name}]")
+    };
+    // The old key is a hard break with an actionable rewrite (D1).
+    if let Some(v) = &meta.description {
+        bail!("{label}: `description` was renamed to `desc` — rewrite it as desc = {v}");
+    }
+    if !is_app {
+        if meta.id.is_some() || meta.name.is_some() {
+            bail!(
+                "{label} is not an app: its [app] table only accepts `desc` \
+                 (id / name are app identity)"
+            );
+        }
+    } else if let Some(declared) = &meta.id {
+        if !is_valid_name(declared) {
+            bail!("{label}: app id {declared:?} is invalid: {NAME_RULE}");
+        }
+        if declared != name {
+            bail!(
+                "{label}: the config declares id = {declared:?} but the record file is \
+                 {name:?}; change the declared id to {name:?}, or rename the record file \
+                 to {declared}.toml"
+            );
+        }
+    }
+    if let Some(display) = &meta.name {
+        let trimmed = display.trim();
+        let bad = trimmed.is_empty()
+            || trimmed.chars().count() > DISPLAY_NAME_MAX_CHARS
+            || trimmed.contains(['\n', '\r'])
+            || trimmed.chars().any(char::is_control);
+        if bad {
+            bail!(
+                "{label}: the display name must be non-empty (after trimming), single-line \
+                 and at most {DISPLAY_NAME_MAX_CHARS} characters"
+            );
+        }
+    }
+    if let Some(desc) = &meta.desc {
+        let bad = desc.chars().count() > DESC_MAX_CHARS
+            || desc
+                .chars()
+                .any(|c| c != '\n' && (c.is_control() || c == '\r'));
+        if bad {
+            bail!(
+                "{label}: `desc` must be at most {DESC_MAX_CHARS} characters and contain no \
+                 control characters other than newlines"
+            );
+        }
+    }
+    Ok(())
 }
 
 impl AppMeta {
@@ -2525,12 +2606,10 @@ pub fn render_declaration_with_vars(
     };
     let text: &str = &text;
     if !is_valid_name(name) {
-        bail!("app name {name:?} is invalid: {NAME_RULE}");
+        bail!("app id {name:?} is invalid: {NAME_RULE}");
     }
     if RESERVED_APP_NAMES.contains(&name) {
-        bail!(
-            "app name {name:?} is reserved: `ak apply all` means apply-all; choose another --name"
-        );
+        bail!("app id {name:?} is reserved: `ak apply all` means apply-all; choose another --id");
     }
     let raw: AppRaw = toml::from_str(text)
         .with_context(|| format!("failed to parse the declaration for app {name:?}"))?;
@@ -2690,7 +2769,7 @@ pub fn import_legacy(legacy_path: &Path) -> Result<LegacyImport> {
         .unwrap_or_else(|| "legacy-app".to_string());
     let out = AppRaw {
         app: Some(AppMeta {
-            description: Some(format!("imported from {}", legacy_path.display())),
+            desc: Some(format!("imported from {}", legacy_path.display())),
             ..Default::default()
         }),
         program: programs,
@@ -3420,11 +3499,13 @@ pub const APP_EXAMPLE_SAMPLE: &str = "\
 # appkeeper; the .sample suffix keeps it out of the registry scan).
 #
 # Usage: copy it into your app deployment directory as `appkeeper.toml`, set
-# `command`, then run `ak compose . --name <app>` in that directory.
+# `command`, then run `ak compose . --id <app>` in that directory.
 # Priority: [program.*] explicit fields > the [app] table > [app-default].
 #
 # [app]
-# description = \"my app\"
+# id = \"myapp\"                 # app id; must equal the record file name (myapp.toml)
+# name = \"My App\"              # display name (never used for addressing)
+# desc = \"An example app.\"     # longer text (shown in `ak ps`)
 # restart = \"always\"          # no | on-failure | always | unless-stopped
 #
 # [program.main]
@@ -3729,6 +3810,106 @@ mod tests {
         assert_eq!(p.restart_backoff, 1.0);
         assert_eq!(p.log_max_size, Some(50 * 1024 * 1024)); // built-in default
         assert_eq!(p.log_rotate_keep, 2); // built-in default
+    }
+
+    /// 1.1: the removed `description` key is a hard break naming the old key
+    /// and the `desc = "…"` rewrite (configuration spec).
+    #[test]
+    fn old_description_key_is_rejected_with_rewrite_snippet() {
+        let err = app_of("[app]\ndescription = \"演示应用\"\n\n[program.a]\ncommand = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("description"), "{err}");
+        assert!(err.contains("desc = \"演示应用\""), "{err}");
+    }
+
+    /// 1.2: the identity keys resolve, the declared id must equal the record
+    /// name, and `name` / `desc` land in the resolved app.
+    #[test]
+    fn app_identity_keys_resolve_and_check_the_record_name() {
+        let a = app_of(
+            "[app]\nid = \"demo\"\nname = \"  Demo App  \"\ndesc = \"line1\\nline2\"\n\n\
+             [program.a]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(a.name, "demo");
+        assert_eq!(a.display_name.as_deref(), Some("Demo App"), "trimmed");
+        assert_eq!(a.desc.as_deref(), Some("line1\nline2"), "newlines kept");
+
+        let err = app_of("[app]\nid = \"shop\"\n\n[program.a]\ncommand = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"shop\""), "{err}");
+        assert!(err.contains("\"demo\""), "{err}");
+        assert!(err.contains("rename the record file"), "{err}");
+    }
+
+    /// 1.2: the declared id obeys the shared identifier character set.
+    #[test]
+    fn declared_app_id_character_rules_apply() {
+        let err = app_of("[app]\nid = \"shop.web\"\n\n[program.a]\ncommand = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("app id"), "{err}");
+        assert!(err.contains("invalid"), "{err}");
+    }
+
+    /// 1.2: display name and desc bounds / character rules.
+    #[test]
+    fn display_name_and_desc_bounds_are_enforced() {
+        let bad_name = app_of("[app]\nname = \"   \"\n\n[program.a]\ncommand = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(bad_name.contains("display name"), "{bad_name}");
+
+        let multiline = app_of("[app]\nname = \"a\\nb\"\n\n[program.a]\ncommand = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(multiline.contains("single-line"), "{multiline}");
+
+        let long = "a".repeat(129);
+        let too_long = app_of(&format!(
+            "[app]\nname = \"{long}\"\n\n[program.a]\ncommand = \"x\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(too_long.contains("128"), "{too_long}");
+
+        let long_desc = "d".repeat(2049);
+        let desc_too_long = app_of(&format!(
+            "[app]\ndesc = \"{long_desc}\"\n\n[program.a]\ncommand = \"x\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(desc_too_long.contains("2048"), "{desc_too_long}");
+
+        let control = app_of("[app]\ndesc = \"a\\u0001b\"\n\n[program.a]\ncommand = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(control.contains("control characters"), "{control}");
+    }
+
+    /// 1.2: an `adhoc/` record is not an app — only `desc` is accepted.
+    #[test]
+    fn standalone_records_reject_app_identity_keys() {
+        for key in ["id = \"agent\"", "name = \"采集代理\""] {
+            let raw: AppRaw = toml::from_str(&format!(
+                "[app]\n{key}\n\n[program.agent]\ncommand = \"x\"\n"
+            ))
+            .unwrap();
+            let err = resolve_standalone(Path::new("/opt/app.d/adhoc/agent.toml"), &raw, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not an app"), "{err}");
+            assert!(err.contains("only accepts `desc`"), "{err}");
+        }
+
+        let raw: AppRaw =
+            toml::from_str("[app]\ndesc = 'collector'\n\n[program.agent]\ncommand = \"x\"\n")
+                .unwrap();
+        let a = resolve_standalone(Path::new("/opt/app.d/adhoc/agent.toml"), &raw, None).unwrap();
+        assert_eq!(a.desc.as_deref(), Some("collector"));
+        assert!(a.display_name.is_none());
     }
 
     /// run-daemon-first D9 / configuration spec: the built-in `app_dir` name
@@ -4443,7 +4624,7 @@ mod tests {
     }
 
     /// 1.3 (new format): a run record without `[app]` — program-level fields
-    /// only, `description` is `None`, no app identity.
+    /// only, `desc` is `None`, no app identity.
     #[test]
     fn resolve_standalone_new_format_has_no_app_and_no_description() {
         let a = standalone_of(
@@ -4453,7 +4634,8 @@ mod tests {
         assert!(a.standalone);
         assert_eq!(a.name, "agent");
         assert_eq!(a.path, Path::new("/opt/app.d/adhoc/agent.toml"));
-        assert!(a.description.is_none());
+        assert!(a.desc.is_none());
+        assert!(a.display_name.is_none());
         assert_eq!(a.programs.len(), 1);
         let p = &a.programs[0];
         assert_eq!(p.name, "agent");
@@ -4465,17 +4647,17 @@ mod tests {
     }
 
     /// 1.3 (old format): an `adhoc/` record that still carries `[app]` keeps
-    /// the description and uses the app layer as a fallback for restart and
+    /// the metadata and uses the app layer as a fallback for restart and
     /// backoff — it never becomes an app record (owner stays `None`).
     #[test]
     fn resolve_standalone_old_format_uses_app_table_as_metadata_and_defaults() {
         let a = standalone_of(
             "agent",
-            "[app]\ndescription = \"old run product\"\nrestart = \"always\"\nrestart_backoff = 7.5\n\n\
+            "[app]\ndesc = \"old run product\"\nrestart = \"always\"\nrestart_backoff = 7.5\n\n\
              [program.agent]\ncommand = \"./agent\"\n",
         );
         assert!(a.standalone);
-        assert_eq!(a.description.as_deref(), Some("old run product"));
+        assert_eq!(a.desc.as_deref(), Some("old run product"));
         let p = &a.programs[0];
         assert!(p.is_standalone(), "old `[app]` must not create ownership");
         assert_eq!(p.owner(), None);
@@ -4735,8 +4917,7 @@ mod tests {
         assert!(format!("{err:#}").contains("reserved"), "{err:#}");
 
         // No program tables.
-        let err =
-            render_declaration("[app]\ndescription = \"x\"\n", &dir, "shop", None).unwrap_err();
+        let err = render_declaration("[app]\ndesc = \"x\"\n", &dir, "shop", None).unwrap_err();
         assert!(format!("{err:#}").contains("no [program.*]"), "{err:#}");
 
         // Single-line command + explicit args are mutually exclusive.
@@ -4774,6 +4955,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 1.5: the declaration render validates the declared `[app] id` against
+    /// the app id it is rendered for (the compose up request name).
+    #[test]
+    fn render_declaration_checks_the_declared_app_id() {
+        let dir = std::env::temp_dir().join(format!("ak-test-render-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "[app]\nid = \"shop\"\nname = \"Shop\"\n\n[program.web]\ncommand = 'true'\n";
+        let out = render_declaration(text, &dir, "shop", None).unwrap();
+        assert!(out.contains("id = \"shop\""), "{out}");
+        assert!(out.contains("name = \"Shop\""), "{out}");
+
+        let err = render_declaration(text, &dir, "other", None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("\"shop\""), "{msg}");
+        assert!(msg.contains("\"other\""), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 2.2: the same input renders byte-identically — BTreeMap key order and
     /// the explicit work_dir make the snapshot a stable comparison baseline,
     /// and the text round-trips through `resolve_app` unchanged.
@@ -4782,7 +4982,7 @@ mod tests {
         let (dir, path_env) = caller_path_with("det", "tool");
         let text = "[program.worker]\ncommand = 'tool --x 1'\nwork_dir = '.'\n\n\
                     [program.web]\ncommand = 'tool'\nargs = ['--port', '8080']\n\
-                    [app]\ndescription = 'shop'\npriority = 5\n";
+                    [app]\ndesc = 'shop'\npriority = 5\n";
         let a = render_declaration(text, &dir, "shop", Some(&path_env)).unwrap();
         let b = render_declaration(text, &dir, "shop", Some(&path_env)).unwrap();
         assert_eq!(a, b, "same input → byte-identical output");
@@ -5853,6 +6053,28 @@ log_buffer_lines = 7
             "the sample was not rewritten"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// config --init 的样例依次给出 `id` / `name` / `desc` 三段注释样例，
+    /// 说明 `id` 须等于注册记录文件名，且不含旧键 `description`（spec:
+    /// 样例展示身份三段）。
+    #[test]
+    fn app_example_sample_shows_identity_three_and_no_description() {
+        let pos = |key: &str| {
+            APP_EXAMPLE_SAMPLE
+                .find(&format!("# {key} ="))
+                .unwrap_or_else(|| panic!("sample lacks the `{key}` example"))
+        };
+        assert!(pos("id") < pos("name"), "id precedes name");
+        assert!(pos("name") < pos("desc"), "name precedes desc");
+        assert!(
+            APP_EXAMPLE_SAMPLE.contains("must equal the record file name"),
+            "id note present"
+        );
+        assert!(
+            !APP_EXAMPLE_SAMPLE.contains("description"),
+            "the old key must not appear in the sample"
+        );
     }
 
     /// The `.sample` suffix keeps the example template out of the registry
