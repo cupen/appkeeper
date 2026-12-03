@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 
-use crate::config::{GroupSpec, ResolvedProgram, UserSpec};
+use crate::config::ResolvedProgram;
+#[cfg(unix)]
+use crate::config::{GroupSpec, UserSpec};
 use crate::platform;
 use crate::pump::{self, PumpSet, Stream};
 
@@ -99,6 +101,11 @@ pub struct ManagedProgram {
     last_code: Option<i32>,
     fatal_reason: Option<String>,
     pumps: Option<PumpSet>,
+    /// The restrictions prepared for the current child. Held for the whole
+    /// child lifetime so the cgroup leaf is not removed while in use; the
+    /// `pre_exec` closures only borrow a clone of the same handle.
+    #[cfg(target_os = "linux")]
+    sandbox: Option<Arc<crate::sandbox::PreparedSandbox>>,
 }
 
 /// The identity switch a child needs before exec. `None`-valued `groups`
@@ -180,6 +187,8 @@ impl ManagedProgram {
             last_code: None,
             fatal_reason: None,
             pumps: None,
+            #[cfg(target_os = "linux")]
+            sandbox: None,
         }
     }
 
@@ -267,6 +276,7 @@ impl ManagedProgram {
     /// Start the child process. On failure the normal backoff/fatal logic applies.
     pub fn spawn(&mut self) {
         self.user_stopped = false;
+        self.cleanup_sandbox();
         let name = self.def.name.clone();
         let mut cmd = Command::new(&self.def.command);
         cmd.args(&self.def.args)
@@ -292,57 +302,100 @@ impl ManagedProgram {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let prepared = match crate::sandbox::PreparedSandbox::prepare(
+            self.def.sandbox.as_ref(),
+            &self.def.name,
+        ) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                error!("program[{name}] failed to prepare sandbox: {e:#}");
+                self.last_exit = Some(format!("sandbox error: {e:#}"));
+                self.total_exits += 1;
+                self.handle_failed_start(Instant::now());
+                return;
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let prepared = Arc::new(prepared);
         #[cfg(unix)]
         {
-            // Own process group so we can kill the whole tree later.
             use std::os::unix::process::CommandExt;
+
+            // Own process group so we can kill the whole tree later.
             cmd.process_group(0);
 
             // SAFETY: plain getters.
             let euid = unsafe { libc::geteuid() };
             let egid = unsafe { libc::getegid() };
-            if let Some(id) = spawn_identity(
+            let id = spawn_identity(
                 self.def.user.as_ref(),
                 self.def.group.as_ref(),
                 self.def.umask,
                 euid,
                 egid,
-            ) {
-                // Pre-convert outside the closure: `pre_exec` must stay
-                // async-signal-safe (no allocation after fork).
-                let gids: Option<Vec<libc::gid_t>> = id
-                    .groups
-                    .as_ref()
-                    .map(|groups| groups.iter().map(|g| *g as libc::gid_t).collect());
-                let uid = id.run_uid as libc::uid_t;
-                let gid = id.effective_gid as libc::gid_t;
-                let (set_uid, set_gid, mask) = (id.set_uid, id.set_gid, id.umask);
-                // SAFETY: the closure calls only async-signal-safe syscalls
-                // and owns all of its data; failures reach `spawn` as errors.
+            );
+            let gids: Option<Vec<libc::gid_t>> = id
+                .as_ref()
+                .and_then(|id| id.groups.as_ref())
+                .map(|groups| groups.iter().map(|g| *g as libc::gid_t).collect());
+            let uid = id
+                .as_ref()
+                .map(|id| id.run_uid as libc::uid_t)
+                .unwrap_or(euid);
+            let gid = id
+                .as_ref()
+                .map(|id| id.effective_gid as libc::gid_t)
+                .unwrap_or(egid);
+            let set_uid = id.as_ref().map(|id| id.set_uid).unwrap_or(false);
+            let set_gid = id.as_ref().map(|id| id.set_gid).unwrap_or(false);
+            let mask = id.and_then(|id| id.umask);
+
+            #[cfg(target_os = "linux")]
+            if prepared.is_active() {
+                let cgroup = Arc::clone(&prepared);
+                // Join while the child still has the daemon's cgroup credentials.
                 unsafe {
-                    cmd.pre_exec(move || {
-                        if let Some(gids) = &gids
-                            && libc::setgroups(gids.len(), gids.as_ptr()) != 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if set_gid && libc::setgid(gid) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if set_uid && libc::setuid(uid) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if let Some(mask) = mask {
-                            libc::umask(mask as libc::mode_t);
-                        }
-                        Ok(())
-                    });
+                    cmd.pre_exec(move || cgroup.join_cgroup_pre_exec());
                 }
             }
+            // The closure gets its own handle so the local one survives for
+            // the success/error bookkeeping below.
+            #[cfg(target_os = "linux")]
+            let landlock = Arc::clone(&prepared);
+            // SAFETY: the hook only invokes raw syscalls and prepared, owned data.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(gids) = &gids
+                        && libc::setgroups(gids.len(), gids.as_ptr()) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if set_gid && libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if set_uid && libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if let Some(mask) = mask {
+                        libc::umask(mask as libc::mode_t);
+                    }
+                    #[cfg(target_os = "linux")]
+                    landlock.apply_landlock_pre_exec()?;
+                    Ok(())
+                });
+            }
         }
-
         match cmd.spawn() {
             Ok(mut child) => {
+                // Keep the prepared restrictions alive for exactly this
+                // child; dropping them earlier would remove a cgroup that
+                // still has running members (the pre_exec clones are dropped
+                // when `cmd` goes out of scope).
+                #[cfg(target_os = "linux")]
+                {
+                    self.sandbox = prepared.is_active().then(|| Arc::clone(&prepared));
+                }
                 let pid = child.id();
                 self.job = platform::JobHandle::attach(&child);
                 // New process: the previous one's log rates must not carry over.
@@ -373,7 +426,19 @@ impl ManagedProgram {
                     "program[{name}] failed to start {:?}: {e}",
                     self.def.command
                 );
-                self.last_exit = Some(format!("spawn error: {e}"));
+                // `pre_exec` may only return a raw errno; any hook in it can
+                // be the failure (identity switch as well as sandbox setup),
+                // so the context stays neutral instead of claiming the
+                // restrictions were applied.
+                #[cfg(target_os = "linux")]
+                let message = if prepared.is_active() {
+                    format!("spawn error: {e} (sandbox: setup runs in pre_exec)")
+                } else {
+                    format!("spawn error: {e}")
+                };
+                #[cfg(not(target_os = "linux"))]
+                let message = format!("spawn error: {e}");
+                self.last_exit = Some(message);
                 self.total_exits += 1;
                 self.handle_failed_start(Instant::now());
             }
@@ -473,6 +538,7 @@ impl ManagedProgram {
         // The dead process's confirmation is stale; the next spawn re-derives
         // it (no-health programs confirm immediately).
         self.health_confirmed = false;
+        self.cleanup_sandbox();
         let _ = status;
     }
 
@@ -545,6 +611,9 @@ impl ManagedProgram {
             if matches!(self.state, ProgramState::Backoff) {
                 self.state = ProgramState::Stopped;
             }
+            // A stop request always releases this run's sandbox, even if the
+            // child is already gone (backoff after a failed start).
+            self.cleanup_sandbox();
             return;
         };
         let pid = child.id();
@@ -576,8 +645,19 @@ impl ManagedProgram {
         self.pumps = None;
         self.unhealthy = false;
         self.health_confirmed = false;
+        self.cleanup_sandbox();
         self.state = ProgramState::Stopped;
         info!("program[{}] stopped", self.def.name);
+    }
+
+    /// Drop the sandbox handle of the finished run. The `Drop` impl of
+    /// `PreparedSandbox` performs the actual (single) cleanup; taking the
+    /// option first makes repeated calls no-ops instead of double cleanup.
+    fn cleanup_sandbox(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.sandbox = None;
+        }
     }
 
     /// Record a health probe result. Returns true if this should trigger a
@@ -655,7 +735,7 @@ mod tests {
     use std::path::Path;
     use std::thread;
 
-    use crate::config::{AppRaw, resolve_app};
+    use crate::config::{AppRaw, FileRule, FileRuleAccess, SandboxSpec, resolve_app};
 
     fn resolved(toml_text: &str) -> ResolvedProgram {
         let raw: AppRaw = toml::from_str(toml_text).unwrap();
@@ -708,6 +788,373 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         p.tick(Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn toml_path(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sandbox_shell(work_dir: &Path, body: &str, rules: &str) -> ManagedProgram {
+        let script = work_dir.join("sandbox-script.sh");
+        std::fs::write(&script, body).unwrap();
+        let config = format!(
+            "[program.t]\ncommand = \"/bin/sh\"\nargs = [\"{}\"]\nstartretries = 0\nrestart = \"no\"\nstartsecs = 0.0\n\nsandbox = {{ file = [{rules}] }}\n",
+            toml_path(&script)
+        );
+        make(&config, "sandbox-kernel")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sandbox_roots(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = tmp_dir(&format!("sandbox-{tag}"));
+        let work_dir = root.join("work");
+        let read = root.join("read");
+        let data = root.join("read/data");
+        for dir in [&work_dir, &read, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(read.join("input"), "read").unwrap();
+        (root, work_dir, read, data)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sandbox_file_rules(work_dir: &Path, read: &Path, data: &Path) -> String {
+        let mut dirs = vec!["/usr".to_owned(), "/etc".to_owned()];
+        dirs.push(toml_path(work_dir));
+        dirs.push(toml_path(read));
+        let rules = dirs
+            .into_iter()
+            .map(|p| format!("\"{p}:r\""))
+            .collect::<Vec<_>>();
+        format!("{}, \"{}:rw\"", rules.join(", "), toml_path(data))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_allows_read_write_truncation_and_logs() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let (root, work, read, data) = sandbox_roots("rw");
+        let rules = sandbox_file_rules(&work, &read, &data);
+        let input = toml_path(&read.join("input"));
+        let output = toml_path(&data.join("output"));
+        let body = format!(
+            "cat '{input}'\nprintf logs >&2\n: > '{output}'\nprintf rw > '{output}'\ncat '{output}'\n"
+        );
+        let mut p = sandbox_shell(&work, &body, &rules);
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert_eq!(std::fs::read_to_string(data.join("output")).unwrap(), "rw");
+        let log = std::fs::read_to_string(p.log_dir.join("t.out.log")).unwrap();
+        assert!(log.contains("read") && log.contains("rw"), "{log}");
+        assert!(
+            std::fs::read_to_string(p.log_dir.join("t.err.log"))
+                .unwrap()
+                .contains("logs")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_nested_write_overrides_read_only_parent_and_blocks_truncate() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let (root, work, read, data) = sandbox_roots("nested");
+        std::fs::write(read.join("readonly"), "keep").unwrap();
+        let rules = format!(
+            "\"/usr:r\", \"/etc:r\", \"{}:r\", \"{}:rw\", \"{}:r\"",
+            toml_path(&read),
+            toml_path(&data),
+            toml_path(&work)
+        );
+        let body = format!(
+            "printf child > '{}/nested'\nprintf x >> '{}/nested'\nif printf no > '{}/readonly'; then exit 81; fi\nif : > '{}/readonly'; then exit 82; fi\nif sh -c 'exit 0'; then exit 0; else exit 83; fi\n",
+            toml_path(&data),
+            toml_path(&data),
+            toml_path(&read),
+            toml_path(&read)
+        );
+        let mut p = sandbox_shell(&work, &body, &rules);
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert_eq!(
+            std::fs::read_to_string(read.join("readonly")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("nested")).unwrap(),
+            "childx"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_empty_file_rules_fail_before_user_code() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let root = tmp_dir("sandbox-empty");
+        let marker = root.join("executed");
+        let mut p = make(
+            &format!(
+                "[program.t]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf executed > '{}' \"]\nstartretries = 0\nsandbox = {{ file = [] }}\n",
+                toml_path(&marker)
+            ),
+            "sandbox-empty",
+        );
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Fatal);
+        assert_eq!(p.state(), ProgramState::Fatal);
+        assert!(!marker.exists());
+        assert!(
+            p.last_exit().unwrap().contains("Permission denied"),
+            "{:?}",
+            p.last_exit()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn python3_path() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .find(|candidate| candidate.is_file())
+            .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+    }
+
+    /// `rw` must allow truncation and reparenting (REFER), while `r` must
+    /// deny both. `rename(2)` is called through `python3` on purpose:
+    /// coreutils `mv` falls back to copy+unlink on `EXDEV` and would mask a
+    /// Landlock denial.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_rw_allows_truncate_and_reparenting_but_r_does_not() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let Some(python) = python3_path() else {
+            eprintln!("NOT RUN: python3 is required to exercise rename(2) directly");
+            return;
+        };
+        let root = tmp_dir("sandbox-rename");
+        let work = root.join("work");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let ro = root.join("ro");
+        for dir in [&work, &src, &dst, &ro] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(src.join("file"), "hello").unwrap();
+        std::fs::write(ro.join("file"), "keep").unwrap();
+
+        let mut rules = format!(
+            "\"/usr:r\", \"/etc:r\", \"{}:r\", \"{}:rw\", \"{}:rw\", \"{}:r\"",
+            toml_path(&work),
+            toml_path(&src),
+            toml_path(&dst),
+            toml_path(&ro)
+        );
+        if let Some(dir) = python.parent() {
+            rules.push_str(&format!(", \"{}:r\"", toml_path(dir)));
+        }
+
+        let py = python.display();
+        let body = format!(
+            "truncate -s 0 '{s}/file' || exit 11\n\
+             if truncate -s 0 '{r}/file'; then exit 12; fi\n\
+             : > '{s}/file' || exit 13\n\
+             printf payload > '{s}/file' || exit 14\n\
+             '{py}' -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' '{s}/file' '{s}/renamed' || exit 15\n\
+             '{py}' -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' '{s}/renamed' '{d}/moved' || exit 16\n\
+             if '{py}' -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' '{r}/file' '{r}/other'; then exit 17; fi\n\
+             if '{py}' -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' '{d}/moved' '{r}/moved'; then exit 18; fi\n\
+             printf done > '{s}/done'\n",
+            s = src.display(),
+            r = ro.display(),
+            d = dst.display(),
+            py = py,
+        );
+        let mut p = sandbox_shell(&work, &body, &rules);
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert!(
+            src.join("done").exists(),
+            "script must reach the end: {:?}",
+            p.last_exit()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("moved")).unwrap(),
+            "payload",
+            "same-dir and rw→rw renames must succeed"
+        );
+        assert_eq!(std::fs::read_to_string(ro.join("file")).unwrap(), "keep");
+        assert!(
+            !ro.join("other").exists(),
+            "rename inside `r` must be denied"
+        );
+        assert!(!ro.join("moved").exists(), "rename into `r` must be denied");
+        assert!(!src.join("file").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Regression: the prepared handle must outlive `Command::spawn`; dropping
+    /// it with the `pre_exec` closures would remove a cgroup that still has
+    /// the running child as a member.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_handle_is_held_for_the_child_and_released_after_exit() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let mut p = make(
+            "[program.t]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exit 0\"]\nstartsecs = 0.0\nrestart = \"no\"\nsandbox = { file = [\"/usr:r\", \"/etc:r\"] }\n",
+            "sandbox-own",
+        );
+        p.spawn();
+        assert!(
+            p.sandbox.as_ref().is_some_and(|s| s.is_active()),
+            "the sandbox handle must be retained while the child runs"
+        );
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert!(p.sandbox.is_none(), "exit must release the handle");
+
+        // A second run gets a fresh handle; stop and repeated stop must not
+        // double-clean or panic.
+        p.spawn();
+        assert!(p.sandbox.is_some());
+        p.stop();
+        assert!(p.sandbox.is_none());
+        p.stop();
+        assert!(p.sandbox.is_none());
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_prepare_failure_leaves_no_handle() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let mut def = resolved(
+            "[program.t]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"exit 0\"]\nstartretries = 0\nsandbox = { file = [\"/usr:r\"] }\n",
+        );
+        def.sandbox = Some(SandboxSpec {
+            cpu: None,
+            mem: None,
+            file: Some(vec![FileRule {
+                path: PathBuf::from("/nonexistent-ak-sandbox-dir"),
+                access: FileRuleAccess::Read,
+            }]),
+        });
+        let mut p = ManagedProgram::new(def, tmp_dir("sandbox-prep-fail"), 100);
+        p.spawn();
+        assert_eq!(p.state(), ProgramState::Fatal);
+        assert!(p.sandbox.is_none(), "a failed prepare must leave no handle");
+        assert!(
+            p.last_exit().unwrap().contains("sandbox"),
+            "{:?}",
+            p.last_exit()
+        );
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_spawn_failure_reports_sandbox_and_leaves_no_handle() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let mut p = make(
+            "[program.t]\ncommand = \"/nonexistent-ak-binary\"\nstartretries = 0\nsandbox = { file = [\"/usr:r\", \"/etc:r\"] }\n",
+            "sandbox-spawn-fail",
+        );
+        p.spawn();
+        assert_eq!(p.state(), ProgramState::Fatal);
+        assert!(p.sandbox.is_none(), "a failed spawn must leave no handle");
+        assert!(
+            p.last_exit().unwrap().contains("sandbox"),
+            "{:?}",
+            p.last_exit()
+        );
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_capability_failure_never_executes_user_command() {
+        let root = tmp_dir("sandbox-cgroup-fail");
+        let marker = root.join("executed");
+        let mut p = make(
+            &format!(
+                "[program.t]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf executed > '{}' \"]\nstartretries = 0\nsandbox = {{ cpu = 1 }}\n",
+                toml_path(&marker)
+            ),
+            "sandbox-cgroup-fail",
+        );
+        p.spawn();
+        drive(&mut p, |p| {
+            matches!(p.state(), ProgramState::Fatal | ProgramState::Running)
+        });
+        if p.state() == ProgramState::Fatal {
+            assert!(!marker.exists());
+            assert!(
+                p.last_exit().unwrap().contains("sandbox"),
+                "{:?}",
+                p.last_exit()
+            );
+        } else {
+            eprintln!("NOT RUN: cgroup delegated in this environment; failure path not exercised");
+        }
+        p.stop();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_lifecycle_cleans_created_leaf() {
+        let root = tmp_dir("sandbox-cgroup-life");
+        let mut p = make(
+            "[program.t]\ncommand = \"sleep 30\"\nstartsecs = 0.05\nstartretries = 0\nsandbox = { cpu = 0.5, mem = \"64MB\" }\n",
+            "sandbox-cgroup-life",
+        );
+        p.spawn();
+        drive(&mut p, |p| {
+            matches!(p.state(), ProgramState::Running | ProgramState::Fatal)
+        });
+        let Some(path) = p
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.test_cgroup_path())
+            .map(Path::to_path_buf)
+        else {
+            eprintln!("NOT RUN: no writable delegated cgroup; real lifecycle not exercised");
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        };
+        assert!(path.is_dir());
+        p.stop();
+        assert!(!path.exists(), "leaf must be removed after stop");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

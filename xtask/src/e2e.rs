@@ -101,6 +101,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use anyhow::anyhow;
 
 pub(crate) struct Args {
     pub keep: bool,
@@ -11402,6 +11404,795 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
 
 // -- entry ----------------------------------------------------------------------
 
+// -- process sandbox (add-process-sandbox 4.2) ------------------------------
+//
+// The Linux pass is capability-gated on purpose: a host without Landlock or
+// a delegated cgroup must print NOT RUN for the kernel behaviours, never
+// pretend they passed. Configuration rejection and the cgroup refusal path
+// still run there. The user program is a tiny statically linked C probe, so
+// the file whitelist does not have to carry a dynamic loader or libc paths.
+
+/// One self-contained probe. Modes:
+/// - `abi` prints `abi <N>` (or `unavailable <errno>`),
+/// - `file-suite <ro> <rw> <rw2> <outside> <outside-probe>` runs the r/rw
+///   whitelist matrix and exits non-zero on a mismatch,
+/// - `marker <path>` writes after exec (used by the `file = []` case),
+/// - `cgroup-tree <marker> <secs>` writes the marker, forks, and prints both
+///   pids so the harness can compare their cgroups from outside the sandbox,
+/// - `hold <secs>` keeps the program alive for apply/stop scenarios.
+#[cfg(target_os = "linux")]
+const SANDBOX_PROBE_C: &str = r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#endif
+
+static int ok_read(const char *p) {
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    char b[64];
+    ssize_t n = read(fd, b, sizeof b);
+    close(fd);
+    return n >= 0;
+}
+static int ok_write(const char *p) {
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    ssize_t n = write(fd, "data", 4);
+    close(fd);
+    return n == 4;
+}
+static int ok_append(const char *p) {
+    int fd = open(p, O_WRONLY | O_APPEND);
+    if (fd < 0) return 0;
+    ssize_t n = write(fd, "more", 4);
+    close(fd);
+    return n == 4;
+}
+static int ok_truncate(const char *p) {
+    int fd = open(p, O_WRONLY | O_TRUNC);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+static int ok_rename(const char *a, const char *b) { return rename(a, b) == 0; }
+static int ok_unlink(const char *p) { return unlink(p) == 0; }
+static int ok_rmdir(const char *p) { return rmdir(p) == 0; }
+static int ok_mkdir(const char *p) { return mkdir(p, 0755) == 0; }
+static int ok_exec(const char *p) {
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        execl(p, p, "hold", "0", (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return 0;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+static void check(const char *tag, int got, int want, int *bad) {
+    printf("check %s %s\n", tag, got == want ? "ok" : "mismatch");
+    if (got != want) (*bad)++;
+}
+static void file_suite(int argc, char **argv) {
+    if (argc != 7) {
+        printf("suite failed usage\n");
+        exit(64);
+    }
+    const char *ro = argv[2], *rw = argv[3], *rw2 = argv[4];
+    const char *outside = argv[5], *outside_probe = argv[6];
+    char ro_input[512], ro_denied[512], rw_out[512], rw_ren[512];
+    char rw2_moved[512], outside_write[512], rw_sub[512], ro_nested[512];
+    snprintf(ro_input, sizeof ro_input, "%s/input", ro);
+    snprintf(ro_denied, sizeof ro_denied, "%s/denied", ro);
+    snprintf(rw_out, sizeof rw_out, "%s/output", rw);
+    snprintf(rw_ren, sizeof rw_ren, "%s/renamed", rw);
+    snprintf(rw2_moved, sizeof rw2_moved, "%s/moved", rw2);
+    snprintf(outside_write, sizeof outside_write, "%s/outside-write", outside);
+    snprintf(rw_sub, sizeof rw_sub, "%s/subdir", rw);
+    snprintf(ro_nested, sizeof ro_nested, "%s/nested/child", ro);
+    int bad = 0;
+    check("read-ro", ok_read(ro_input), 1, &bad);
+    check("create-rw", ok_write(rw_out), 1, &bad);
+    check("append-rw", ok_append(rw_out), 1, &bad);
+    check("truncate-rw", ok_truncate(rw_out), 1, &bad);
+    check("rename-samedir-rw", ok_rename(rw_out, rw_ren), 1, &bad);
+    check("rename-crossdir-rw", ok_rename(rw_ren, rw2_moved), 1, &bad);
+    check("unlink-rw", ok_unlink(rw2_moved), 1, &bad);
+    check("mkdir-rw", ok_mkdir(rw_sub), 1, &bad);
+    check("rmdir-rw", ok_rmdir(rw_sub), 1, &bad);
+    check("create-nested-rw", ok_write(ro_nested), 1, &bad);
+    check("write-ro-denied", ok_write(ro_denied), 0, &bad);
+    check("truncate-ro-denied", ok_truncate(ro_input), 0, &bad);
+    check("rename-ro-denied", ok_rename(ro_input, ro_denied), 0, &bad);
+    check("write-outside-denied", ok_write(outside_write), 0, &bad);
+    check("exec-outside-denied", ok_exec(outside_probe), 0, &bad);
+    fprintf(stderr, "stderr-alive\n");
+    if (bad == 0) {
+        printf("suite ok\n");
+        fflush(stdout);
+        sleep(3);
+        exit(0);
+    }
+    printf("suite failed %d\n", bad);
+    fflush(stdout);
+    exit(3);
+}
+static void write_marker(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        perror("marker");
+        exit(70);
+    }
+    write(fd, "executed", 8);
+    close(fd);
+}
+static void cgroup_tree(const char *marker, const char *secs) {
+    write_marker(marker);
+    printf("self-pid %ld\n", (long)getpid());
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        printf("child-pid %ld\n", (long)getpid());
+        fflush(stdout);
+        sleep((unsigned)strtoul(secs, NULL, 10));
+        _exit(0);
+    }
+    if (pid < 0) {
+        printf("child-pid -1\n");
+        fflush(stdout);
+        exit(71);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 64;
+    if (strcmp(argv[1], "abi") == 0) {
+        long r = syscall(SYS_landlock_create_ruleset, NULL, 0, 1);
+        if (r < 0) {
+            printf("unavailable %d\n", errno);
+            return 1;
+        }
+        printf("abi %ld\n", r);
+        return 0;
+    }
+    if (strcmp(argv[1], "file-suite") == 0) {
+        file_suite(argc, argv);
+        return 0;
+    }
+    if (strcmp(argv[1], "hold") == 0 && argc >= 3) {
+        sleep((unsigned)strtoul(argv[2], NULL, 10));
+        return 0;
+    }
+    if (strcmp(argv[1], "marker") == 0 && argc >= 3) {
+        write_marker(argv[2]);
+        return 0;
+    }
+    if (strcmp(argv[1], "cgroup-tree") == 0 && argc >= 4) {
+        cgroup_tree(argv[2], argv[3]);
+        return 0;
+    }
+    return 64;
+}
+"#;
+
+/// Run the sandbox acceptance scenarios. On non-Linux the only reachable
+/// contract is the explicit rejection of `sandbox`, so that branch checks it
+/// instead of printing a blanket NOT RUN.
+fn sandbox_pass(bin: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        sandbox_linux_pass(bin)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        sandbox_non_linux_pass(bin)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sandbox_non_linux_pass(bin: &Path) -> Result<()> {
+    step("SB. process sandbox on a non-Linux host: the table is rejected");
+    let ws = setup_pass_workspace("sandbox", "sb", "[app]\n")?;
+    let cfg = ws.root.join("sandbox-reject.toml");
+    std::fs::write(
+        &cfg,
+        "[app]\n\n[program.sb-cfg]\ncommand = \"true\"\nsandbox = {}\n",
+    )?;
+    let cfg_s = cfg.to_string_lossy().to_string();
+    let result = (|| -> Result<()> {
+        let (ok, _code, combined) = cli_try(bin, &ws, &["validate", &cfg_s])?;
+        expect(
+            !ok,
+            &format!("`sandbox = {{}}` fails validate: {combined:?}"),
+        )?;
+        expect(
+            combined.contains("only supported on Linux"),
+            &format!("the error says the table is Linux-only: {combined:?}"),
+        )?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&ws.root);
+    result
+}
+
+#[cfg(target_os = "linux")]
+struct SandboxPaths {
+    probe: PathBuf,
+    tools: PathBuf,
+    ro: PathBuf,
+    rw: PathBuf,
+    rw2: PathBuf,
+    /// Deliberately outside every whitelisted root: writes and execs there
+    /// must be denied.
+    outside: PathBuf,
+    outside_probe: PathBuf,
+    marker_empty: PathBuf,
+    marker_cg: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_make_paths(ws: &Workspace) -> Result<SandboxPaths> {
+    let root = &ws.root;
+    let tools = root.join("sandbox-tools");
+    let ro = root.join("sandbox-ro");
+    let rw = root.join("sandbox-rw");
+    let rw2 = root.join("sandbox-rw2");
+    for dir in [&tools, &ro, &rw, &rw2] {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::create_dir_all(ro.join("nested"))?;
+    let outside = std::env::temp_dir().join(format!("ak-sandbox-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside)?;
+    Ok(SandboxPaths {
+        probe: tools.join("probe"),
+        tools,
+        ro,
+        rw,
+        rw2,
+        outside_probe: outside.join("probe-outside"),
+        outside,
+        marker_empty: root.join("sandbox-marker-empty"),
+        marker_cg: root.join("sandbox-marker-cg"),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_build_probe(paths: &SandboxPaths, ws: &Workspace) -> Option<PathBuf> {
+    let src = ws.root.join("sandbox-probe.c");
+    std::fs::write(&src, SANDBOX_PROBE_C).ok()?;
+    let out = Command::new("cc")
+        .arg("-O2")
+        .arg("-static")
+        .arg("-o")
+        .arg(&paths.probe)
+        .arg(&src)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        eprintln!(
+            "NOT RUN: cc cannot build a static probe (no cc or no static libc): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return None;
+    }
+    Some(paths.probe.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_app_toml(p: &SandboxPaths) -> String {
+    format!(
+        r#"[app]
+name = "sandbox e2e"
+desc = "sandbox e2e"
+
+[program.sb-file]
+command = "{probe}"
+args = ["file-suite", "{ro}", "{rw}", "{rw2}", "{outside}", "{outside_probe}"]
+startsecs = 0.1
+startretries = 0
+restart = "no"
+sandbox = {{ file = ["{ro}:r", "{ro}/nested:rw", "{rw}:rw", "{rw2}:rw", "{tools}:r"] }}
+
+[program.sb-empty]
+command = "{probe}"
+args = ["marker", "{marker_empty}"]
+startsecs = 0.1
+startretries = 0
+restart = "no"
+sandbox = {{ file = [] }}
+
+[program.sb-cg]
+command = "{probe}"
+args = ["cgroup-tree", "{marker_cg}", "30"]
+startsecs = 0.1
+startretries = 0
+restart = "no"
+sandbox = {{ cpu = 1, mem = "64MB" }}
+
+[program.sb-apply]
+command = "{probe}"
+args = ["hold", "30"]
+startsecs = 0.1
+startretries = 0
+restart = "no"
+sandbox = {{ file = ["{tools}:r"] }}  # apply-v1
+"#,
+        probe = p.probe.display(),
+        ro = p.ro.display(),
+        rw = p.rw.display(),
+        rw2 = p.rw2.display(),
+        outside = p.outside.display(),
+        outside_probe = p.outside_probe.display(),
+        tools = p.tools.display(),
+        marker_empty = p.marker_empty.display(),
+        marker_cg = p.marker_cg.display(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_fallback_toml() -> String {
+    format!(
+        "[app]\n\n[program.sb-cg]\ncommand = \"sleep\"\nargs = [\"30\"]\nstartsecs = 0.1\n\
+         startretries = 0\nrestart = \"no\"\nsandbox = {{ cpu = 1, mem = \"64MB\" }}\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_wait_log(path: &Path, needle: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return Ok(text);
+        }
+        if Instant::now() > deadline {
+            bail!(
+                "{} never contained {needle:?} within {timeout:?}: {text:?}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_landlock_abi(probe: &Path) -> Option<i64> {
+    let out = Command::new(probe).arg("abi").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.lines().find_map(|line| {
+        line.strip_prefix("abi ")
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_pid_from_log(text: &str, tag: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some(tag) {
+            fields.next().and_then(|v| v.parse().ok())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_cgroup_of_pid(pid: u32) -> Result<String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .with_context(|| format!("read /proc/{pid}/cgroup"))?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("0::"))
+        .ok_or_else(|| anyhow!("no unified cgroup record for pid {pid}: {text:?}"))?;
+    Ok(line.trim_start_matches("0::").to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_last_exit(ws: &Workspace, program: &str) -> Result<String> {
+    let (code, body) = socket_get(&ws.control_socket, &format!("/v1/programs/{program}"))?;
+    if code == 404 {
+        return Ok(String::new());
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    Ok(v.get("last_exit")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_linux_pass(bin: &Path) -> Result<()> {
+    let ws = setup_pass_workspace("sandbox", "sb", "[app]\n")?;
+    let result = sandbox_linux_body(bin, &ws);
+    let _ = std::fs::remove_dir_all(&ws.root);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_linux_body(bin: &Path, ws: &Workspace) -> Result<()> {
+    sandbox_config_checks(bin, ws)?;
+    let paths = sandbox_make_paths(ws)?;
+    let probe = sandbox_build_probe(&paths, ws);
+    if let Some(probe) = &probe {
+        std::fs::copy(probe, &paths.outside_probe)?;
+    }
+    std::fs::write(paths.ro.join("input"), "sandbox-input")?;
+    let app = ws.root.join("app-pass/appkeeper.toml");
+    match &probe {
+        Some(_) => std::fs::write(&app, sandbox_app_toml(&paths))?,
+        None => std::fs::write(&app, sandbox_fallback_toml())?,
+    }
+    let mut daemon = spawn_daemon(bin, ws)?;
+    let result = (|| -> Result<()> {
+        match &probe {
+            Some(probe) => sandbox_kernel_scenarios(bin, ws, probe, &paths),
+            None => {
+                step("SB2. file/exec scenarios: NOT RUN (no static C probe available)");
+                sandbox_cgroup_capability_only(bin, ws)
+            }
+        }
+    })();
+    shutdown_daemon(ws, &mut daemon);
+    let _ = std::fs::remove_dir_all(&paths.outside);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_config_checks(bin: &Path, ws: &Workspace) -> Result<()> {
+    step("SB1. sandbox config validation (runs without kernel capabilities)");
+    let dir = ws.root.join("sandbox-cfg");
+    std::fs::create_dir_all(&dir)?;
+    let write = |name: &str, body: &str| -> Result<PathBuf> {
+        let path = dir.join(name);
+        std::fs::write(&path, body)?;
+        Ok(path)
+    };
+    let valid_dir = ws.root.display().to_string();
+    let valid = format!(
+        "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = {{ file = [\"{valid_dir}:r\"] }}\n"
+    );
+    for (name, body, what) in [
+        (
+            "ok-none.toml",
+            "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\n".to_string(),
+            "no sandbox table",
+        ),
+        (
+            "ok-empty.toml",
+            "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = {}\n".to_string(),
+            "sandbox = {}",
+        ),
+        (
+            "ok-resource.toml",
+            "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = { cpu = 0.5, mem = \"16MB\" }\n".to_string(),
+            "cpu/mem",
+        ),
+        ("ok-file.toml", valid, "an existing directory as :r"),
+    ] {
+        let path = write(name, &body)?;
+        let path_s = path.to_string_lossy().to_string();
+        cli(bin, ws, &["validate", &path_s])
+            .with_context(|| format!("{what} must validate"))?;
+        println!("    ok: {what} validates");
+    }
+
+    let bad = |name: &str, body: String| -> Result<PathBuf> { write(name, &body) };
+    let cases: Vec<(&str, PathBuf, &str)> = vec![
+        (
+            "cpu = 0",
+            bad(
+                "bad-cpu.toml",
+                "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = { cpu = 0 }\n".to_string(),
+            )?,
+            "cpu",
+        ),
+        (
+            "mem = \"0\"",
+            bad(
+                "bad-mem.toml",
+                "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = { mem = \"0\" }\n".to_string(),
+            )?,
+            "mem",
+        ),
+        (
+            "a missing directory",
+            bad(
+                "bad-file-missing.toml",
+                "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = { file = [\"/nonexistent-ak-e2e:r\"] }\n".to_string(),
+            )?,
+            "file",
+        ),
+        (
+            "a relative directory",
+            bad(
+                "bad-file-relative.toml",
+                "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = { file = [\"relative/dir:r\"] }\n".to_string(),
+            )?,
+            "file",
+        ),
+        (
+            "an unknown field",
+            bad(
+                "bad-unknown.toml",
+                "[app]\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\nsandbox = { network = [] }\n".to_string(),
+            )?,
+            "unknown field",
+        ),
+        (
+            "sandbox on [app]",
+            bad(
+                "bad-default.toml",
+                "[app]\nsandbox = { cpu = 1 }\n\n[program.sb-cfg]\ncommand = \"sleep 1\"\n".to_string(),
+            )?,
+            "only supported on [program.*]",
+        ),
+    ];
+    for (what, path, needle) in cases {
+        let path_s = path.to_string_lossy().to_string();
+        let (ok, _code, combined) = cli_try(bin, ws, &["validate", &path_s])?;
+        expect(!ok, &format!("{what} fails validate: {combined:?}"))?;
+        expect(
+            combined.contains(needle),
+            &format!("{what} names {needle:?}: {combined:?}"),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_kernel_scenarios(
+    bin: &Path,
+    ws: &Workspace,
+    probe: &Path,
+    paths: &SandboxPaths,
+) -> Result<()> {
+    match sandbox_landlock_abi(probe) {
+        Some(abi) if abi >= 3 => {
+            step(&format!(
+                "SB2. Landlock ABI {abi}: r/rw whitelist incl. nested override, exec before user code, log capture"
+            ));
+            let (ok, code, combined) = cli_try(bin, ws, &["start", "sb", "sb-file"])?;
+            expect(
+                ok,
+                &format!("sb-file starts under Landlock ABI {abi}: {combined:?} (code {code})"),
+            )?;
+            let out_log = ws.root.join("logs/sb-file.out.log");
+            let err_log = ws.root.join("logs/sb-file.err.log");
+            let text = sandbox_wait_log(&out_log, "suite ", Duration::from_secs(10))?;
+            expect(
+                text.contains("suite ok"),
+                &format!("the r/rw whitelist matrix matches the spec: {text:?}"),
+            )?;
+            expect(
+                !text.contains("mismatch"),
+                &format!("no whitelist check mismatched: {text:?}"),
+            )?;
+            let err = sandbox_wait_log(&err_log, "stderr-alive", Duration::from_secs(5))?;
+            expect(
+                err.contains("stderr-alive"),
+                "stderr still lands in the managed log",
+            )?;
+            cli(bin, ws, &["stop", "sb", "sb-file"])?;
+            wait_state_in(ws, "sb-file", &["stopped", "exited", "fatal"])?;
+
+            let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-empty"])?;
+            wait_state_in(ws, "sb-empty", &["fatal", "stopped", "exited"])?;
+            expect(
+                !paths.marker_empty.exists(),
+                &format!("file = [] blocks exec before user code: {out:?}"),
+            )?;
+            let last = sandbox_last_exit(ws, "sb-empty")?;
+            expect(
+                last.contains("sandbox") || last.contains("Permission denied"),
+                &format!("the file = [] refusal is reported: {last:?}"),
+            )?;
+
+            sandbox_apply_scenario(bin, ws, paths)?;
+            sandbox_cgroup_scenario(bin, ws, paths)?;
+        }
+        Some(abi) => {
+            step(&format!(
+                "SB2. Landlock ABI {abi} is below 3: file scenarios NOT RUN; refusal path checked"
+            ));
+            let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-file"])?;
+            wait_state_in(ws, "sb-file", &["fatal", "stopped"])?;
+            let last = sandbox_last_exit(ws, "sb-file")?;
+            expect(
+                last.contains("sandbox") || out.contains("sandbox"),
+                &format!("a file limit without ABI 3 refuses to start: {last:?} {out:?}"),
+            )?;
+            sandbox_cgroup_scenario(bin, ws, paths)?;
+        }
+        None => {
+            step("SB2. Landlock unavailable: file scenarios NOT RUN; refusal path checked");
+            let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-file"])?;
+            wait_state_in(ws, "sb-file", &["fatal", "stopped"])?;
+            let last = sandbox_last_exit(ws, "sb-file")?;
+            expect(
+                last.to_lowercase().contains("landlock")
+                    || last.contains("sandbox")
+                    || out.to_lowercase().contains("landlock"),
+                &format!("a file limit without Landlock refuses to start: {last:?} {out:?}"),
+            )?;
+            sandbox_cgroup_scenario(bin, ws, paths)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_apply_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> Result<()> {
+    step("SB3. sandbox participates in apply: a changed rule restarts and reaps the old process");
+    cli(bin, ws, &["start", "sb", "sb-apply"])?;
+    let pid1 = wait_running(ws, "sb-apply")?;
+    let app = ws.root.join("app-pass/appkeeper.toml");
+    let v1 = std::fs::read_to_string(&app)?;
+    let tools = paths.tools.display().to_string();
+    let ro = paths.ro.display().to_string();
+    let v2 = v1.replace(
+        &format!("sandbox = {{ file = [\"{tools}:r\"] }}  # apply-v1"),
+        &format!("sandbox = {{ file = [\"{tools}:r\", \"{ro}:r\"] }}  # apply-v2"),
+    );
+    expect(v2 != v1, "the app rewrite changed the sb-apply file rule")?;
+    std::fs::write(&app, v2)?;
+    let out = cli(bin, ws, &["apply", "sb", "sb-apply"])?;
+    expect(
+        out.contains("restart"),
+        &format!("apply restarts on the sandbox change: {out:?}"),
+    )?;
+    let pid2 = wait_running(ws, "sb-apply")?;
+    expect(pid2 != pid1, "the program restarted with the new sandbox")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let old_proc = format!("/proc/{pid1}");
+    while Path::new(&old_proc).exists() {
+        if Instant::now() > deadline {
+            bail!("the old pid {pid1} was not reaped by the restarted sandbox program");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    expect(
+        !Path::new(&old_proc).exists(),
+        "the old process was stopped before the new one started",
+    )?;
+    cli(bin, ws, &["stop", "sb", "sb-apply"])?;
+    wait_state_in(ws, "sb-apply", &["stopped"])?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_cgroup_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> Result<()> {
+    step("SB4. cgroup v2: join before exec, tree inheritance, limits read-back, stop cleanup");
+    let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-cg"])?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if paths.marker_cg.exists() {
+            break;
+        }
+        let state = state_of(ws, "sb-cg")?;
+        if state == "fatal" || state == "stopped" || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !paths.marker_cg.exists() {
+        let state = state_of(ws, "sb-cg")?;
+        let last = sandbox_last_exit(ws, "sb-cg")?;
+        expect(
+            state != "running",
+            &format!(
+                "an unapplicable cpu/mem limit does not keep the program running: state {state}"
+            ),
+        )?;
+        expect(
+            last.contains("sandbox"),
+            &format!("the cgroup refusal names the capability: {last:?} (start said {out:?})"),
+        )?;
+        println!(
+            "    NOT RUN: cgroup lifecycle/inheritance (this host has no cpu/memory delegation)"
+        );
+        return Ok(());
+    }
+    let pid = wait_running(ws, "sb-cg")?;
+    let text = sandbox_wait_log(
+        &ws.root.join("logs/sb-cg.out.log"),
+        "child-pid",
+        Duration::from_secs(5),
+    )?;
+    let self_pid = sandbox_pid_from_log(&text, "self-pid")
+        .ok_or_else(|| anyhow!("self-pid missing from the probe log: {text:?}"))?;
+    let child_pid = sandbox_pid_from_log(&text, "child-pid")
+        .ok_or_else(|| anyhow!("child-pid missing from the probe log: {text:?}"))?;
+    let self_cg = sandbox_cgroup_of_pid(self_pid)?;
+    let child_cg = sandbox_cgroup_of_pid(child_pid)?;
+    expect(
+        self_pid == pid,
+        &format!("the probe pid is the managed pid: {self_pid} vs {pid}"),
+    )?;
+    expect(
+        self_cg == child_cg,
+        &format!("a derived child inherits the leaf cgroup: {self_cg:?} vs {child_cg:?}"),
+    )?;
+    expect(
+        self_cg.contains("ak-sb-cg-"),
+        &format!("the leaf is ak-<program>-<daemonpid>-<nanos>: {self_cg:?}"),
+    )?;
+    let leaf = Path::new("/sys/fs/cgroup").join(self_cg.trim_start_matches('/'));
+    expect(
+        leaf.is_dir(),
+        &format!("the leaf exists in cgroupfs: {}", leaf.display()),
+    )?;
+    let cpu = std::fs::read_to_string(leaf.join("cpu.max"))?;
+    expect(
+        cpu.trim() == "100000 100000",
+        &format!("cpu.max reads back 1 core: {cpu:?}"),
+    )?;
+    let mem = std::fs::read_to_string(leaf.join("memory.max"))?;
+    expect(
+        mem.trim() == (64u64 * 1024 * 1024).to_string(),
+        &format!("memory.max reads back 64 MiB: {mem:?}"),
+    )?;
+    cli(bin, ws, &["stop", "sb", "sb-cg"])?;
+    wait_state_in(ws, "sb-cg", &["stopped"])?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while leaf.exists() {
+        if Instant::now() > deadline {
+            bail!("cgroup leaf {} was not removed after stop", leaf.display());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    expect(!leaf.exists(), "the leaf is removed after stop")?;
+    println!(
+        "    NOT RUN: memory over-limit OOM for a process tree (needs a deliberate exhausting workload)"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_cgroup_capability_only(bin: &Path, ws: &Workspace) -> Result<()> {
+    step("SB4. cgroup capability refusal (no static probe: lifecycle NOT RUN)");
+    let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-cg"])?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let state = loop {
+        let state = state_of(ws, "sb-cg")?;
+        if matches!(state.as_str(), "running" | "fatal" | "stopped") || Instant::now() > deadline {
+            break state;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if state == "running" {
+        cli(bin, ws, &["stop", "sb", "sb-cg"])?;
+        println!(
+            "    NOT RUN: cgroup lifecycle (delegation is present but the probe is unavailable)"
+        );
+        return Ok(());
+    }
+    let last = sandbox_last_exit(ws, "sb-cg")?;
+    expect(
+        last.contains("sandbox"),
+        &format!("the cgroup refusal names the capability: {last:?} (start said {out:?})"),
+    )?;
+    println!("    NOT RUN: cgroup lifecycle (no cpu/memory delegation on this host)");
+    Ok(())
+}
+
 pub(crate) fn run(args: Args) -> Result<()> {
     let started = Instant::now();
     // The e2e drives the MANUAL-start path end to end. A harness that itself
@@ -11444,6 +12235,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         stop_signal_pass(&bin)?;
         webui_pass(&bin, &ws)?;
         identity_pass(&bin)?;
+        sandbox_pass(&bin)?;
         if args.no_browser {
             println!("\n(--no-browser: skipping browser pass)");
             println!("(--no-browser: skipping bench webui pass)");

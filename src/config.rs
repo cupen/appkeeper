@@ -363,7 +363,8 @@ pub fn parse_size(s: &str) -> Result<u64> {
         .trim()
         .parse()
         .with_context(|| format!("invalid size {s:?}"))?;
-    Ok(n * mult)
+    n.checked_mul(mult)
+        .with_context(|| format!("size {s:?} overflows u64 bytes"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,6 +1209,9 @@ pub struct LevelOptions {
     pub log_max_size: Option<toml::Value>,
     /// Removed flat key (see `log_max_size`).
     pub log_rotate_keep: Option<toml::Value>,
+    /// Program-only in the first phase: parsed on the default layers only so
+    /// the error can name the `[program.*]`-only rule.
+    pub sandbox: Option<toml::Value>,
 }
 
 /// Defaults shared by every app, from the daemon config `[app-default]` table.
@@ -1257,6 +1261,8 @@ pub struct AppMeta {
     /// Removed flat keys (see [`LevelOptions`]).
     pub log_max_size: Option<toml::Value>,
     pub log_rotate_keep: Option<toml::Value>,
+    /// Program-only in the first phase (see [`LevelOptions::sandbox`]).
+    pub sandbox: Option<toml::Value>,
 }
 
 /// Hard-break the two removed flat log keys with an actionable rewrite
@@ -1288,6 +1294,12 @@ fn check_level_defaults(label: &str, l: &AppDefaults, errors: &mut Vec<String>) 
         legacy_log_keys_error(label, l.log_max_size.as_ref(), l.log_rotate_keep.as_ref())
     {
         errors.push(msg);
+    }
+    if l.sandbox.is_some() {
+        errors.push(format!(
+            "{label}: `sandbox` is only supported on [program.*]; the default layers do not \
+             merge it"
+        ));
     }
     if let Some(b) = l.restart_backoff
         && b <= 0.0
@@ -1321,6 +1333,48 @@ fn check_level_defaults(label: &str, l: &AppDefaults, errors: &mut Vec<String>) 
 // ---------------------------------------------------------------------------
 // app config file
 // ---------------------------------------------------------------------------
+
+/// Filesystem permission of one `sandbox.file` rule. `r` allows reading,
+/// listing and executing; `rw` adds creating, modifying, deleting, renaming
+/// and truncating. Ordered so the wider right wins when duplicates merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FileRuleAccess {
+    #[serde(rename = "r")]
+    Read,
+    #[serde(rename = "rw")]
+    ReadWrite,
+}
+
+/// One resolved `sandbox.file` rule: a canonical directory and its access.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FileRule {
+    pub path: PathBuf,
+    pub access: FileRuleAccess,
+}
+
+/// One `sandbox` table as written on disk. Every field is optional; an absent
+/// table and `{}` stay distinguishable at the [`ProgramRaw`] layer.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxRaw {
+    /// CPU cores; integer or float (validated when the program is resolved).
+    pub cpu: Option<toml::Value>,
+    /// Memory limit: a byte integer or a size string such as `"512MB"`.
+    pub mem: Option<toml::Value>,
+    /// `<absolute directory>:r|rw` entries. `Some([])` denies everything.
+    pub file: Option<Vec<String>>,
+}
+
+/// The validated sandbox of one program; a `None` field applies no limit.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SandboxSpec {
+    /// CPU cores (finite, > 0).
+    pub cpu: Option<f64>,
+    /// Memory limit in bytes (> 0).
+    pub mem: Option<u64>,
+    /// `None` = file access unrestricted; `Some([])` = deny all file access.
+    pub file: Option<Vec<FileRule>>,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1374,6 +1428,8 @@ pub struct ProgramRaw {
     pub health_timeout: Option<f64>,
     pub health_retries: Option<u32>,
     pub health_start_period: Option<f64>,
+    /// Optional resource/file sandbox (Linux only; program layer only).
+    pub sandbox: Option<SandboxRaw>,
 }
 
 impl AppRaw {
@@ -1843,6 +1899,9 @@ pub struct ResolvedProgram {
     pub log_max_size: Option<u64>,
     pub log_rotate_keep: u32,
     pub health: Option<HealthCheck>,
+    /// Optional Linux sandbox. `None` = the table was never declared;
+    /// `Some(SandboxSpec { .. all None })` = the explicit `sandbox = {}`.
+    pub sandbox: Option<SandboxSpec>,
     /// Definition hash, used by reload to detect changes.
     #[serde(skip)]
     pub hash: u64,
@@ -1881,6 +1940,145 @@ impl ResolvedProgram {
     pub fn owner_label(&self) -> &str {
         self.app.as_deref().unwrap_or("-")
     }
+}
+
+/// Value kind for sandbox type errors (`toml::Value` has no `Debug`-free name).
+#[cfg(target_os = "linux")]
+fn sandbox_value_kind(v: &toml::Value) -> &'static str {
+    match v {
+        toml::Value::String(_) => "string",
+        toml::Value::Integer(_) => "integer",
+        toml::Value::Float(_) => "float",
+        toml::Value::Boolean(_) => "boolean",
+        toml::Value::Datetime(_) => "datetime",
+        toml::Value::Array(_) => "array",
+        toml::Value::Table(_) => "table",
+    }
+}
+
+/// `sandbox.cpu`: a finite positive number of cores (fractions allowed).
+#[cfg(target_os = "linux")]
+fn parse_sandbox_cpu(label: &str, value: &toml::Value) -> Result<f64> {
+    let cores = match value {
+        toml::Value::Integer(i) => *i as f64,
+        toml::Value::Float(f) => *f,
+        other => bail!(
+            "{label}.cpu: expected a positive number of CPU cores, got {} {other}",
+            sandbox_value_kind(other)
+        ),
+    };
+    if !cores.is_finite() || cores <= 0.0 {
+        bail!("{label}.cpu: must be a finite positive number of CPU cores, got {value}");
+    }
+    Ok(cores)
+}
+
+/// `sandbox.mem`: a positive byte count or an existing size string.
+#[cfg(target_os = "linux")]
+fn parse_sandbox_mem(label: &str, value: &toml::Value) -> Result<u64> {
+    let bytes = match value {
+        toml::Value::Integer(i) => {
+            if *i <= 0 {
+                bail!("{label}.mem: must be a positive byte count, got {i}");
+            }
+            *i as u64
+        }
+        toml::Value::String(s) => {
+            parse_size(s).with_context(|| format!("{label}.mem: invalid size {s:?}"))?
+        }
+        other => bail!(
+            "{label}.mem: expected a positive byte count or a size string such as \"512MB\", \
+             got {} {other}",
+            sandbox_value_kind(other)
+        ),
+    };
+    if bytes == 0 {
+        bail!("{label}.mem: must be greater than zero");
+    }
+    Ok(bytes)
+}
+
+/// Parse one `"<absolute directory>:r|rw"` rule and canonicalize the directory.
+#[cfg(target_os = "linux")]
+fn parse_file_rule(label: &str, entry: &str) -> Result<(PathBuf, FileRuleAccess)> {
+    let legal = "use an existing absolute directory plus `:r` or `:rw`";
+    let (raw_path, raw_access) = entry
+        .rsplit_once(':')
+        .with_context(|| format!("{label}.file: {entry:?} has no access suffix; {legal}"))?;
+    let access = match raw_access {
+        "r" => FileRuleAccess::Read,
+        "rw" => FileRuleAccess::ReadWrite,
+        other => bail!("{label}.file: unknown access {other:?}; {legal}"),
+    };
+    if raw_path.is_empty() {
+        bail!("{label}.file: empty path; {legal}");
+    }
+    let path = Path::new(raw_path);
+    if !path.is_absolute() {
+        bail!("{label}.file: {raw_path:?} is not an absolute path; {legal}");
+    }
+    let canonical = std::fs::canonicalize(path).with_context(|| {
+        format!("{label}.file: cannot resolve {raw_path:?} (it must exist and be a directory)")
+    })?;
+    if !canonical.is_dir() {
+        bail!("{label}.file: {raw_path:?} is not a directory; {legal}");
+    }
+    Ok((canonical, access))
+}
+
+/// Validate `sandbox.file` entries and merge duplicates to the wider right.
+/// The result is ordered by canonical path, independent of writing order.
+#[cfg(target_os = "linux")]
+fn parse_file_rules(label: &str, entries: &[String]) -> Result<Vec<FileRule>> {
+    let mut merged: BTreeMap<PathBuf, FileRuleAccess> = BTreeMap::new();
+    for entry in entries {
+        let (path, access) = parse_file_rule(label, entry)?;
+        merged
+            .entry(path)
+            .and_modify(|current| *current = (*current).max(access))
+            .or_insert(access);
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(path, access)| FileRule { path, access })
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_sandbox(prog_name: &str, raw: Option<&SandboxRaw>) -> Result<Option<SandboxSpec>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let label = format!("program[{prog_name}].sandbox");
+    let cpu = raw
+        .cpu
+        .as_ref()
+        .map(|v| parse_sandbox_cpu(&label, v))
+        .transpose()?;
+    let mem = raw
+        .mem
+        .as_ref()
+        .map(|v| parse_sandbox_mem(&label, v))
+        .transpose()?;
+    let file = raw
+        .file
+        .as_deref()
+        .map(|entries| parse_file_rules(&label, entries))
+        .transpose()?;
+    Ok(Some(SandboxSpec { cpu, mem, file }))
+}
+
+/// The sandbox is Linux-only, so the table is refused on every other
+/// platform — including the empty `sandbox = {}` (configuration spec).
+#[cfg(not(target_os = "linux"))]
+fn resolve_sandbox(prog_name: &str, raw: Option<&SandboxRaw>) -> Result<Option<SandboxSpec>> {
+    if raw.is_some() {
+        bail!(
+            "program[{prog_name}].sandbox is only supported on Linux; remove the table on this \
+             platform"
+        );
+    }
+    Ok(None)
 }
 
 fn parse_health(s: &str, raw: &ProgramRaw) -> Result<HealthCheck> {
@@ -2100,6 +2298,7 @@ pub fn resolve_program(
     let env = raw.env.clone().unwrap_or_default();
     let depends_on = raw.depends_on.clone().unwrap_or_default();
     let (user, group, umask) = resolve_identity(prog_name, raw)?;
+    let sandbox = resolve_sandbox(prog_name, raw.sandbox.as_ref())?;
 
     // Custom actions: validate the name (charset + reserved words), the
     // command (non-empty, variable names known) and the timeout (> 0) at
@@ -2165,6 +2364,7 @@ pub fn resolve_program(
         log_max_size,
         log_rotate_keep,
         health,
+        sandbox,
         hash: 0,
     };
     Ok(ResolvedProgram {
@@ -2355,6 +2555,7 @@ impl AppMeta {
             log: self.log.clone(),
             log_max_size: self.log_max_size.clone(),
             log_rotate_keep: self.log_rotate_keep.clone(),
+            sandbox: self.sandbox.clone(),
         }
     }
 }
@@ -2759,6 +2960,7 @@ pub fn import_legacy(legacy_path: &Path) -> Result<LegacyImport> {
                 health_timeout: None,
                 health_retries: None,
                 health_start_period: None,
+                sandbox: None,
             },
         );
     }
@@ -3794,6 +3996,317 @@ mod tests {
     fn app_of(toml_text: &str) -> Result<ResolvedApp> {
         let raw: AppRaw = toml::from_str(toml_text)?;
         resolve_app("demo", Path::new("/opt/demo/appkeeper.toml"), &raw, None)
+    }
+
+    // -- sandbox (add-process-sandbox 1.1–1.3) ------------------------------
+
+    /// A fresh canonical temp directory for the file-rule tests.
+    #[cfg(target_os = "linux")]
+    fn sandbox_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ak-sandbox-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sandbox_of(toml_text: &str) -> Option<SandboxSpec> {
+        app_of(toml_text).unwrap().programs[0].sandbox.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sandbox_err(toml_text: &str) -> String {
+        app_of(toml_text).unwrap_err().to_string()
+    }
+
+    fn program_with_sandbox(body: &str) -> String {
+        format!("[program.a]\ncommand = 'x'\n{body}")
+    }
+
+    /// 1.1: omitted / `{}` / one field / `file = []` are four distinct
+    /// resolved states, and each changes the definition hash.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_states_are_distinct_and_hashed() {
+        assert!(sandbox_of(&program_with_sandbox("")).is_none());
+
+        let empty = sandbox_of(&program_with_sandbox("sandbox = {}\n")).unwrap();
+        assert_eq!(
+            empty,
+            SandboxSpec {
+                cpu: None,
+                mem: None,
+                file: None,
+            },
+            "empty table requests no restriction"
+        );
+        assert_eq!(empty.file, None, "omitted file is unrestricted, not empty");
+
+        let cpu = sandbox_of(&program_with_sandbox("sandbox = { cpu = 2 }\n")).unwrap();
+        assert_eq!(
+            cpu,
+            SandboxSpec {
+                cpu: Some(2.0),
+                mem: None,
+                file: None,
+            }
+        );
+
+        let file_empty = sandbox_of(&program_with_sandbox("sandbox = { file = [] }\n")).unwrap();
+        assert_eq!(file_empty.file, Some(vec![]), "explicit empty whitelist");
+        assert_ne!(
+            file_empty,
+            SandboxSpec {
+                cpu: None,
+                mem: None,
+                file: None,
+            },
+            "`file = []` is not an empty sandbox"
+        );
+
+        let hashes = [
+            app_of(&program_with_sandbox("")).unwrap().programs[0].hash,
+            app_of(&program_with_sandbox("sandbox = {}\n"))
+                .unwrap()
+                .programs[0]
+                .hash,
+            app_of(&program_with_sandbox("sandbox = { cpu = 2 }\n"))
+                .unwrap()
+                .programs[0]
+                .hash,
+            app_of(&program_with_sandbox("sandbox = { file = [] }\n"))
+                .unwrap()
+                .programs[0]
+                .hash,
+        ];
+        for (i, a) in hashes.iter().enumerate() {
+            for b in &hashes[i + 1..] {
+                assert_ne!(a, b, "each sandbox state must change the definition hash");
+            }
+        }
+    }
+
+    /// 1.2: the inline table and the `[program.a.sandbox]` section are
+    /// equivalent; mixing both forms in one program is a TOML error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_inline_and_section_forms_are_equivalent() {
+        let inline = app_of(&program_with_sandbox(
+            "sandbox = { cpu = 2, mem = \"100MB\" }\n",
+        ))
+        .unwrap();
+        let section = app_of(&format!(
+            "{}[program.a.sandbox]\ncpu = 2\nmem = \"100MB\"\n",
+            program_with_sandbox("")
+        ))
+        .unwrap();
+        assert_eq!(inline.programs[0].sandbox, section.programs[0].sandbox);
+        assert_eq!(inline.programs[0].hash, section.programs[0].hash);
+
+        let both = app_of(&program_with_sandbox(
+            "sandbox = { cpu = 2 }\n[program.a.sandbox]\nmem = \"1MB\"\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(both.contains("duplicate"), "{both}");
+    }
+
+    /// 1.2: `cpu` must be a finite positive number; fractions are allowed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_cpu_rejects_zero_negative_and_non_finite() {
+        for bad in ["0", "-1", "-0.5", "nan", "inf", "-inf"] {
+            let e = sandbox_err(&program_with_sandbox(&format!(
+                "sandbox = {{ cpu = {bad} }}\n"
+            )));
+            assert!(e.contains("cpu"), "{bad}: {e}");
+        }
+        let e = sandbox_err(&program_with_sandbox("sandbox = { cpu = \"2\" }\n"));
+        assert!(e.contains("cpu"), "{e}");
+        let e = sandbox_err(&program_with_sandbox("sandbox = { cpu = [1] }\n"));
+        assert!(e.contains("cpu"), "{e}");
+
+        let half = sandbox_of(&program_with_sandbox("sandbox = { cpu = 0.5 }\n")).unwrap();
+        assert_eq!(half.cpu, Some(0.5));
+    }
+
+    /// 1.2: `mem` accepts byte integers and the existing 1024-based size
+    /// strings; zero, negatives, fractions and bad units are rejected.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_mem_parses_sizes_and_rejects_invalid_values() {
+        let mem = |value: &str| {
+            sandbox_of(&program_with_sandbox(&format!(
+                "sandbox = {{ mem = {value} }}\n"
+            )))
+            .unwrap()
+            .mem
+        };
+        assert_eq!(mem("\"100MB\""), Some(100 * 1024 * 1024));
+        assert_eq!(mem("\"1GB\""), Some(1024u64.pow(3)));
+        assert_eq!(mem("\"512KB\""), Some(512 * 1024));
+        assert_eq!(mem("4096"), Some(4096));
+
+        for bad in [
+            "0",
+            "-1",
+            "\"0\"",
+            "\"0MB\"",
+            "\"-1MB\"",
+            "\"1.5GB\"",
+            "\"abc\"",
+            "1.5",
+            "true",
+        ] {
+            let e = sandbox_err(&program_with_sandbox(&format!(
+                "sandbox = {{ mem = {bad} }}\n"
+            )));
+            assert!(e.contains("mem"), "{bad}: {e}");
+        }
+    }
+
+    /// 1.2: unknown sandbox fields are rejected, and the table is refused on
+    /// the `[app]` / `[app-default]` default layers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_rejects_unknown_fields_and_default_layers() {
+        for field in ["network = []", "filesystem = []", "cpus = 2", "deny = []"] {
+            let e = sandbox_err(&program_with_sandbox(&format!("sandbox = {{ {field} }}\n")));
+            assert!(e.contains("unknown field"), "{field}: {e}");
+        }
+
+        let e = app_of("[app]\nsandbox = { cpu = 1 }\n[program.a]\ncommand = 'x'\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only supported on [program.*]"), "{e}");
+
+        for value in ["{}", "{ cpu = 1 }"] {
+            let mut cfg = DaemonConfig::empty();
+            let raw: AppDefaults = toml::from_str(&format!("sandbox = {value}\n")).unwrap();
+            cfg.app_default = Some(raw);
+            let e = cfg.validate().unwrap_err().to_string();
+            assert!(e.contains("[app-default]"), "{value}: {e}");
+            assert!(e.contains("only supported on [program.*]"), "{value}: {e}");
+        }
+    }
+
+    /// 1.3: file rules require an existing absolute directory with `:r` /
+    /// `:rw`; duplicates merge to `rw` regardless of order.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_file_rules_validate_and_merge() {
+        let root = sandbox_dir("file");
+        let ro = root.join("ro");
+        let rw = root.join("rw");
+        let nested = root.join("nested");
+        for d in [&ro, &rw, &nested] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let plain = root.join("plain.txt");
+        std::fs::write(&plain, b"x").unwrap();
+
+        let p = |path: &Path| path.display().to_string();
+        let rules = |body: &str| {
+            sandbox_of(&program_with_sandbox(&format!(
+                "sandbox = {{ file = [{body}] }}\n"
+            )))
+            .unwrap()
+            .file
+            .unwrap()
+        };
+
+        let one = rules(&format!("\"{}:r\"", p(&ro)));
+        assert_eq!(
+            one,
+            vec![FileRule {
+                path: ro.clone(),
+                access: FileRuleAccess::Read,
+            }]
+        );
+
+        // Same directory twice (one spelling unnormalized): wider right wins.
+        let merged = rules(&format!("\"{}/ro:r\", \"{}/./ro:rw\"", p(&root), p(&root)));
+        assert_eq!(
+            merged,
+            vec![FileRule {
+                path: ro.clone(),
+                access: FileRuleAccess::ReadWrite,
+            }]
+        );
+        let reversed = rules(&format!("\"{}/./ro:rw\", \"{}/ro:r\"", p(&root), p(&root)));
+        assert_eq!(merged, reversed, "merge must not depend on writing order");
+
+        // Parent `r` and child `rw` stay separate rules (the child overrides).
+        let two = rules(&format!("\"{}:r\", \"{}:rw\"", p(&root), p(&nested)));
+        assert_eq!(
+            two,
+            vec![
+                FileRule {
+                    path: root.clone(),
+                    access: FileRuleAccess::Read,
+                },
+                FileRule {
+                    path: nested.clone(),
+                    access: FileRuleAccess::ReadWrite,
+                },
+            ]
+        );
+
+        // A symlink to a directory resolves to the directory itself.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&rw, &link).unwrap();
+            let via_link = rules(&format!("\"{}:rw\"", p(&link)));
+            assert_eq!(
+                via_link,
+                vec![FileRule {
+                    path: rw.clone(),
+                    access: FileRuleAccess::ReadWrite,
+                }]
+            );
+        }
+
+        for bad in [
+            format!("\"{}:w\"", p(&ro)),
+            format!("\"{}:rwx\"", p(&ro)),
+            format!("\"{}:R\"", p(&ro)),
+            format!("\"{}\"", p(&ro)),
+            ":r".to_string(),
+            "\"relative/dir:r\"".to_string(),
+            format!("\"{}:r\"", p(&plain)),
+            format!("\"{}:r\"", p(&root.join("missing"))),
+        ] {
+            let e = sandbox_err(&program_with_sandbox(&format!(
+                "sandbox = {{ file = [{bad}] }}\n"
+            )));
+            assert!(e.contains("file"), "{bad}: {e}");
+        }
+
+        for bad in ["file = \"x\"", "file = [1]", "file = {}"] {
+            let e = sandbox_err(&program_with_sandbox(&format!("sandbox = {{ {bad} }}\n")));
+            assert!(e.to_lowercase().contains("file"), "{bad}: {e}");
+        }
+    }
+
+    /// 1.3: non-Linux platforms refuse `sandbox` even when the table is empty.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn sandbox_is_refused_off_linux() {
+        for body in [
+            "sandbox = {}",
+            "sandbox = { cpu = 1 }",
+            "sandbox = { file = [] }",
+        ] {
+            let e = app_of(&program_with_sandbox(&format!("{body}\n")))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("only supported on Linux"), "{body}: {e}");
+        }
+        assert!(
+            app_of(&program_with_sandbox("")).is_ok(),
+            "omitting the table stays valid"
+        );
     }
 
     #[test]

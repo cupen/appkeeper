@@ -1,9 +1,9 @@
 # App config sample — lives INSIDE the app's deployment directory as
-# appkeeper.toml. Register it from that directory with:  ak add . --name demo
+# appkeeper.toml. Register it from that directory with:  ak compose . --id demo
 # Program-explicit fields override [app], which overrides daemon [app-default].
 
 [app]
-description = "Demo app kept alive by appkeeper"
+desc = "Demo app kept alive by appkeeper"
 restart = "always"          # no | on-failure | always | unless-stopped
 # priority = 0              # smaller starts first
 # restart_backoff = 1.0
@@ -24,3 +24,11 @@ command = "ping -n 3600 127.0.0.1"   # single-line form; or command + args (mutu
 # health_timeout = 2
 # health_retries = 3
 # health_start_period = 5
+
+# Process sandbox (Linux only, optional; omit or `sandbox = {}` = unrestricted).
+# cpu/mem limit the whole process tree via cgroup v2 (delegation required);
+# file is a Landlock allowlist: :r reads/lists/executes, :rw adds
+# create/modify/delete/rename/truncate, `file = []` denies all file access.
+# No implicit work_dir/tmp/loader/lib; dynamic programs usually also need
+# /usr:r, /lib:r, /lib64:r. See appkeeper-linux.toml for a runnable example.
+# sandbox = { cpu = 1.5, mem = "512MB", file = ["/opt/demo:r", "/srv/demo/data:rw"] }

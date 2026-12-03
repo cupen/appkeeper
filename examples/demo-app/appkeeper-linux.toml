@@ -1,0 +1,33 @@
+# Linux variant of the demo app config (process sandbox example).
+# Copy it to appkeeper.toml in a deployment directory and register with:
+#   ak compose . --id demo-linux
+# Validate: ak validate /path/to/appkeeper-linux.toml
+#
+# `sandbox = {}` is the legal empty form: it applies no restriction and is
+# equivalent to omitting the table. The commented fields below show the full
+# shape; uncomment them (and adjust the paths) to actually restrict the run.
+
+[app]
+desc = "Demo app showing the optional Linux process sandbox"
+restart = "always"
+
+[program.demo-linux]
+# An ordinary portable binary keeps the example runnable. The active
+# `sandbox = {}` below imposes no filesystem requirement, so no loader or libc
+# path is needed; replace the command with your own.
+command = "/bin/sleep 100000"
+startsecs = 1.0
+
+# Replace this line with one of the commented shapes below to restrict the run.
+sandbox = {}
+
+# # cgroup v2: the daemon's current cgroup must already delegate cpu/memory.
+# # cpu is cores (fractions allowed); mem takes KB/MB/GB (1024-based).
+# # Both limits cover the whole process tree.
+# sandbox = { cpu = 1.0, mem = "256MB" }
+#
+# # Landlock file allowlist: `r` reads/lists/executes, `rw` additionally
+# # creates/modifies/deletes/renames/truncates. `file = []` denies all file
+# # access. Nothing is implicit: a dynamically linked /bin/sleep needs the
+# # executable's directory plus /usr, /lib and /lib64 for the loader.
+# sandbox = { file = ["/usr:r", "/bin:r", "/lib:r", "/lib64:r"] }

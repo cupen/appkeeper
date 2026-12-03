@@ -19,6 +19,8 @@ mod platform;
 mod program;
 mod pump;
 mod registry;
+#[cfg(target_os = "linux")]
+mod sandbox;
 mod server;
 mod service;
 mod shell;
