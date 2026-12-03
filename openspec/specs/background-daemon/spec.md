@@ -72,14 +72,14 @@
 
 > 本变更将 run 的 ad-hoc 形态移出隐式拉起名单（标题为既有场景锚点，现行行为以下文为准）：冷启动一条命令仍可由 `compose --apply` 达成；run 的 ad-hoc 形态离线时改为退出码 3。
 
-- **WHEN** 守护进程未运行时执行 `ak compose ./server --name web --apply`
+- **WHEN** 守护进程未运行时执行 `ak compose ./server --id web --apply`
 - **THEN** 守护进程被自动后台拉起，`web` 注册并立即生效进入运行状态，命令以 0 退出
 
 #### Scenario: add --apply 离线同样自动拉起
 
 > 本变更将 `add` 改名 `compose`（标题为既有场景锚点，现行行为以下文为准）。
 
-- **WHEN** 守护进程未运行时执行 `ak compose ./server --name abc --apply`
+- **WHEN** 守护进程未运行时执行 `ak compose ./server --id abc --apply`
 - **THEN** 行为与在线一致：守护进程被拉起后 `abc` 生效，不报「守护进程离线」错误
 
 #### Scenario: 在线短路
@@ -94,17 +94,17 @@
 
 #### Scenario: run 离线不拉起
 
-- **WHEN** 守护进程未运行时执行 `ak run -- python -m http.server 8000 --name web`
+- **WHEN** 守护进程未运行时执行 `ak run -- python -m http.server 8000 --id web`
 - **THEN** 命令以退出码 3 报守护进程不可达，MUST NOT 后台拉起守护进程
 
 #### Scenario: 就绪探测经 socket 且无需凭据
 
 > 本变更后端点形态由 `socket` 值决定（标题为既有场景锚点，现行行为以下文为准）：IPC 路径形态无需凭据；`tcp://` 形态探测自动携带配置的 `auth_token`。
 
-- **WHEN** 守护进程离线时执行 `ak compose ./server --name abc --apply` 触发隐式拉起（IPC 路径形态）
+- **WHEN** 守护进程离线时执行 `ak compose ./server --id abc --apply` 触发隐式拉起（IPC 路径形态）
 - **THEN** 就绪轮询通过控制端点完成，不携带任何 token；系统上不存在控制面 TCP 端口可供探测
 
 #### Scenario: 就绪探测经配置端点且自动带凭据
 
-- **WHEN** 配置为 `socket = "tcp://127.0.0.1:7310"` 与 `auth_token`，守护进程离线时执行 `ak compose ./server --name abc --apply` 触发隐式拉起
+- **WHEN** 配置为 `socket = "tcp://127.0.0.1:7310"` 与 `auth_token`，守护进程离线时执行 `ak compose ./server --id abc --apply` 触发隐式拉起
 - **THEN** 就绪轮询经该 TCP 端点完成并自动携带凭据（`/v1/health` 免凭据亦可判定存活），系统上不存在任何 socket 文件

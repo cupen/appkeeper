@@ -36,4 +36,4 @@
 - [x] 6.1 xtask e2e：既有 `--name` / `--description` 用例改为新旗标；验证：`cargo run -p xtask -- e2e` 通过
 - [x] 6.2 xtask e2e 新增场景：声明 id 一致 / 不一致、`--name` 落点与脚手架恒写 `id`、旧键 `description` 被拒、`ps` 的 APP 列、仅改 `name` 不产生 pending、`/api` 与 `/v1` 同源携带 `app_name`、webui 侧栏显示名；验证：`cargo run -p xtask -- e2e`（含浏览器段）通过
 - [x] 6.3 README：旗标说明、配置示例与迁移说明（标注 BREAKING）；验证：README 中不再出现 `compose --name` / `run --name` / `description =` 的旧用法
-- [ ] 6.4 全量门禁：`cargo test --workspace`、`cargo run -- validate`、`cargo run -p xtask -- e2e`、webui 三连；验证：均退出 0
+- [x] 6.4 全量门禁：`cargo test --workspace`、`cargo run -- validate`、`cargo run -p xtask -- e2e`、webui 三连；验证：均退出 0
