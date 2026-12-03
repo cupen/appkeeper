@@ -307,6 +307,54 @@ health_check = "http://127.0.0.1:8000/health"  # http(s):// | tcp://host:port | 
 `--id`（显示名与描述随声明文件生效）；`run` 只有 `--id/--desc`。旧键
 `description` 已移除，见文末迁移说明。
 
+### 进程沙箱（Linux，可选）
+
+`[program.<名>]` 可声明 `sandbox` 表，用 Linux 内核能力限制该程序及其派生进程。
+省略该表或写 `sandbox = {}` 与不声明完全一致；`cpu`、`mem`、`file` 三个字段彼此
+独立，省略任一字段即不施加对应限制：
+
+```toml
+[program.api]
+command = "/opt/app/api-server"
+sandbox = {
+  cpu = 1.5,                 # CPU 核数（可为小数），整棵进程树合计
+  mem = "512MB",             # 内存上限（KB/MB/GB，1024 进制），整棵进程树合计
+  file = ["/opt/app:r", "/srv/api/data:rw"],
+}
+```
+
+`file` 一旦出现即为白名单：`r` 允许读取、列目录与执行；`rw` 在 `r` 之上允许
+创建、修改、删除、重命名与截断。子目录的更宽权限覆盖祖先目录；同一路径重复
+声明以 `rw` 为准。`file = []` 拒绝全部文件访问（不是“不限制”）。`work_dir`、
+`/tmp`、动态加载器与 libc 目录都不会被隐式放行。动态链接程序通常至少需要：
+
+```toml
+sandbox = { file = ["/opt/app:r", "/srv/api/data:rw", "/usr:r", "/lib:r", "/lib64:r"] }
+```
+
+（仅示例：按发行版与部署实际路径调整；遗漏加载器会让程序在 exec 阶段失败。）
+
+`cpu`/`mem` 经 cgroup v2 施加，要求 daemon 当前 cgroup 已把 `cpu`/`memory`
+控制器委派给子组（`cgroup.controllers` 可见，且能写叶子组接口文件）。appkeeper
+只创建自己的单层叶子组、只写该组的 `cpu.max`/`memory.max`，**不会**自动 sudo、
+修改 systemd 配置，也不写上层 `cgroup.subtree_control`。需要时由部署者显式委派，
+例如系统服务：
+
+```ini
+# /etc/systemd/system/appkeeper.service
+[Service]
+Delegate=cpu memory
+```
+
+（实际可用性取决于发行版与 systemd 版本；无法应用时启动会失败并指出缺失的控制器
+与路径。）任何已声明的限制无法完整应用时，程序在 exec 前拒绝启动并报出原因，不会
+以部分隔离或无隔离状态继续运行。
+
+`sandbox` 仅支持 Linux：其他平台（包括空表 `{}`）在校验阶段即被拒绝。首期不做
+网络隔离；它只降低**可信程序**的意外影响面，不承诺防御主动逃逸，也不覆盖已继承
+的文件描述符、`chmod`/`chown` 等元数据操作或符号链接替换。沙箱配置参与程序定义
+哈希，经 `ak apply` 停旧启新生效。
+
 ### 自定义动作
 
 在程序表下声明，经平台 shell 执行（与程序 `command` 的不经 shell 有意分叉），

@@ -62,6 +62,14 @@ command = "/opt/myapp/myserver --port 8080"
 # health_retries = 3          # 连续失败多少次判定不健康
 # health_start_period = 5     # 启动宽限期（秒），期内失败不计入 retries
 
+# —— 进程沙箱（Linux，可选；省略或 sandbox = {} 与不声明完全一致）——
+# 仅支持 [program.*] 层，非 Linux 校验拒绝。cpu/mem 经 cgroup v2 限制整棵
+# 进程树，要求当前 cgroup 已委派 cpu/memory 控制器；file 为 Landlock 白名单：
+# r 允许读取/列目录/执行，rw 再加创建/修改/删除/重命名/截断，[] 拒绝全部。
+# 不会隐式放行 work_dir、/tmp 或动态库目录；动态链接程序通常还需显式加
+# /usr:r、/lib:r、/lib64:r（按实际部署调整）。任何限制无法应用即 exec 前失败。
+# sandbox = { cpu = 1.5, mem = "512MB", file = ["/opt/myapp:r", "/srv/myapp/data:rw"] }
+
 # ---------------------------------------------------------------------------
 # 自定义动作（可选）：[program.<名字>.action.<动作名>]，经平台 shell 执行
 # （unix /bin/sh -c、Windows cmd /C），字段仅 command（必填）与 timeout

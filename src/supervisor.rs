@@ -3618,10 +3618,13 @@ impl Supervisor {
                                         result: "ok".into(),
                                     });
                                 } else {
+                                    // Always stop before respawning. `spawn`
+                                    // replaces `child`, so restarting a live
+                                    // program would orphan the old process
+                                    // (and drop its sandbox handle before the
+                                    // old tree has stopped).
                                     let p = st.programs.get_mut(&def.name).unwrap();
-                                    if s == ProgramState::Backoff {
-                                        p.stop();
-                                    }
+                                    p.stop();
                                     p.spawn();
                                     result.programs.push(ProgramAction {
                                         app: app.name.clone(),
@@ -3843,6 +3846,11 @@ impl Supervisor {
                     p.tick(now);
                 }
             }
+            // Release sandbox cgroups whose process trees have fully exited
+            // since the owning run ended. Bounded and non-blocking; nothing is
+            // killed. Runs outside the state lock.
+            #[cfg(target_os = "linux")]
+            crate::sandbox::reap_retired();
             // Re-evaluate dependencies each pass: a dependency that reached
             // running (or became permanently unavailable) unblocks (or
             // fatalizes) waiting programs.
@@ -3866,6 +3874,9 @@ impl Supervisor {
         }
         info!("shutdown requested, stopping all programs...");
         self.shutdown_all();
+        // Last chance for leaves retired during shutdown; still non-blocking.
+        #[cfg(target_os = "linux")]
+        crate::sandbox::reap_retired();
         // Log archives are compressed off the pump threads; apply whatever is
         // still queued before exiting so a graceful stop does not leave `.tmp`
         // files behind (log-management spec: 不丢失已写入内容). Bounded — a
@@ -4947,6 +4958,21 @@ mod tests {
         let out = sup.cmd_apply(&ApplyScope::All, true).unwrap();
         assert!(out.contains("restarted"), "{out}");
         wait_state(&sup, "up", ProgramState::Running);
+
+        #[cfg(unix)]
+        {
+            // The restart must terminate the old process, not just replace
+            // the handle: a spawn without a preceding stop would orphan it.
+            let old = pid_up_before.expect("up had a pid before apply");
+            // SAFETY: kill(pid, 0) only probes for the process' existence.
+            let rc = unsafe { libc::kill(old as libc::pid_t, 0) };
+            assert_eq!(rc, -1, "old up process {old} must have exited");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "old up process {old} must be reaped"
+            );
+        }
 
         {
             let st = sup.state.lock().unwrap();
