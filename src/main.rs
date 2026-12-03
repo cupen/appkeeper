@@ -2416,22 +2416,23 @@ fn webui_cmd(config_path: &Path, print_url: bool, json: bool) -> Result<()> {
     } else {
         webui_open::WebuiMode::Open
     };
-    match webui_open::plan(&status, mode, webui_open::gui_available()) {
+    let route = webui_open::current_route();
+    match webui_open::plan(&status, mode, route.gui()) {
         webui_open::Plan::Unavailable { reason } => {
             eprintln!("ak: error: {reason}");
             std::process::exit(EXIT_ERROR);
         }
         webui_open::Plan::Print { line } => println!("{line}"),
-        webui_open::Plan::Open { url, gui } => {
+        webui_open::Plan::Open { url, .. } => {
             println!("{url}");
             // `/api/health` is public: the probe uses the base URL, so the
             // bootstrap token never travels in a request line.
             use std::io::Write as _;
             std::io::stdout().flush()?;
             let (code, notes) = webui_open::execute(
-                gui,
+                &route,
                 || webui_open::wait_ready(&status.url, webui_open::HEALTH_BUDGET),
-                || webui_open::launch_browser(&url),
+                || webui_open::launch_routed(&route, &url),
             );
             for note in &notes {
                 eprintln!("{note}");

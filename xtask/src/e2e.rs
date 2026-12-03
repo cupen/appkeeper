@@ -243,6 +243,17 @@ fn current_uid_e2e() -> u32 {
     }
 }
 
+/// Whether passwordless `sudo` is usable: the handoff e2e needs euid 0 from a
+/// non-root caller, and a prompt would hang the non-interactive harness.
+fn sudo_available() -> bool {
+    Command::new("sudo")
+        .args(["-n", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Does the printed value match the platform's built-in default control
 /// endpoint? Unix: the uid-layered socket path; Windows: the per-user named
 /// pipe (its exact name carries the account, asserted by unit tests).
@@ -8263,6 +8274,87 @@ fn webui_pass(bin: &Path, ws: &Workspace) -> Result<()> {
             warning.is_some_and(|w| w.contains("could not launch the system browser")),
             &format!("the warning names the failed launcher, got {stderr:?}"),
         )?;
+
+        step("W6e. `ak webui` via sudo hands the browser launch back to the caller (never root)");
+        if !sudo_available() || current_uid_e2e() == 0 {
+            println!(
+                "    skip: `sudo -n true` is unavailable (no passwordless elevation), or the \
+                 harness itself is root — there is no non-root caller to hand the browser to"
+            );
+        } else {
+            // A fake `xdg-open` first on the injected PATH records who ran it
+            // and with what environment; the real browser is never launched.
+            let dir = ws.root.join("handoff");
+            std::fs::create_dir_all(&dir)?;
+            let record = dir.join("record");
+            let fake = dir.join("xdg-open");
+            std::fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\n{{ echo \"@uid=$(id -u)\"; echo \"@arg=$1\"; env; }} > '{}'\n",
+                    record.display()
+                ),
+            )?;
+            chmod_exec(&fake)?;
+
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            // `; :` keeps the intermediate shell alive: `sh -c '<single>'`
+            // execs its command, and the injected environment must stay on a
+            // non-root ancestor instead of sudo discarding it.
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "sudo -n '{}' --config '{}' webui; :",
+                    bin.display(),
+                    ws.config_arg()
+                ))
+                .env("WAYLAND_DISPLAY", "wayland-e2e")
+                .env("XDG_RUNTIME_DIR", &dir)
+                .env("PATH", &path)
+                .env_remove("DISPLAY")
+                .output()
+                .context("run `sudo ak webui` through the injected shell")?;
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            expect(
+                out.status.success(),
+                &format!("`sudo ak webui` exits 0, got {}: {stderr}", out.status),
+            )?;
+            let url = single_line(&stdout).map(str::to_string).ok_or_else(|| {
+                anyhow::anyhow!("expected exactly one URL on stdout, got {stdout:?}")
+            })?;
+            expect(
+                url.starts_with(&format!("http://127.0.0.1:{}?token=", ws.webui_port)),
+                &format!("stdout is the console URL with the bootstrap token, got {url:?}"),
+            )?;
+
+            let text = std::fs::read_to_string(&record)
+                .context("the fake launcher must record the handoff")?;
+            let uid = current_uid_e2e();
+            expect(
+                text.contains(&format!("@uid={uid}")),
+                &format!("the launcher runs as the caller (uid {uid}): {text}"),
+            )?;
+            expect(
+                text.contains(&format!("@arg={url}")),
+                &format!("the launcher receives the URL printed on stdout: {text}"),
+            )?;
+            for want in [
+                "WAYLAND_DISPLAY=wayland-e2e".to_string(),
+                format!("XDG_RUNTIME_DIR={}", dir.display()),
+                format!("PATH={path}"),
+            ] {
+                expect(
+                    text.lines().any(|line| line == want),
+                    &format!("the launcher sees the injected session variable {want}: {text}"),
+                )?;
+            }
+            std::fs::remove_dir_all(&dir)?;
+        }
     }
 
     step(

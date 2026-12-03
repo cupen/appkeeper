@@ -1190,7 +1190,14 @@ fn open_webui(c: &Client) -> Result<()> {
         eprintln!("{}", crate::webui_open::shell_hint(&status.url));
         bail!("{e:#}");
     }
-    crate::webui_open::launch_browser(&url)?;
+    // Same handoff rules as `ak webui`: with no locatable caller session the
+    // browser stays closed (exit-code-less shell: one warning, keep going).
+    let route = crate::webui_open::current_route();
+    if let Some(caller) = route.handoff_without_session() {
+        eprintln!("{}", crate::webui_open::no_session_warning(caller));
+        return Ok(());
+    }
+    crate::webui_open::launch_routed(&route, &url)?;
     // Shares URL construction with `ak webui` (webui-open-best-effort): the
     // shell keeps its own `opening <url>` output — it has no process exit code,
     // so the CLI's bare-URL stream layout does not apply here.
