@@ -180,8 +180,6 @@ pub fn substitute_vars(cmd: &str, resolve: impl Fn(&VarRef) -> Option<String>) -
 }
 
 /// Split a command line into argv using shell word rules (whitespace split,
-
-/// Split a command line into argv using shell word rules (whitespace split,
 /// quote awareness). We never invoke a shell — no pipes/variables/redirects.
 pub fn split_command(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -876,6 +874,13 @@ fn current_uid() -> u32 {
     }
 }
 
+/// The effective uid of the current process (unix; `0` placeholder on
+/// Windows). Safe wrapper over the platform getter, shared by the state-dir
+/// resolution and the `ak dev` elevation gate.
+pub fn effective_uid() -> u32 {
+    current_uid()
+}
+
 /// The effective persistent-state directory (configuration spec):
 /// explicit `state_dir` → `$STATE_DIRECTORY` → platform State default.
 ///
@@ -1165,6 +1170,39 @@ impl DaemonConfig {
             );
         }
     }
+}
+
+/// The `[app-default]` layer an explicit `-c/--config` contributes to
+/// foreground (`ak dev`) runs.
+///
+/// `ak dev` MUST NOT require a daemon config: without `-c` this returns
+/// `Ok(None)` and the built-in defaults apply. With `-c`, only the
+/// `[app-default]` table is used; the daemon-only keys (`log_dir`, `socket`,
+/// `webui`, …) are parsed but deliberately NOT validated — a relative
+/// `log_dir` or a `tcp://` socket without `auth_token` is irrelevant to a
+/// foreground run and must not turn into a refusal. The `[app-default]` table
+/// itself keeps the same field checks as everywhere else.
+pub fn load_foreground_defaults(config_path: Option<&Path>) -> Result<Option<AppDefaults>> {
+    let Some(path) = config_path else {
+        return Ok(None);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let cfg: DaemonConfig = toml::from_str(&text)
+        .with_context(|| format!("failed to parse daemon config: {}", path.display()))?;
+    if let Some(def) = &cfg.app_default {
+        let mut errors = Vec::new();
+        check_level_defaults("[app-default]", def, &mut errors);
+        if !errors.is_empty() {
+            bail!("[app-default]: {}", errors.join("; "));
+        }
+    }
+    Ok(cfg.app_default)
 }
 
 // ---------------------------------------------------------------------------
@@ -2902,6 +2940,95 @@ pub fn render_declaration_with_vars(
         program: programs,
     };
     toml::to_string_pretty(&snapshot).context("failed to render the declaration snapshot")
+}
+
+/// The identity argument `ak dev` renders a declaration with (design D8): the
+/// declared `[app] name` when present, otherwise the declaration directory's
+/// name. It is deliberately NOT compared with the directory name — that
+/// consistency rule belongs to registration records, and `ak dev` creates
+/// none. The result still has to pass the shared name rules (charset and the
+/// reserved word `all`).
+pub fn dev_entry_name(declared: Option<&str>, dir: &Path) -> Result<String> {
+    let fallback = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "app".to_string());
+    let name = match declared {
+        Some(declared) => declared.trim().to_string(),
+        None => fallback,
+    };
+    if RESERVED_APP_NAMES.contains(&name.as_str()) {
+        bail!(
+            "app name {name:?} is reserved (`ak apply all` means apply-all); declare another \
+             [app] name"
+        );
+    }
+    if !is_valid_name(&name) {
+        bail!(
+            "app name {name:?} is invalid: {NAME_RULE} — declare a valid [app] name in the \
+             declaration"
+        );
+    }
+    Ok(name)
+}
+
+/// One declaration prepared for a foreground run (`ak dev`): the resolved app
+/// plus the declarative features the foreground mode deliberately ignores
+/// (design D6/D9) so the CLI can explain each once on stderr.
+#[derive(Debug)]
+pub struct ForegroundDeclaration {
+    pub app: ResolvedApp,
+    /// True when the declaration (`[app] log` or any `[program.*] log`)
+    /// declares a rotation policy: `ak dev` writes no log files.
+    pub ignores_log_table: bool,
+    /// True when any `[program.*.action.*]` table is declared: `ak dev`
+    /// executes no custom actions.
+    pub ignores_actions: bool,
+}
+
+/// Resolve a declaration entirely in memory for foreground execution
+/// (design D8): the same `-e/--env` substitution, parse validation, field
+/// resolution and relative-path absolutization as `compose up`, but no
+/// snapshot is serialized and nothing is written.
+///
+/// Differences from [`render_declaration_with_vars`]: the app is returned as
+/// a [`ResolvedApp`] instead of a TOML snapshot, and each command's first
+/// token is resolved to an absolute path in place (the spawn path uses the
+/// resolved definition directly, so no round-trip through the single-line
+/// form is needed).
+pub fn resolve_declaration_for_run(
+    text: &str,
+    base_dir: &Path,
+    name: &str,
+    caller_path: Option<&std::ffi::OsStr>,
+    vars: &BTreeMap<String, String>,
+    defaults: Option<&AppDefaults>,
+) -> Result<ForegroundDeclaration> {
+    let text = substitute_declaration_vars(text, vars)?;
+    let raw: AppRaw = toml::from_str(&text)
+        .with_context(|| format!("failed to parse the declaration for app {name:?}"))?;
+    if raw.program.is_empty() {
+        bail!("the declaration for app {name:?} has no [program.*] tables");
+    }
+    // Synthetic path: only its parent (= base_dir) matters — `resolve_app`
+    // resolves relative program paths against the config file's directory.
+    let synthetic = base_dir.join(DECLARATION_FILE);
+    let mut app = resolve_app(name, &synthetic, &raw, defaults)?;
+    // Dependency existence + cycles within this declaration.
+    validate_all(std::slice::from_ref(&app))?;
+    for p in &mut app.programs {
+        let abs = resolve_command_on(caller_path, &p.command)?;
+        p.command = abs.display().to_string();
+    }
+    let ignores_log_table = raw.app.as_ref().and_then(|m| m.log.as_ref()).is_some()
+        || raw.program.values().any(|p| p.log.is_some());
+    let ignores_actions = raw.program.values().any(|p| !p.action.is_empty());
+    Ok(ForegroundDeclaration {
+        app,
+        ignores_log_table,
+        ignores_actions,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -7048,5 +7175,145 @@ log_buffer_lines = 7
         let (loaded, existed) = DaemonConfig::load_or_default(&cfg_path).unwrap();
         assert!(existed && loaded.webui.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // -- foreground run (add-foreground-run) ---------------------------------
+
+    fn fg_temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ak-fg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn shell_command() -> &'static str {
+        if cfg!(windows) { "cmd" } else { "sh" }
+    }
+
+    /// `ak dev` without `-c` reads no daemon config at all.
+    #[test]
+    fn foreground_defaults_none_without_explicit_config() {
+        assert!(load_foreground_defaults(None).unwrap().is_none());
+    }
+
+    /// An explicit `-c` contributes only `[app-default]`; a relative
+    /// `log_dir` (which the daemon config would reject) is irrelevant here.
+    #[test]
+    fn foreground_defaults_ignore_daemon_only_keys() {
+        let dir = fg_temp("defaults");
+        let cfg = dir.join("daemon.toml");
+        std::fs::write(
+            &cfg,
+            "[daemon]\nlog_dir = \"relative\"\n\n[app-default]\nrestart = \"always\"\nstartsecs = 0.5\n",
+        )
+        .unwrap();
+        let defaults = load_foreground_defaults(Some(&cfg))
+            .expect("relative log_dir must not reject a foreground run")
+            .expect("app-default present");
+        assert_eq!(defaults.restart, Some(RestartPolicy::Always));
+        assert_eq!(defaults.startsecs, Some(0.5));
+        // The daemon path still rejects the same file, proving the gate is
+        // foreground-specific rather than a validation loosening.
+        assert!(DaemonConfig::load_or_default(&cfg).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The foreground entry name is the declared `[app] name`, regardless of
+    /// the directory name; the directory is only a fallback.
+    #[test]
+    fn dev_entry_name_prefers_declared_and_never_compares_directory() {
+        let base = Path::new("/tmp/shop-dev");
+        assert_eq!(dev_entry_name(Some("shop"), base).unwrap(), "shop");
+        assert_eq!(dev_entry_name(None, base).unwrap(), "shop-dev");
+        assert_eq!(dev_entry_name(Some("  shop  "), base).unwrap(), "shop");
+        assert!(dev_entry_name(Some("all"), base).is_err());
+        assert!(dev_entry_name(Some("bad name"), base).is_err());
+    }
+
+    /// The in-memory render absolutizes work_dir and the command, applies
+    /// `-e` substitution and writes nothing.
+    #[test]
+    fn resolve_declaration_for_run_renders_in_memory() {
+        let dir = fg_temp("render");
+        let base = std::fs::canonicalize(&dir).unwrap();
+        std::fs::create_dir(base.join("sub")).unwrap();
+        let text = format!(
+            "[program.api]\ncommand = \"{}\"\nargs = [\"-c\", \"echo ${{PORT}} ${{MODE:-dev}} ${{HOME}}\"]\n\
+             work_dir = \"sub\"\nstartsecs = 0.0\nrestart = \"no\"\n",
+            shell_command()
+        );
+        let mut vars = BTreeMap::new();
+        vars.insert("PORT".to_string(), "8080".to_string());
+        let run = resolve_declaration_for_run(&text, &base, "shop", None, &vars, None).unwrap();
+        let p = &run.app.programs[0];
+        assert!(Path::new(&p.command).is_absolute(), "{}", p.command);
+        assert_eq!(p.work_dir, base.join("sub"));
+        let joined = p.args.join(" ");
+        assert!(joined.contains("8080"), "{joined}");
+        assert!(joined.contains("dev"), "{joined}");
+        assert!(
+            joined.contains("${HOME}"),
+            "unknown vars stay verbatim: {joined}"
+        );
+        assert!(!run.ignores_log_table && !run.ignores_actions);
+        // The render is purely in memory: no snapshot or record was written.
+        let entries = std::fs::read_dir(&base).unwrap().count();
+        assert_eq!(entries, 1, "only the `sub` directory exists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `name = "shop"` in a directory called `shop-dev` renders normally: the
+    /// declared identity is what matters, not the directory name.
+    #[test]
+    fn resolve_declaration_for_run_accepts_declared_name_mismatching_dir() {
+        let dir = fg_temp("name");
+        let base = std::fs::canonicalize(&dir).unwrap();
+        let text = format!(
+            "[app]\nname = \"shop\"\n\n[program.api]\ncommand = \"{}\"\n",
+            shell_command()
+        );
+        let name = dev_entry_name(Some("shop"), &base).unwrap();
+        let run = resolve_declaration_for_run(&text, &base, &name, None, &BTreeMap::new(), None)
+            .expect("declared name must not be compared with the directory name");
+        assert_eq!(run.app.name, "shop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dependency on a program that is not in this declaration is a
+    /// validation error naming the unknown dependency.
+    #[test]
+    fn resolve_declaration_for_run_rejects_unknown_dependency() {
+        let dir = fg_temp("deps");
+        let base = std::fs::canonicalize(&dir).unwrap();
+        let text = format!(
+            "[program.hook]\ncommand = \"{}\"\ndepends_on = [\"other\"]\n",
+            shell_command()
+        );
+        let err = resolve_declaration_for_run(&text, &base, "shop", None, &BTreeMap::new(), None)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unknown program") && msg.contains("other"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The render reports the declarative features the foreground mode
+    /// ignores, so the CLI can explain them once.
+    #[test]
+    fn resolve_declaration_for_run_flags_ignored_features() {
+        let dir = fg_temp("ignored");
+        let base = std::fs::canonicalize(&dir).unwrap();
+        let text = format!(
+            "[program.api]\ncommand = \"{}\"\nlog = {{ max_size = \"1MB\" }}\n\
+             [program.api.action.rebuild]\ncommand = \"echo hi\"\n",
+            shell_command()
+        );
+        let run = resolve_declaration_for_run(&text, &base, "shop", None, &BTreeMap::new(), None)
+            .unwrap();
+        assert!(run.ignores_log_table);
+        assert!(run.ignores_actions);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

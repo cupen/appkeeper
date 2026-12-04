@@ -2,6 +2,7 @@
 //! restart policies, graceful stop and health marking.
 
 use std::fmt;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -70,9 +71,62 @@ impl ProgramState {
     }
 }
 
+/// How a managed child is attached to its surroundings (design D5 of
+/// `add-foreground-run`). The daemon keeps the historical shape; `ak dev`
+/// picks the two foreground shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnMode {
+    /// Daemon (default): own process group, stdin from `/dev/null`, stdout and
+    /// stderr piped into the log pump; `stop` signals the whole group.
+    #[default]
+    Daemon,
+    /// Foreground single program: inherit `ak dev`'s stdio (so the child stays
+    /// in the terminal's foreground process group and keeps TTY semantics),
+    /// and stop by signalling the child's pid — its pid is NOT a process
+    /// group id in this mode.
+    DevDirect,
+    /// Foreground multi program: own process group, stdout/stderr piped and
+    /// line-forwarded through the [`LineHandler`]; `stop` signals the group.
+    DevPrefixed,
+}
+
+impl SpawnMode {
+    /// Does the child live in its own process group? True for the daemon and
+    /// the prefixed foreground shape; false for the direct one, which must
+    /// stay in the terminal's foreground group to keep TTY detection.
+    pub fn own_process_group(self) -> bool {
+        !matches!(self, SpawnMode::DevDirect)
+    }
+
+    /// Must `stop` signal the pid alone instead of its process group?
+    pub fn stops_by_pid(self) -> bool {
+        matches!(self, SpawnMode::DevDirect)
+    }
+}
+
+/// One complete output line from a foreground child. Called from the reader
+/// threads `spawn` starts for [`SpawnMode::DevPrefixed`]; a trailing partial
+/// line is delivered once at EOF.
+pub type LineHandler = Arc<dyn Fn(Stream, &str) + Send + Sync>;
+
+/// The last observed child outcome, for exit-code summarization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitOutcome {
+    /// No child has exited yet, or the last attempt produced no child.
+    None,
+    /// The child exited normally with this code.
+    Code(i32),
+    /// The child was terminated by this signal (unix).
+    Signalled(i32),
+}
+
 pub struct ManagedProgram {
     pub def: ResolvedProgram,
     pub log_dir: PathBuf,
+    /// Attachment shape; `Daemon` unless a foreground runner sets it.
+    mode: SpawnMode,
+    /// Foreground multi-program line sink; `None` for the other modes.
+    line_handler: Option<LineHandler>,
     out_ring: Arc<pump::Ring>,
     err_ring: Arc<pump::Ring>,
     state: ProgramState,
@@ -188,11 +242,41 @@ fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
     }
 }
 
+/// Forward complete lines from a foreground child pipe to the renderer. A
+/// trailing partial line is delivered at EOF, so output is never lost when a
+/// program exits without a final newline. The thread ends on its own at EOF;
+/// nothing joins it (the pipe closes when the child dies).
+fn spawn_line_reader<R>(reader: R, stream: Stream, handler: LineHandler, name: &str)
+where
+    R: Read + Send + 'static,
+{
+    let thread_name = format!("dev-{}-{}", name, stream.suffix());
+    let _ = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&buf);
+                        handler(stream, text.trim_end_matches(['\n', '\r']));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+}
+
 impl ManagedProgram {
     pub fn new(def: ResolvedProgram, log_dir: PathBuf, ring_cap: usize) -> Self {
         Self {
             def,
             log_dir,
+            mode: SpawnMode::Daemon,
+            line_handler: None,
             out_ring: pump::Ring::new(ring_cap),
             err_ring: pump::Ring::new(ring_cap),
             state: ProgramState::Stopped,
@@ -222,6 +306,38 @@ impl ManagedProgram {
     #[allow(dead_code)]
     pub fn name(&self) -> &str {
         &self.def.name
+    }
+
+    /// Select the attachment shape (default: [`SpawnMode::Daemon`]). The
+    /// daemon never calls this, so its behavior is unchanged.
+    pub fn with_spawn_mode(mut self, mode: SpawnMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Install the line sink used by [`SpawnMode::DevPrefixed`].
+    pub fn with_line_handler(mut self, handler: LineHandler) -> Self {
+        self.line_handler = Some(handler);
+        self
+    }
+
+    /// The attachment shape this program was built with (test accessor).
+    #[cfg(test)]
+    pub fn spawn_mode(&self) -> SpawnMode {
+        self.mode
+    }
+
+    /// The last observed child outcome: `None` before any exit (and after a
+    /// failed spawn), otherwise the exit code or terminating signal.
+    pub fn last_outcome(&self) -> ExitOutcome {
+        if self.last_error.is_some() {
+            return ExitOutcome::None;
+        }
+        match (self.last_code, self.last_signal) {
+            (Some(code), _) => ExitOutcome::Code(code),
+            (None, Some(sig)) => ExitOutcome::Signalled(sig),
+            (None, None) => ExitOutcome::None,
+        }
     }
 
     pub fn state(&self) -> ProgramState {
@@ -341,11 +457,18 @@ impl ManagedProgram {
         self.cleanup_sandbox();
         let name = self.def.name.clone();
         let mut cmd = Command::new(&self.def.command);
-        cmd.args(&self.def.args)
-            .envs(&self.def.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&self.def.args).envs(&self.def.env);
+        if self.mode == SpawnMode::DevDirect {
+            // Foreground single program: the child shares ak dev's terminal
+            // (stdin/stdout/stderr and its foreground process group).
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        } else {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
         if !self.def.work_dir.as_os_str().is_empty() {
             cmd.current_dir(&self.def.work_dir);
         }
@@ -386,8 +509,12 @@ impl ManagedProgram {
         {
             use std::os::unix::process::CommandExt;
 
-            // Own process group so we can kill the whole tree later.
-            cmd.process_group(0);
+            // Own process group so we can kill the whole tree later. The
+            // direct foreground shape deliberately stays in the terminal's
+            // foreground group (killing by group would then be wrong).
+            if self.mode.own_process_group() {
+                cmd.process_group(0);
+            }
 
             // SAFETY: plain getters.
             let euid = unsafe { libc::geteuid() };
@@ -465,18 +592,36 @@ impl ManagedProgram {
                 // New process: the previous one's log rates must not carry over.
                 self.out_ring.reset_rate();
                 self.err_ring.reset_rate();
-                let out = child.stdout.take().expect("stdout was piped");
-                let err = child.stderr.take().expect("stderr was piped");
-                self.pumps = Some(pump::start(
-                    out,
-                    err,
-                    &name,
-                    self.out_ring.clone(),
-                    self.err_ring.clone(),
-                    &self.log_dir,
-                    self.def.log_max_size,
-                    self.def.log_rotate_keep,
-                ));
+                match self.mode {
+                    SpawnMode::Daemon => {
+                        let out = child.stdout.take().expect("stdout was piped");
+                        let err = child.stderr.take().expect("stderr was piped");
+                        self.pumps = Some(pump::start(
+                            out,
+                            err,
+                            &name,
+                            self.out_ring.clone(),
+                            self.err_ring.clone(),
+                            &self.log_dir,
+                            self.def.log_max_size,
+                            self.def.log_rotate_keep,
+                        ));
+                    }
+                    SpawnMode::DevPrefixed => {
+                        // No pump and no log files: forward each complete line
+                        // to the foreground renderer. The loops end at EOF
+                        // (the child's death or a restart's new pipes).
+                        let out = child.stdout.take().expect("stdout was piped");
+                        let err = child.stderr.take().expect("stderr was piped");
+                        if let Some(handler) = self.line_handler.clone() {
+                            spawn_line_reader(out, Stream::Out, handler.clone(), &name);
+                            spawn_line_reader(err, Stream::Err, handler, &name);
+                        }
+                    }
+                    SpawnMode::DevDirect => {
+                        // Inherited stdio: nothing to drain or forward.
+                    }
+                }
                 self.child = Some(child);
                 self.start_time = Some(Instant::now());
                 self.state = ProgramState::Starting;
@@ -514,6 +659,22 @@ impl ManagedProgram {
     pub fn tick(&mut self, now: Instant) {
         match self.state {
             ProgramState::Starting => {
+                // `ak dev` supervises arbitrary commands, including one-shot
+                // ones, and `startsecs = 0.0` means "spawned is started". A
+                // child can exit before the first tick; promoting first keeps
+                // that a normal exit instead of a start failure. The daemon
+                // keeps its historical exit-first ordering.
+                let stable = self
+                    .start_time
+                    .map(|t| t.elapsed() >= Duration::from_secs_f64(self.def.startsecs))
+                    .unwrap_or(false);
+                if stable && self.mode != SpawnMode::Daemon {
+                    self.state = ProgramState::Running;
+                    self.start_failures = 0;
+                    self.unhealthy = false;
+                    self.tick(now);
+                    return;
+                }
                 // Did it die before reaching startsecs?
                 let exited = match self.child.as_mut() {
                     Some(child) => match child.try_wait() {
@@ -693,7 +854,16 @@ impl ManagedProgram {
 
         #[cfg(unix)]
         {
-            if platform::terminate_gracefully(pid) {
+            // The direct foreground shape's child is NOT a process group
+            // leader (it stays in the terminal's foreground group), so the
+            // graceful request must target its pid. killpg would fail there
+            // and silently degrade the stop into an immediate SIGKILL.
+            let signalled = if self.mode.stops_by_pid() {
+                platform::send_signal(pid, platform::Signal::Term).is_ok()
+            } else {
+                platform::terminate_gracefully(pid)
+            };
+            if signalled {
                 let deadline =
                     Instant::now() + Duration::from_secs_f64(self.def.stop_timeout.max(0.0));
                 loop {
@@ -708,8 +878,12 @@ impl ManagedProgram {
         }
 
         // Last resort (and the only option on Windows): hard kill the tree.
+        // A direct foreground child has no group of its own; killing the pid
+        // is exactly like running the program directly in a terminal.
         #[cfg(unix)]
-        let _ = platform::kill_group(pid);
+        if self.mode.own_process_group() {
+            let _ = platform::kill_group(pid);
+        }
         let _ = child.kill();
         let _ = child.wait();
         self.job = None;
@@ -1671,5 +1845,47 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(p.log_dir.clone());
         }
+    }
+
+    /// The spawn-mode predicates the stop path relies on (design D5): only the
+    /// direct foreground shape stops by pid and skips the process group.
+    #[test]
+    fn spawn_mode_predicates_match_the_contract() {
+        assert_eq!(SpawnMode::default(), SpawnMode::Daemon);
+        assert!(SpawnMode::Daemon.own_process_group());
+        assert!(!SpawnMode::Daemon.stops_by_pid());
+        assert!(!SpawnMode::DevDirect.own_process_group());
+        assert!(SpawnMode::DevDirect.stops_by_pid());
+        assert!(SpawnMode::DevPrefixed.own_process_group());
+        assert!(!SpawnMode::DevPrefixed.stops_by_pid());
+        // The builder selects the shape without changing anything else.
+        let def = resolved("[program.t]\ncommand = 'sh'");
+        let p =
+            ManagedProgram::new(def, tmp_dir("mode"), 100).with_spawn_mode(SpawnMode::DevDirect);
+        assert_eq!(p.spawn_mode(), SpawnMode::DevDirect);
+    }
+
+    /// `last_outcome`: none before an exit, the numeric code on a normal exit,
+    /// the signal number on a signalled one, and none again for a spawn that
+    /// produced no child.
+    #[test]
+    fn last_outcome_reports_code_and_signal() {
+        let def = resolved("[program.t]\ncommand = 'sh'");
+        let mut p = ManagedProgram::new(def, tmp_dir("outcome"), 100);
+        assert_eq!(p.last_outcome(), ExitOutcome::None, "no exit yet");
+
+        p.last_code = Some(7);
+        assert_eq!(p.last_outcome(), ExitOutcome::Code(7));
+
+        p.last_code = None;
+        p.last_signal = Some(9);
+        assert_eq!(p.last_outcome(), ExitOutcome::Signalled(9));
+
+        p.last_error = Some("spawn error: not found".to_string());
+        assert_eq!(
+            p.last_outcome(),
+            ExitOutcome::None,
+            "a failed spawn carries no exit outcome"
+        );
     }
 }

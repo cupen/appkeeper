@@ -13,6 +13,7 @@ mod assets;
 mod client;
 mod config;
 mod daemonize;
+mod foreground;
 mod health;
 mod metrics;
 mod platform;
@@ -61,6 +62,8 @@ const UNCHANGED_HINT: &str = "配置无修改，不做任何动作";
     about = "Cross-platform application-layer process keeper (daemon + CLI)",
     after_help = "Examples:
   ak daemon start                 # start the daemon
+  ak dev                          # run this dir's declaration in this terminal (no daemon)
+  ak compose up                   # register + start the declaration via the daemon
   ak run -- npx serve             # register standalone program npx
   ak start npx                    # one program (app-internal: <app>/<program>)
   ak stop gateway/all             # whole app"
@@ -292,6 +295,30 @@ enum Cmd {
         /// a single token is a program name and `all` alone is reserved
         #[arg(value_name = "TARGET")]
         name: String,
+    },
+    /// Run an app declaration in this terminal as the current user (no daemon,
+    /// nothing registered); Ctrl+C stops it. Unlike `ak compose up`, which
+    /// registers the app with the daemon for long-running use, `ak dev` starts
+    /// every declared program (even `restart = "no"`) and exits with the
+    /// programs; no daemon or daemon config is required
+    #[command(
+        after_help = "Discovery: <DIR>/.appkeeper.toml only — no upward search, or \
+`-f <file>` for any file name. The declaration file is the single source of truth; \
+content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
+unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
+\"do not restart after an exit\"; the program is still started."
+    )]
+    Dev {
+        /// Project directory holding the declaration (default: `.`)
+        #[arg(value_name = "DIR", default_value = ".")]
+        dir: PathBuf,
+        /// Declaration file (any name; default: <DIR>/.appkeeper.toml)
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Value for a `${NAME}` placeholder in the declaration (repeatable,
+        /// `NAME=VALUE`); `${NAME:-default}` carries its own fallback
+        #[arg(short = 'e', long = "env", value_name = "NAME=VALUE")]
+        envs: Vec<String>,
     },
     /// Open the embedded web console in the system browser (daemon required)
     Webui {
@@ -975,7 +1002,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
     // the config's log_level.
     if !matches!(
         &cli.cmd,
-        None | Some(Cmd::Run { .. }) | Some(Cmd::Daemon { .. })
+        None | Some(Cmd::Run { .. }) | Some(Cmd::Daemon { .. }) | Some(Cmd::Dev { .. })
     ) {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
             .try_init()
@@ -1324,6 +1351,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Some(Cmd::Remove { name }) => remove_cmd(&config_path, name),
+        Some(Cmd::Dev { dir, file, envs }) => {
+            dev_cmd(cli.config.as_deref(), dir, file.as_deref(), envs)
+        }
         Some(Cmd::Webui { print_url, json }) => webui_cmd(&config_path, *print_url, *json),
         Some(Cmd::Shell { cmd }) => shell::run(&config_path, cmd.as_deref()),
     }
@@ -2682,6 +2712,111 @@ fn apply_after_add(config: &DaemonConfig, config_path: &Path, app: &str) -> AddA
     }
 }
 
+// -- `ak dev` (add-foreground-run) --------------------------------------------
+
+/// `ak dev [dir] [-f FILE] [-e K=V]`: run the declaration in this terminal
+/// as the current user, with no daemon contact and zero on-disk artifacts
+/// (design D1-D10). All preflight failures are config-class errors (exit 2)
+/// before any process is started; the foreground runner then returns the
+/// launcher exit code.
+fn dev_cmd(
+    explicit_config: Option<&Path>,
+    dir: &Path,
+    file: Option<&Path>,
+    envs: &[String],
+) -> Result<()> {
+    // Root/elevation refusal happens BEFORE the declaration is read (D4): a
+    // sudo/root invocation must not even open project files to decide.
+    if foreground::session_elevated() {
+        eprintln!(
+            "ak: error: `ak dev` runs as the current user and refuses elevation (euid 0 / an \
+             elevated token); drop sudo and retry"
+        );
+        std::process::exit(EXIT_CONFIG);
+    }
+    let vars = match parse_envs(envs) {
+        Ok(v) => v,
+        Err(code) => std::process::exit(code),
+    };
+    let decl = match declaration_path(Some(dir), file, "ak dev") {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("ak: error: {msg}");
+            std::process::exit(EXIT_CONFIG);
+        }
+    };
+    let content = match std::fs::read_to_string(&decl) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "ak: error: cannot read the declaration {}: {e}",
+                decl.display()
+            );
+            std::process::exit(EXIT_CONFIG);
+        }
+    };
+    let base_dir = match compose_up_base_dir(&decl) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("ak: error: {msg}");
+            std::process::exit(EXIT_CONFIG);
+        }
+    };
+    // The declared `[app] name` (else the directory name) labels the render;
+    // it is never compared with the directory name (D8).
+    let name = match config::dev_entry_name(declared_name(&content).as_deref(), &base_dir) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("ak: error: {e:#}");
+            std::process::exit(EXIT_CONFIG);
+        }
+    };
+    // Only an explicit `-c` contributes, and only its `[app-default]` table
+    // (D2). No daemon config is read or required otherwise.
+    let defaults = match config::load_foreground_defaults(explicit_config) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("ak: error: {e:#}");
+            std::process::exit(EXIT_CONFIG);
+        }
+    };
+    let caller_path = std::env::var_os("PATH");
+    let run = match config::resolve_declaration_for_run(
+        &content,
+        &base_dir,
+        &name,
+        caller_path.as_deref(),
+        &vars,
+        defaults.as_ref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ak: error: {e:#}");
+            std::process::exit(EXIT_CONFIG);
+        }
+    };
+    // Non-root identity rules (process-management): a cross-uid `user` or a
+    // group the caller does not belong to is refused before spawn.
+    if let Err(e) = config::check_identity_feasible(&run.app) {
+        eprintln!("ak: error: {e:#}");
+        std::process::exit(EXIT_CONFIG);
+    }
+    if run.ignores_log_table {
+        eprintln!(
+            "ak: note: `log` tables (rotation) are ignored by `ak dev` — no log files are written"
+        );
+    }
+    if run.ignores_actions {
+        eprintln!("ak: note: custom actions are not executed by `ak dev`");
+    }
+
+    let code = foreground::run(run.app)?;
+    if code != EXIT_OK {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
 // -- compose up (add-compose-up) ----------------------------------------------
 
 /// `ak compose up [dir]`: declarative one-command bring-up (add-compose-up
@@ -2883,6 +3018,16 @@ fn compose_up_declaration_path(
     dir: Option<&Path>,
     file: Option<&Path>,
 ) -> std::result::Result<PathBuf, String> {
+    declaration_path(dir, file, "compose up")
+}
+
+/// The verb-aware discovery rule shared by `compose up` and `ak dev`: only
+/// the verb in the diagnostic changes.
+fn declaration_path(
+    dir: Option<&Path>,
+    file: Option<&Path>,
+    verb: &str,
+) -> std::result::Result<PathBuf, String> {
     if let Some(f) = file {
         if f.is_file() {
             return Ok(f.to_path_buf());
@@ -2906,7 +3051,7 @@ fn compose_up_declaration_path(
         ));
     }
     Err(format!(
-        "no declaration at {} (compose up does not search parent directories); pass \
+        "no declaration at {} ({verb} does not search parent directories); pass \
          `-f <file>` to name the declaration explicitly",
         candidate.display()
     ))
@@ -2915,7 +3060,12 @@ fn compose_up_declaration_path(
 /// The rendering base directory: the declaration file's directory,
 /// canonicalized so relative `work_dir`s land as absolute paths.
 fn compose_up_base_dir(decl: &Path) -> std::result::Result<PathBuf, String> {
-    let dir = decl.parent().unwrap_or(Path::new("."));
+    // A relative `-f single.toml` has an empty parent; resolve it against the
+    // current directory instead of trying to canonicalize "".
+    let dir = decl
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::canonicalize(dir).map_err(|e| {
         format!(
             "cannot resolve the declaration directory {}: {e}",
@@ -4647,7 +4797,7 @@ mod cli_verb_tests {
             .lines()
             .filter(|l| l.trim_start().starts_with("ak "))
             .collect();
-        assert!(lines.len() < 5, "fewer than five examples: {lines:?}");
+        assert!(lines.len() <= 6, "at most six examples: {lines:?}");
         let joined = lines.join("\n");
         assert!(joined.contains("ak daemon start"), "{joined}");
         assert!(joined.contains("ak run -- "), "{joined}");
@@ -6090,5 +6240,103 @@ mod compose_up_tests {
         assert_eq!(body["force"], true);
         // PATH resolution rides along when the environment provides it.
         assert!(body["caller_path"].is_null() || body["caller_path"].is_string());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests: `ak dev` CLI (add-foreground-run tasks 1.2/4.5)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod dev_cli_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Cli {
+        let mut full = vec!["appkeeper"];
+        full.extend_from_slice(argv);
+        Cli::try_parse_from(&full).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"))
+    }
+
+    fn parse_err(argv: &[&str]) -> clap::error::Error {
+        let mut full = vec!["appkeeper"];
+        full.extend_from_slice(argv);
+        Cli::try_parse_from(&full).expect_err(&format!("{argv:?} must be rejected"))
+    }
+
+    /// `dev` takes only `dir` (default `.`), `-f/--file` and repeatable
+    /// `-e/--env`; the global `-c` still rides.
+    #[test]
+    fn dev_parses_only_its_three_inputs() {
+        let cli = parse(&["dev"]);
+        match cli.cmd {
+            Some(Cmd::Dev {
+                ref dir,
+                ref file,
+                ref envs,
+            }) => {
+                assert_eq!(dir, Path::new("."));
+                assert!(file.is_none());
+                assert!(envs.is_empty());
+            }
+            other => panic!("expected Dev, got {other:?}"),
+        }
+        let cli = parse(&["dev", "proj", "-f", "dev.toml", "-e", "A=B", "-e", "C=D"]);
+        match cli.cmd {
+            Some(Cmd::Dev {
+                ref dir,
+                ref file,
+                ref envs,
+            }) => {
+                assert_eq!(dir, Path::new("proj"));
+                assert_eq!(file.as_deref(), Some(Path::new("dev.toml")));
+                assert_eq!(envs, &["A=B".to_string(), "C=D".to_string()]);
+            }
+            other => panic!("expected Dev, got {other:?}"),
+        }
+        let cli = parse(&["-c", "/tmp/x.toml", "dev"]);
+        assert_eq!(cli.config.as_deref(), Some(Path::new("/tmp/x.toml")));
+        assert!(matches!(cli.cmd, Some(Cmd::Dev { .. })));
+    }
+
+    /// Content/registration flags are unknown arguments (clap usage error,
+    /// exit 2) — the declaration is the only content source of truth.
+    #[test]
+    fn dev_refuses_content_and_registration_flags() {
+        for argv in [
+            &["dev", "--restart", "always"][..],
+            &["dev", "--name", "web"][..],
+            &["dev", "--desc", "web"][..],
+            &["dev", "--id", "web"][..],
+            &["dev", "--priority", "1"][..],
+            &["dev", "--force"][..],
+            &["dev", "--json"][..],
+        ] {
+            let err = parse_err(argv);
+            assert_eq!(err.exit_code(), 2, "{argv:?}");
+            let text = err.to_string();
+            assert!(
+                text.contains("unexpected argument") || text.contains("unexpected"),
+                "{argv:?}: {text}"
+            );
+        }
+    }
+
+    /// The help's first sentence states the semantics and contrasts with
+    /// `compose up`; the examples list `ak dev`.
+    #[test]
+    fn dev_help_states_the_contract() {
+        let mut cmd = Cli::command();
+        let dev = cmd.find_subcommand_mut("dev").expect("dev subcommand");
+        let about = dev.get_about().map(|s| s.to_string()).unwrap_or_default();
+        assert!(
+            about.contains("in this terminal") && about.contains("current user"),
+            "{about}"
+        );
+        assert!(about.contains("no daemon"), "{about}");
+        assert!(about.contains("compose up"), "{about}");
+        let help = dev.render_long_help().to_string();
+        assert!(help.contains("restart = \"no\""), "{help}");
+        let top = Cli::command().render_help().to_string();
+        assert!(top.contains("ak dev"), "the example list names `ak dev`");
     }
 }
