@@ -334,17 +334,27 @@ sandbox = { file = ["/opt/app:r", "/srv/api/data:rw", "/usr:r", "/lib:r", "/lib6
 
 （仅示例：按发行版与部署实际路径调整；遗漏加载器会让程序在 exec 阶段失败。）
 
-`cpu`/`mem` 经 cgroup v2 施加，要求 daemon 当前 cgroup 已把 `cpu`/`memory`
-控制器委派给子组（`cgroup.controllers` 可见，且能写叶子组接口文件）。appkeeper
-只创建自己的单层叶子组、只写该组的 `cpu.max`/`memory.max`，**不会**自动 sudo、
-修改 systemd 配置，也不写上层 `cgroup.subtree_control`。需要时由部署者显式委派，
-例如系统服务：
+`cpu`/`mem` 经 cgroup v2 施加。内核的「no internal process」约束不允许装着进程的
+cgroup 再向下分发控制器，也不允许进程迁入已分发的 cgroup，所以 daemon 自己的
+cgroup 永远拿不到 `cpu.max`/`memory.max`——`Delegate=` 只改变 unit 自身看到的控制器，
+改变不了这一点。因此 appkeeper 不把叶子组挂在 daemon 自身 cgroup 下，而是从 daemon
+cgroup 的父级起逐级向上，取第一个同时满足三条的祖先：
 
-```ini
-# /etc/systemd/system/appkeeper.service
-[Service]
-Delegate=cpu memory
-```
+1. `cgroup.procs` 为空（没有成员进程）；
+2. `cgroup.subtree_control` 已含 `cpu` 与 `memory`；
+3. 允许 appkeeper 在其下创建子组。
+
+在该祖先下创建或复用名为 `ak-sandbox` 的分支，在分支的 `cgroup.subtree_control`
+中幂等启用 `+cpu +memory`，本次运行的叶子组挂在分支下。appkeeper 只写这个自建分支
+及其叶子组；任何祖先的 `cgroup.subtree_control` 与 `cgroup.procs` 都只读，**不会**
+自动 sudo、修改 systemd 配置，也不移动 daemon。`Delegate=cpu memory` 不再是必需
+条件（已按旧说明配置的部署无需改动，该指令可以保留也可以移除）。
+
+常见落点：系统服务为 `system.slice/ak-sandbox`；用户级 daemon 为
+`user@<uid>.service/ak-sandbox`（logind 为用户 service 委派 `cpu memory pids`）。
+`app.slice` 等 systemd 自建 slice 对 `cpu` 是按需启用的，规则会自然跳过它们。
+没有任何祖先合格时，程序在 exec 前拒绝启动，错误从近到远逐级给出路径与原因
+（有成员进程 / 缺 `+cpu +memory` 并列出现有控制器 / 不可写）。
 
 （实际可用性取决于发行版与 systemd 版本；无法应用时启动会失败并指出缺失的控制器
 与路径。）任何已声明的限制无法完整应用时，程序在 exec 前拒绝启动并报出原因，不会

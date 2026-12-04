@@ -1186,7 +1186,13 @@ mod tests {
         drive(&mut p, |p| {
             matches!(p.state(), ProgramState::Fatal | ProgramState::Running)
         });
-        if p.state() == ProgramState::Fatal {
+        // Fatal is also reached when a quickly-exiting command misses
+        // `startsecs` (startretries = 0). Only a sandbox refusal proves the
+        // capability path, and only that path may not have run the command.
+        let refused = p
+            .last_exit()
+            .is_some_and(|message| message.contains("sandbox"));
+        if p.state() == ProgramState::Fatal && refused {
             assert!(!marker.exists());
             assert!(
                 p.last_exit().unwrap().contains("sandbox"),
@@ -1194,7 +1200,10 @@ mod tests {
                 p.last_exit()
             );
         } else {
-            eprintln!("NOT RUN: cgroup delegated in this environment; failure path not exercised");
+            eprintln!(
+                "NOT RUN: an eligible cgroup ancestor exists in this environment; \
+                 the capability-failure path is not exercised"
+            );
         }
         p.stop();
         let _ = std::fs::remove_dir_all(root);
