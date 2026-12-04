@@ -207,7 +207,7 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 ### Requirement: 字段优先级
 
-同一字段 SHALL 按以下优先级取值（从高到低）：`[program.*]` 显式字段 > app 配置 `[app]` 表（注册微调 flag 落点，部署人可手改）> daemon `[app-default]` > 内置默认。`priority` 为应用级字段，仅存在于 `[app]` 与 `[app-default]` 层；`restart`（取代既有 `autorestart` 与 `autostart` 两个旧字段）为程序级字段，可在 `[app]` 与 `[app-default]` 层作应用级默认值。
+同一字段 SHALL 按以下优先级取值（从高到低）：`[program.*]` 显式字段 > app 配置 `[app]` 表（注册微调 flag 落点，部署人可手改）> daemon `[app-default]` > 内置默认。`priority` 为应用级字段，仅存在于 `[app]` 与 `[app-default]` 层；`restart`（取代既有 `autorestart` 与 `autostart` 两个旧字段）为程序级字段，可在 `[app]` 与 `[app-default]` 层作应用级默认值。`log` 表 SHALL 按表内字段逐个参与上述优先级合并，而不是整表替换：程序只声明 `log.max_size` 时，`log.keep` 仍从更高层未设置时回落到 `[app]`、`[app-default]` 与内置默认。
 
 #### Scenario: app 层默认生效
 
@@ -223,6 +223,11 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 - **WHEN** 某程序显式声明 `restart = "no"`，而 `[app]` 与 `[app-default]` 均为 always
 - **THEN** 该程序按 no 运行，同应用其他程序不受影响
+
+#### Scenario: log 表逐字段合并
+
+- **WHEN** `[app]` 设置 `log = { keep = 5 }`，某程序只声明 `log = { max_size = "10MB" }`
+- **THEN** 该程序的有效策略为 `max_size = "10MB"`、`keep = 5`，未因整表替换丢失 app 层默认
 
 ### Requirement: app_dir 注册目录
 

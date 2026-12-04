@@ -6,6 +6,7 @@
 
 - 为原生程序增加可选的 `sandbox = { cpu, mem, file }` 配置；表和三个字段均可省略，省略即不施加对应限制。
 - `cpu` 与 `mem` 使用 cgroup v2 限制整个受管进程树的 CPU 核数与内存用量；`mem` 沿用现有 `MB`/`GB` 的 1024 进制解析。
+- 资源限额经 appkeeper 自建的无进程分支 cgroup 施加：自动落在最近的合格祖先下（系统服务为 `system.slice/ak-sandbox`，用户级 daemon 为 `user@<uid>.service/ak-sandbox`），只写自建的 cgroup；找不到合格祖先时逐级报告原因并拒绝启动。
 - `file` 使用 Landlock 实现路径白名单；配置后仅放行所列目录，`:r` 允许读取与执行，`:rw` 额外允许文件内容写入；`file = []` 拒绝所有路径访问，省略则不限制文件访问。
 - 任意已声明限制无法被当前内核、权限或 cgroup 层级完整应用时，拒绝启动该程序并报告原因，不静默降级。
 - 首期仅支持 Linux；非 Linux 平台显式拒绝 `sandbox` 配置。首期不支持网络隔离、路径隐藏/只读挂载、IO 限速、进程数限额或自定义 seccomp 规则。

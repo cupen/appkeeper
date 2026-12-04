@@ -2808,11 +2808,9 @@ pub fn render_declaration_with_vars(
     caller_path: Option<&std::ffi::OsStr>,
     vars: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let text = if vars.is_empty() {
-        std::borrow::Cow::Borrowed(text)
-    } else {
-        std::borrow::Cow::Owned(substitute_declaration_vars(text, vars)?)
-    };
+    // Runs even with no `-e` at all: `${NAME:-default}` owes its default to
+    // "no value passed", which is every name when the map is empty.
+    let text = substitute_declaration_vars(text, vars)?;
     let text: &str = &text;
     if !is_valid_name(name) {
         bail!("app id {name:?} is invalid: {NAME_RULE}");
@@ -5565,9 +5563,8 @@ mod tests {
         assert!(format!("{err:#}").contains("unterminated"), "{err:#}");
     }
 
-    /// The whole declaration render honours `-e` values, and an empty map is
-    /// byte-identical to the plain render (the zero-variable path is
-    /// untouched).
+    /// The whole declaration render honours `-e` values; a `${...}` the
+    /// caller did not ask to substitute survives verbatim.
     #[test]
     fn render_declaration_with_vars_reaches_every_field() {
         let (dir, path_env) = caller_path_with("vars", "tool");
@@ -5594,15 +5591,70 @@ mod tests {
             "no placeholder may survive: {out}"
         );
 
-        // No variables → byte-identical to the plain entry point, and a
-        // `${...}` the caller did not ask to substitute survives verbatim
-        // (existing declarations may legitimately hand `${HOME}` to a shell).
+        // No variables: the two entry points agree, and a `${...}` the
+        // caller did not ask to substitute survives verbatim (existing
+        // declarations may legitimately hand `${HOME}` to a shell).
         let base = render_declaration(text, &dir, "shop", Some(&path_env)).unwrap();
         let with_empty =
             render_declaration_with_vars(text, &dir, "shop", Some(&path_env), &BTreeMap::new())
                 .unwrap();
         assert_eq!(base, with_empty, "the empty `-e` path changes nothing");
         assert!(with_empty.contains("${PORT}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `${NAME:-default}` owes its default whenever no value is passed —
+    /// including when `-e` is absent altogether — and `$$` is a literal `$`
+    /// on the same terms; only a default-less unknown name stays verbatim
+    /// (app-registry spec: `${NAME:-default}` 在未传值时才用默认值).
+    #[test]
+    fn render_declaration_applies_defaults_without_e() {
+        let (dir, path_env) = caller_path_with("defaults", "tool");
+        let text = "[program.web]\ncommand = 'tool ${PORT:-8000}'\n\
+                    work_dir = './data'\n\n[program.web.env]\n\
+                    MODE = '${MODE:-dev}'\n\
+                    PASSED = '${GIVEN:-fallback}'\n\
+                    HOME_DIR = '${HOME}'\n\
+                    PID_REF = '${program.web.pid}'\n\
+                    LITERAL = '$${KEEP}'\n";
+        let empty = BTreeMap::new();
+        let out =
+            render_declaration_with_vars(text, &dir, "shop", Some(&path_env), &empty).unwrap();
+        let web = &toml::from_str::<AppRaw>(&out).unwrap().program["web"];
+        assert_eq!(
+            web.args.as_deref(),
+            Some(&["8000".to_string()][..]),
+            "{out}"
+        );
+        let env = web.env.as_ref().expect("env table rendered");
+        for (key, want) in [
+            ("MODE", "dev"),
+            ("PASSED", "fallback"),
+            ("HOME_DIR", "${HOME}"),
+            ("PID_REF", "${program.web.pid}"),
+            ("LITERAL", "${KEEP}"),
+        ] {
+            assert_eq!(env.get(key).map(String::as_str), Some(want), "{out}");
+        }
+
+        // A passed value still wins over the default.
+        let mut vars = BTreeMap::new();
+        vars.insert("PORT".to_string(), "9000".to_string());
+        vars.insert("GIVEN".to_string(), "yes".to_string());
+        let out = render_declaration_with_vars(text, &dir, "shop", Some(&path_env), &vars).unwrap();
+        let web = &toml::from_str::<AppRaw>(&out).unwrap().program["web"];
+        assert_eq!(
+            web.args.as_deref(),
+            Some(&["9000".to_string()][..]),
+            "{out}"
+        );
+        assert_eq!(
+            web.env
+                .as_ref()
+                .and_then(|m| m.get("PASSED"))
+                .map(String::as_str),
+            Some("yes")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

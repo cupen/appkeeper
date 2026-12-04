@@ -1927,6 +1927,24 @@ impl Supervisor {
 
     // -- reload / apply -----------------------------------------------------
 
+    /// Lead-in for the pending error of a record whose file did not resolve.
+    /// `kept old config` holds only while the previously loaded definition is
+    /// still managed (apply-workflow spec: 隔离并保持旧定义); after a restart
+    /// that skipped the broken file at bootstrap there is nothing to keep and
+    /// the record is simply `not loaded`.
+    fn kept_or_unloaded(st: &SupervisorState, l: &registry::ListedApp) -> &'static str {
+        let loaded = if l.standalone {
+            st.programs.contains_key(&l.name)
+        } else {
+            st.apps.iter().any(|a| a.name == l.name)
+        };
+        if loaded {
+            "kept old config"
+        } else {
+            "not loaded"
+        }
+    }
+
     /// Rescan the registry and daemon config, compute the pending diff and
     /// publish it. `rescan` forces a full pass (reload/apply commands); the
     /// periodic tick passes `false` so unchanged files (mtime+size match)
@@ -1954,8 +1972,12 @@ impl Supervisor {
                 "app"
             };
             if let Some(reason) = &l.broken {
-                errors.push(format!("{what}[{}] kept old config: {reason}", l.name));
                 let st = self.state.lock().unwrap();
+                errors.push(format!(
+                    "{what}[{}] {}: {reason}",
+                    l.name,
+                    Self::kept_or_unloaded(&st, l)
+                ));
                 if !l.standalone
                     && let Some(old) = st.apps.iter().find(|a| a.name == l.name)
                 {
@@ -2004,8 +2026,12 @@ impl Supervisor {
                     resolved.push(a);
                 }
                 Err(e) => {
-                    errors.push(format!("{what}[{}] kept old config: {e:#}", l.name));
                     let st = self.state.lock().unwrap();
+                    errors.push(format!(
+                        "{what}[{}] {}: {e:#}",
+                        l.name,
+                        Self::kept_or_unloaded(&st, l)
+                    ));
                     if !l.standalone
                         && let Some(old) = st.apps.iter().find(|a| a.name == l.name)
                     {
@@ -3347,8 +3373,12 @@ impl Supervisor {
                 "app"
             };
             if let Some(reason) = &l.broken {
-                failed.push(format!("{what}[{}] kept old config: {reason}", l.name));
                 let st = self.state.lock().unwrap();
+                failed.push(format!(
+                    "{what}[{}] {}: {reason}",
+                    l.name,
+                    Self::kept_or_unloaded(&st, l)
+                ));
                 if !l.standalone
                     && let Some(old) = st.apps.iter().find(|a| a.name == l.name)
                 {
@@ -3368,8 +3398,12 @@ impl Supervisor {
                             }
                         }
                         Err(e) => {
-                            failed.push(format!("{what}[{}] kept old config: {e:#}", l.name));
                             let st = self.state.lock().unwrap();
+                            failed.push(format!(
+                                "{what}[{}] {}: {e:#}",
+                                l.name,
+                                Self::kept_or_unloaded(&st, l)
+                            ));
                             if !l.standalone
                                 && let Some(old) = st.apps.iter().find(|a| a.name == l.name)
                             {
@@ -3390,8 +3424,12 @@ impl Supervisor {
                     resolved.push(a);
                 }
                 Err(e) => {
-                    failed.push(format!("{what}[{}] kept old config: {e:#}", l.name));
                     let st = self.state.lock().unwrap();
+                    failed.push(format!(
+                        "{what}[{}] {}: {e:#}",
+                        l.name,
+                        Self::kept_or_unloaded(&st, l)
+                    ));
                     if !l.standalone
                         && let Some(old) = st.apps.iter().find(|a| a.name == l.name)
                     {
@@ -5169,6 +5207,50 @@ mod tests {
         }
         let _ = sup.shutdown_all();
         let _ = std::fs::remove_dir_all(app_file.parent().unwrap());
+    }
+
+    /// apply-workflow: the load-failure lead-in says what is actually true —
+    /// `kept old config` while the previously loaded definition is still
+    /// managed, `not loaded` when a restart skipped the broken file at
+    /// bootstrap and there is nothing to keep.
+    #[cfg(unix)]
+    #[test]
+    fn detect_load_failure_names_what_is_kept() {
+        let (sup, app_file) = setup(
+            "demo",
+            "[app]\nautostart = true\n[program.p]\ncommand = 'sleep 30'\nstartsecs = 0.0\n",
+        );
+        wait_state(&sup, "p", ProgramState::Running);
+        std::fs::write(&app_file, "not [ valid toml").unwrap();
+        let doc = sup.detect(true).unwrap();
+        assert_eq!(doc.errors.len(), 1, "{doc:?}");
+        assert!(
+            doc.errors[0].starts_with("app[demo] kept old config: "),
+            "{}",
+            doc.errors[0]
+        );
+        let _ = sup.shutdown_all();
+
+        // Broken at bootstrap: nothing was ever loaded, so nothing is kept.
+        // Both failure kinds take the same lead-in (unparsable file, and a
+        // file that parses but does not resolve).
+        for (text, needle) in [
+            ("not [ valid toml", "app config fails to parse"),
+            (
+                "[program.p]\ncommand = 'cat'\nuser = 'ak-no-such-account'\n",
+                "invalid user",
+            ),
+        ] {
+            let (sup, _) = setup("demo", text);
+            let doc = sup.detect(true).unwrap();
+            assert_eq!(doc.errors.len(), 1, "{doc:?}");
+            let e = &doc.errors[0];
+            assert!(
+                e.starts_with("app[demo] not loaded: ") && e.contains(needle),
+                "{e}"
+            );
+            let _ = sup.shutdown_all();
+        }
     }
 
     /// apply-workflow: a newly registered autostart program starts on apply.

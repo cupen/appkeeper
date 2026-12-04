@@ -59,6 +59,23 @@
 
 内存达到限额时 SHALL 由内核按 cgroup 规则处理，包括回收压力和必要的 OOM 终止；appkeeper 收到子进程退出后 SHALL 按既有重启、退避和 `exit_codes` 语义处理，不额外承诺保证服务存活。
 
+资源限额 SHALL 经一个不含成员进程的分支 cgroup 施加。appkeeper SHALL 从 daemon 自身 cgroup 的父级起逐级向上，选择第一个同时满足以下条件的祖先：没有成员进程；`cgroup.subtree_control` 已启用 `cpu` 与 `memory`；允许 appkeeper 在其下创建子组。appkeeper SHALL 在该祖先下创建或复用名为 `ak-sandbox` 的分支，在分支内启用这两个控制器，并把每次运行的叶子 cgroup 放在分支下。appkeeper MUST NOT 写任何祖先 cgroup 的 `cgroup.subtree_control`。
+
+#### Scenario: 分支落在最近的合格祖先
+
+- **WHEN** daemon 运行在 `<A>/ak.scope`，`A` 没有成员进程且已向子组启用 `cpu` 与 `memory`
+- **THEN** 叶子 cgroup 位于 `<A>/ak-sandbox/` 下，程序读到的 `cpu.max` 与 `memory.max` 和声明一致
+
+#### Scenario: 跳过不合格的中间层
+
+- **WHEN** daemon 的直接父级仍有成员进程或未启用 `cpu`，而更上一级的祖先满足全部条件
+- **THEN** 分支落在那个满足条件的祖先下，而不是直接父级下
+
+#### Scenario: 未使用资源限额时不建分支
+
+- **WHEN** 声明了沙箱的程序都没有 `cpu` 或 `mem`
+- **THEN** appkeeper 不创建分支 cgroup，也不写任何 cgroup 控制器文件
+
 #### Scenario: 进程树共享内存上限
 
 - **WHEN** 程序声明 `mem = "100MB"` 并派生多个子进程，进程树合计常驻内存持续超过 100 MiB
@@ -82,8 +99,13 @@
 
 #### Scenario: cgroup 未委派
 
-- **WHEN** 程序声明 `cpu` 或 `mem`，而当前 cgroup 层级未开放对应控制器或不允许写入
-- **THEN** 该程序不启动，错误指出缺失的控制器或不可写路径，不以无资源限额的状态运行
+- **WHEN** 程序声明 `cpu` 或 `mem`，而从 daemon 的 cgroup 向上没有任何无成员进程、已启用这两个控制器且可写的祖先
+- **THEN** 该程序不启动，错误从近到远逐级给出被否决的 cgroup 路径与原因（有成员进程、缺 `cpu`/`memory` 或不可写），不以无资源限额的状态运行
+
+#### Scenario: 只写自建的 cgroup
+
+- **WHEN** 分支已建立在祖先 `A` 下，带资源限额的程序正在运行
+- **THEN** `A` 及更上层的 `cgroup.subtree_control` 保持原值，appkeeper 只在分支与叶子内写入
 
 #### Scenario: 组合限制部分失败
 
@@ -94,7 +116,7 @@
 
 `sandbox` SHALL 仅在 Linux 上可用；非 Linux 平台出现该表时 SHALL 在配置加载与校验阶段明确拒绝。仅 Linux 的 Unix 平台 MUST NOT 因 `user`、`group`、`umask` 的支持而被误认为支持沙箱。
 
-沙箱 SHALL 参与程序定义差异检测：配置变更经现有 reload/apply 流程生效，重启后使用新限制。程序退出、被停止或配置删除时，appkeeper SHALL 清理其拥有的临时 cgroup 等运行时资源；未声明沙箱的程序行为与资源生命周期保持原状。
+沙箱 SHALL 参与程序定义差异检测：配置变更经现有 reload/apply 流程生效，重启后使用新限制。程序退出、被停止或配置删除时，appkeeper SHALL 清理其拥有的临时 cgroup 等运行时资源；未声明沙箱的程序行为与资源生命周期保持原状。daemon 退出且分支已空时 SHALL 一并清理分支，分支非空时 MUST NOT 删除。
 
 #### Scenario: Windows 配置被拒绝
 
@@ -109,4 +131,9 @@
 #### Scenario: 退出后清理运行时资源
 
 - **WHEN** 配置 CPU 或内存限制的受管程序退出或被停止
-- **THEN** appkeeper 在本次进程树完全退出后清理该次运行拥有的临时资源，不影响其他程序
+- **THEN** appkeeper 在本次进程树完全退出后清理该次运行拥有的叶子 cgroup，不影响其他程序
+
+#### Scenario: 分支随 daemon 清理
+
+- **WHEN** daemon 停止全部程序后退出，`ak-sandbox` 分支已没有子组
+- **THEN** 分支被删除；分支内仍有其他运行留下的叶子时保留分支

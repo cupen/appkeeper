@@ -5306,6 +5306,39 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     )?;
     wait_running(ws, "vp_web")?;
 
+    // Zero `-e` is still "no value passed" for every name: the defaults must
+    // fill in exactly as they do next to a passed value. Regression: the
+    // render used to skip substitution entirely when the map was empty.
+    let defaults_proj = ws.root.join("defaults-proj");
+    std::fs::create_dir_all(&defaults_proj)?;
+    std::fs::write(
+        defaults_proj.join(".appkeeper.toml"),
+        format!(
+            "[program.dp_web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\n\
+             restart = \"always\"\n\n\
+             [program.dp_web.env]\nPORT = \"${{PORT:-8000}}\"\nFALLBACK = \"${{MODE:-dev}}\"\n\
+             SHELL_VAR = \"${{UNSET_PORT}}\"\n"
+        ),
+    )?;
+    let defaults_s = defaults_proj.to_string_lossy().replace('\\', "/");
+
+    step("CU1b'. `${NAME:-default}` applies with no `-e` at all; default-less names stay");
+    let out = cli(bin, ws, &["compose", "up", &defaults_s])?;
+    expect(
+        out.contains("app[defaults-proj] registered"),
+        &format!("the declaration with defaults registers without -e: {out:?}"),
+    )?;
+    let record = std::fs::read_to_string(apps.join("defaults-proj.toml"))?;
+    expect(
+        record.contains("PORT = \"8000\"") && record.contains("FALLBACK = \"dev\""),
+        &format!("the :-defaults filled the unsupplied names: {record:?}"),
+    )?;
+    expect(
+        record.contains("SHELL_VAR = \"${UNSET_PORT}\""),
+        &format!("the default-less name reaches the shell verbatim: {record:?}"),
+    )?;
+    wait_running(ws, "dp_web")?;
+
     // -- identity declarations (add-program-user) ---------------------------
 
     step("CU1c. identity is resolved and judged before anything is written or started");
