@@ -29,7 +29,7 @@ stdout/stderr 落盘、Ctrl+C / SIGTERM 优雅停机、Windows Job Object 清理
   跨应用程序名冲突与外部部署配置写保护）|
   `webui`（打开内嵌控制台：经 `GET /v1/webui` 取运行态，auto 模式 URL 带引导
   token；`--print-url`/`--json` 不打开浏览器；守护离线退出 3、控制台未启用或
-  未伺服退出 1）| `validate` | `config`
+  未伺服退出 1；经 sudo 调用时浏览器在调用者的桌面打开）| `validate` | `config`
   （daemon 配置动作：init/set/get/delete/edit/reload，白名单键表与读改写/
   原子落盘引擎在 `src/config.rs`；`--reload` 经 `/v1/reload` 触发在线重扫，
   可与 `--set`/`--delete`/`--edit` 组合、与 `--get`/`--init` 互斥；

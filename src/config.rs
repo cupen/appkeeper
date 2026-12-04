@@ -1763,6 +1763,14 @@ fn resolve_identity(
     }
 }
 
+/// Resolve one Unix account by name or numeric uid outside the config layer:
+/// the `ak webui` handoff needs passwd identity variables (home, shell) for
+/// the caller it launches the browser as.
+#[cfg(unix)]
+pub fn resolve_user_identity(value: &str) -> Result<UserSpec> {
+    identity::resolve_user(value)
+}
+
 /// Daemon-side feasibility gate for the identity knobs (process-management
 /// spec: 执行前拦截). Deliberately separate from [`resolve_app`]: `ak validate`
 /// runs as the *caller*, so comparing its euid with the target uid would

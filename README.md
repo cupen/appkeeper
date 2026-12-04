@@ -372,7 +372,7 @@ daemon 配置存在 `[webui]` 段即开启（缺省关闭）：
 ```bash
 ak config --set webui.listen=127.0.0.1:9877          # 写入即配置
 ak config --reload                                    # 守护在线时热开启
-ak webui                                              # 打开浏览器（自动携带引导 token）
+ak webui                                              # 打开浏览器（自动携带引导 token；经 sudo 调用时在调用者的桌面打开）
 ak webui --print-url                                  # 只打印完整 URL（含 token），便于复制到别的机器
 ak config --set webui.auth_token="$(openssl rand -hex 24)" && ak config --reload   # 改用固定 token
 ak config --delete webui                              # 删段 = 关闭
