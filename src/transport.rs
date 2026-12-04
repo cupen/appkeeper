@@ -180,6 +180,14 @@ impl Endpoint {
         platform::Endpoint::default_path()
     }
 
+    /// The platform default's raw name. Windows only: the pipe name is what
+    /// `default_pipe_user` compares against to recover the owning account;
+    /// the unix socket path has no equivalent derivation.
+    #[cfg(windows)]
+    pub fn default_name() -> String {
+        platform::Endpoint::default_name()
+    }
+
     /// The built-in default as a validated endpoint (it is valid by
     /// construction; the `expect` documents that invariant).
     pub fn default_endpoint() -> Endpoint {
