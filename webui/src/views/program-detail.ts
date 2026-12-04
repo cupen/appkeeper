@@ -21,17 +21,24 @@
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, query, state } from 'lit/decorators.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
-import { formatBytes, formatPercent, formatUptime, stateLabel } from '../lib/format.js'
-import type { ProgramInfo } from '../lib/types.js'
+import {
+  formatBytes,
+  formatLastExit,
+  formatPercent,
+  formatUptime,
+  stateLabel,
+} from '../lib/format.js'
+import type { ProgramActionInfo, ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import {
   AkActionMenu,
-  actionsFor,
+  hasMenuActions,
   type ProgramActionResultDetail,
 } from '../components/action-menu.js'
 import '../components/action-menu.js'
 import '../components/status-badge.js'
 import '../components/log-viewer.js'
+import { scrollbarStyles } from '../styles/shared.js'
 
 interface HealthView {
   text: string
@@ -58,6 +65,8 @@ export class AkProgramDetail extends LitElement {
   @state() private removing = false
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       flex: 1;
       min-height: 0;
@@ -94,20 +103,22 @@ export class AkProgramDetail extends LitElement {
     }
     .crumb-sep {
       flex: 0 0 auto;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
       font-size: var(--ak-fs-md);
     }
     /* Backoff delay beside the badge, not inside it (webui-ui: 状态展示). */
     .backoff-note {
       flex: 0 0 auto;
-      color: var(--ak-text-faint);
-      font-size: var(--ak-fs-xs);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm);
       white-space: nowrap;
     }
+    /* Same page-title step as the dashboard and app overview: sibling views
+       must compute the same title size (webui-visual-system: 收敛的排版尺度). */
     h1 {
       margin: 0;
       min-width: 0;
-      font-size: var(--ak-fs-xl);
+      font-size: var(--ak-fs-2xl);
       font-weight: 650;
       letter-spacing: -0.015em;
       color: var(--ak-text-bright);
@@ -193,20 +204,14 @@ export class AkProgramDetail extends LitElement {
       font-size: var(--ak-fs-sm);
       white-space: pre-wrap;
     }
+    /* Notice tone lives in the border: the text keeps the regular token so
+       it clears 4.5:1 in both themes (webui-visual-system: 文字对比度). */
     .notice[data-tone='ok'] {
       border-color: var(--ak-status-done-border);
-      background: var(--ak-status-done-bg);
-      color: var(--ak-status-done);
     }
-    .notice[data-tone='bad'] {
-      border-color: var(--ak-status-failed-border);
-      background: var(--ak-status-failed-bg);
-      color: var(--ak-status-failed);
-    }
+    .notice[data-tone='bad'],
     .notice[data-tone='fatal'] {
       border-color: var(--ak-status-failed-border);
-      background: var(--ak-status-failed-bg);
-      color: var(--ak-text);
     }
     .notice[data-tone='fatal'] strong {
       color: var(--ak-status-failed);
@@ -236,11 +241,11 @@ export class AkProgramDetail extends LitElement {
     .metrics > li:last-child {
       border-right: none;
     }
+    /* Metric labels: sm step, secondary colour, no upper-casing — except the
+       universal abbreviations (PID, CPU), which are written in caps already. */
     .metrics .k {
-      font-size: var(--ak-fs-xs);
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ak-text-faint);
+      font-size: var(--ak-fs-sm);
+      color: var(--ak-text-dim);
       white-space: nowrap;
     }
     .metrics .v {
@@ -295,10 +300,8 @@ export class AkProgramDetail extends LitElement {
     }
     .cmd-row .k {
       flex: 0 0 6em;
-      font-size: var(--ak-fs-xs);
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ak-text-faint);
+      font-size: var(--ak-fs-sm);
+      color: var(--ak-text-dim);
     }
     .cmd-row code {
       flex: 1;
@@ -308,6 +311,92 @@ export class AkProgramDetail extends LitElement {
       font-family: var(--ak-font-mono);
       font-size: var(--ak-fs-sm);
       color: var(--ak-text);
+    }
+    /* Declared custom actions (webui-ui: 声明动作的程序显示动作区): name +
+       command + timeout per row, between the command block and the log
+       viewer. Absent for programs that declare none. */
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ak-space-2);
+      padding: var(--ak-space-3);
+      background: var(--ak-surface);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-lg);
+      box-shadow: var(--ak-shadow-1);
+      min-width: 0;
+    }
+    /* The section heading is ordinary secondary text — its own label, not a
+       column caption (design D7: 只动取值). */
+    .actions .k {
+      font-size: var(--ak-fs-sm);
+      color: var(--ak-text-dim);
+    }
+    .action-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ak-space-1);
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      min-width: 0;
+    }
+    .action-run {
+      display: flex;
+      align-items: center;
+      gap: var(--ak-space-2);
+      width: 100%;
+      min-height: var(--ak-control-h);
+      box-sizing: border-box;
+      min-width: 0;
+      padding: var(--ak-space-1) var(--ak-space-3);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-sm);
+      background: var(--ak-surface-2);
+      color: var(--ak-text);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+    .action-run:hover:not(:disabled) {
+      border-color: var(--ak-border-strong);
+      color: var(--ak-text-bright);
+    }
+    .action-run:focus-visible {
+      outline: var(--ak-focus-ring, 1px solid var(--ak-accent-strong));
+      outline-offset: 1px;
+    }
+    .action-run:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .action-name {
+      flex: 0 0 auto;
+      font-weight: 600;
+      color: var(--ak-text-bright);
+    }
+    .action-command {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--ak-font-mono);
+      font-size: var(--ak-fs-sm);
+      color: var(--ak-text-dim);
+    }
+    /* Both annotations are explanatory text: never below the sm step and
+       never the weakest colour (webui-visual-system: 文字对比度与标签语言). */
+    .action-timeout {
+      flex: 0 0 auto;
+      font-size: var(--ak-fs-sm);
+      color: var(--ak-text-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .action-state {
+      flex: 0 0 auto;
+      font-size: var(--ak-fs-sm);
+      color: var(--ak-accent);
     }
     /* The log viewer takes whatever height the blocks above leave over
        (design D8); 260px is the floor before the page starts scrolling. */
@@ -319,7 +408,8 @@ export class AkProgramDetail extends LitElement {
     .missing {
       padding: var(--ak-space-6);
       text-align: center;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-md);
     }
     @media (max-width: 719.98px) {
       .metrics {
@@ -354,7 +444,7 @@ export class AkProgramDetail extends LitElement {
     const p = this.info
     if (!p) return
     e.preventDefault()
-    if (actionsFor(p.state).length === 0) return
+    if (!hasMenuActions(p)) return
     this.menu?.openFor(p, e.clientX, e.clientY)
   }
 
@@ -363,6 +453,17 @@ export class AkProgramDetail extends LitElement {
     if (!p) return
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
     this.menu?.openFor(p, rect.left, rect.bottom + 4, e.currentTarget as HTMLElement)
+  }
+
+  /**
+   * A custom-action row opens the shared overlay directly on its confirm
+   * step, anchored to the clicked button (design D1) — the detail page never
+   * builds a second confirm surface.
+   */
+  private onActionClick(e: MouseEvent, p: ProgramInfo, action: string): void {
+    if (this.store.isActionRunning(p.name, action)) return
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    this.menu?.openForAction(p, action, rect.left, rect.bottom + 4, e.currentTarget as HTMLElement)
   }
 
   /** Feedback rides the page's existing notice strip (design D2). */
@@ -407,9 +508,9 @@ export class AkProgramDetail extends LitElement {
     if (!p) return nothing
     const standalone = p.app === ''
     // No resident button group: one ⋯ trigger opens the shared menu
-    // (webui-ui: 单程序控制 — MUST NOT 再渲染常驻按钮组). No actions for this
-    // state (stopping): no trigger to open an empty menu with.
-    const canAct = actionsFor(p.state).length > 0
+    // (webui-ui: 单程序控制 — MUST NOT 再渲染常驻按钮组). A program with no
+    // menu at all (stopping, no declared actions): no trigger, no empty menu.
+    const canAct = hasMenuActions(p)
     if (!standalone && !canAct) return nothing
     return html`
       <span class="head-actions">
@@ -483,7 +584,7 @@ export class AkProgramDetail extends LitElement {
         <span class="v">${p.pid ?? '—'}</span>
       </li>
       <li>
-        <span class="k">uptime</span>
+        <span class="k">运行时长</span>
         <span class="v">${formatUptime(p.uptime_secs)}</span>
       </li>
       <li>
@@ -521,6 +622,43 @@ export class AkProgramDetail extends LitElement {
     </div>`
   }
 
+  /**
+   * The resident custom-action section (webui-ui: 声明动作的程序显示动作区):
+   * one row per declared action with its name, command and timeout. Clicking
+   * a row opens the shared overlay directly on the confirm step. Not
+   * rendered when the program declares no actions, so the information flow
+   * (and the log viewer's remaining height) is unchanged.
+   */
+  private renderCustomActions(p: ProgramInfo) {
+    // Projection order (the daemon sorts by name): never re-sorted here.
+    const actions: ProgramActionInfo[] = p.actions ?? []
+    if (actions.length === 0) return nothing
+    return html`<section class="actions" aria-label="自定义动作">
+      <span class="k">自定义动作</span>
+      <ul class="action-list">
+        ${actions.map((a) => {
+          const running = this.store.isActionRunning(p.name, a.name)
+          return html`<li>
+            <button
+              class="action-run"
+              data-kind="action"
+              data-action=${a.name}
+              ?disabled=${running}
+              title=${`执行 ${a.name}：${a.command}（超时 ${a.timeout}s）`}
+              aria-label=${`执行动作 ${p.name}.${a.name}`}
+              @click=${(e: MouseEvent) => this.onActionClick(e, p, a.name)}
+            >
+              <span class="action-name">${a.name}</span>
+              <code class="action-command">${a.command}</code>
+              <span class="action-timeout">超时 ${a.timeout}s</span>
+              <span class="action-state">${running ? '执行中…' : '执行'}</span>
+            </button>
+          </li>`
+        })}
+      </ul>
+    </section>`
+  }
+
   render() {
     const p = this.info
     if (!p) {
@@ -532,6 +670,7 @@ export class AkProgramDetail extends LitElement {
       p.state === 'backoff' && Number.isFinite(p.restart_backoff) && p.restart_backoff > 0
         ? `${p.restart_backoff}s 后重启`
         : ''
+    const lastExit = formatLastExit(p)
     return html`
       <header>
         ${this.app
@@ -558,14 +697,14 @@ export class AkProgramDetail extends LitElement {
             ${this.notice.text}
           </div>`
         : nothing}
-      ${this.renderMetrics(p)} ${this.renderCommand(p)}
+      ${this.renderMetrics(p)} ${this.renderCommand(p)} ${this.renderCustomActions(p)}
       ${p.fatal_reason
         ? html`<div class="notice" data-tone="fatal" role="alert">
             <strong>故障</strong>：${p.fatal_reason}
           </div>`
         : nothing}
-      ${p.last_exit
-        ? html`<div class="notice" data-tone="info">上次退出：${p.last_exit}</div>`
+      ${lastExit
+        ? html`<div class="notice" data-tone="info">上次退出：${lastExit}</div>`
         : nothing}
       <ak-log-viewer .program=${this.program}></ak-log-viewer>
       <ak-action-menu

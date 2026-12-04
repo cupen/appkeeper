@@ -12,6 +12,7 @@
  */
 
 import {
+  ApiError,
   apiFetch,
   apiJson,
   removeApp,
@@ -30,6 +31,44 @@ export type Transport = 'connecting' | 'live' | 'poll' | 'offline'
 export interface ConsoleSnapshot {
   doc: StatusDoc | null
   transport: Transport
+}
+
+/** `ok` / non-zero exit (`failed`) / killed by the timeout (`timeout`) /
+ * the request itself failed (`error` — unknown program or action, network
+ * error, daemon did not answer). */
+export type ActionOutcomeStatus = 'ok' | 'failed' | 'timeout' | 'error'
+
+/**
+ * One finished custom action (webui-ui: 自定义动作入口与结果反馈). Rendered by
+ * the global result panel, so it survives navigation until the user closes
+ * it. `error` is the failure reason when no result body was produced.
+ */
+export interface ActionOutcome {
+  /** Monotonic id; the panel dismisses by it. */
+  readonly id: number
+  readonly program: string
+  readonly action: string
+  readonly status: ActionOutcomeStatus
+  readonly exitCode: number | null
+  readonly durationMs: number
+  /** Output tail, at most 4000 bytes (server contract). */
+  readonly output: string
+  /** Failure reason for `error` outcomes; `null` otherwise. */
+  readonly error: string | null
+}
+
+/** Wire shape of `POST /api/programs/{name}/actions/{action}`. */
+export interface ActionResultBody {
+  program: string
+  action: string
+  exit_code: number | null
+  duration_ms: number
+  timed_out: boolean
+  output: string
+}
+
+function actionKey(program: string, action: string): string {
+  return `${program}\u0000${action}`
 }
 
 export type LogListener = (frame: { program: string; stream: StreamId; text: string }) => void
@@ -53,6 +92,13 @@ export class ConsoleStore {
   private flashNotice: { ok: boolean; text: string } | null = null
   /** Apps removed since the last snapshot (STATUS `apps_gone`). */
   private removedApps = new Set<string>()
+  /** Finished custom actions, oldest first (global result panel). */
+  private actionOutcomeList: ActionOutcome[] = []
+  /** `${program}\u0000${action}` keys currently running (busy state). */
+  private runningActions = new Set<string>()
+  private nextActionId = 1
+  /** One-line 409 notice; a rejected duplicate never opens a result card. */
+  private actionHintText: string | null = null
 
   /** Log subscriptions survive reconnects: WS resubscribes on snapshot. */
   private subscriptions = new Set<string>() // `${program}\u0000${stream}`
@@ -233,6 +279,121 @@ export class ConsoleStore {
     )
     void this.pollOnceIfNotLive()
     return v?.result ?? `${action} 已提交`
+  }
+
+  /**
+   * Run one declared custom action (webui-api: Web 自定义动作端点). The
+   * request waits synchronously on the daemon for the action to finish or
+   * time out — no client timeout is set, matching the server's bound of the
+   * action timeout plus 15s (design D4).
+   *
+   * While it runs, `(program, action)` is in the running set so the menu item
+   * and the detail-page button can show busy and refuse a second trigger; the
+   * rest of the page stays interactive. A finished action is appended to the
+   * global result list (success / failed / timeout), a 409 (same action
+   * already running) only raises a one-line hint, and any other failure is
+   * recorded with its reason rather than swallowed (design D4).
+   *
+   * Returns the recorded outcome, or `null` when the request was refused
+   * (duplicate / 409) and therefore never enters the panel.
+   */
+  async runAction(program: string, action: string): Promise<ActionOutcome | null> {
+    const key = actionKey(program, action)
+    if (this.runningActions.has(key)) {
+      this.actionHintText = `动作 ${program}.${action} 已在运行，未重复执行`
+      this.emit()
+      return null
+    }
+    this.runningActions.add(key)
+    this.actionHintText = null
+    this.emit()
+    try {
+      const body = await apiJson<ActionResultBody>(
+        `/api/programs/${encodeURIComponent(program)}/actions/${encodeURIComponent(action)}`,
+        { method: 'POST' },
+      )
+      const outcome: ActionOutcome = {
+        id: this.nextActionId++,
+        program,
+        action,
+        status: body.timed_out ? 'timeout' : body.exit_code === 0 ? 'ok' : 'failed',
+        exitCode: body.exit_code ?? null,
+        durationMs: body.duration_ms,
+        output: body.output ?? '',
+        error: null,
+      }
+      this.actionOutcomeList = [...this.actionOutcomeList, outcome]
+      return outcome
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        // Mutual exclusion, no queueing: one line, no result card.
+        this.actionHintText = `动作 ${program}.${action} 已在运行，未重复执行`
+        return null
+      }
+      const outcome: ActionOutcome = {
+        id: this.nextActionId++,
+        program,
+        action,
+        status: 'error',
+        exitCode: null,
+        durationMs: 0,
+        output: '',
+        error: e instanceof Error ? e.message : String(e),
+      }
+      this.actionOutcomeList = [...this.actionOutcomeList, outcome]
+      return outcome
+    } finally {
+      this.runningActions.delete(key)
+      this.emit()
+      void this.pollOnceIfNotLive()
+    }
+  }
+
+  /** Custom-action outcomes, oldest first (global result panel). */
+  get actionOutcomes(): readonly ActionOutcome[] {
+    return this.actionOutcomeList
+  }
+
+  /** The one-line 409 notice, if any. */
+  get actionHint(): string | null {
+    return this.actionHintText
+  }
+
+  /** True while `(program, action)` is running (busy / no re-trigger). */
+  isActionRunning(program: string, action: string): boolean {
+    return this.runningActions.has(actionKey(program, action))
+  }
+
+  /**
+   * Snapshot of the actions currently running (design D4): the result panel
+   * shows one line per entry so a run stays visible after the overlay closes.
+   */
+  get runningActionList(): readonly { program: string; action: string }[] {
+    return [...this.runningActions].map((key) => {
+      const sep = key.indexOf('\u0000')
+      return { program: key.slice(0, sep), action: key.slice(sep + 1) }
+    })
+  }
+
+  dismissActionOutcome(id: number): void {
+    const next = this.actionOutcomeList.filter((o) => o.id !== id)
+    if (next.length === this.actionOutcomeList.length) return
+    this.actionOutcomeList = next
+    this.emit()
+  }
+
+  dismissActionHint(): void {
+    if (this.actionHintText === null) return
+    this.actionHintText = null
+    this.emit()
+  }
+
+  /** Test/reset seam: drop every recorded outcome and the hint. */
+  clearActionOutcomes(): void {
+    if (this.actionOutcomeList.length === 0 && this.actionHintText === null) return
+    this.actionOutcomeList = []
+    this.actionHintText = null
+    this.emit()
   }
 
   /**

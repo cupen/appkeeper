@@ -42,7 +42,7 @@ export class AkStatusBadge extends LitElement {
       border: 1px solid var(--ak-status-dormant-border, rgba(148, 160, 180, 0.28));
       background: var(--ak-status-dormant-bg, rgba(148, 160, 180, 0.1));
       color: var(--ak-status-dormant, #94a0b4);
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-xs, 12px);
       font-weight: 550;
       letter-spacing: 0.01em;
       line-height: 1.4;
@@ -156,7 +156,7 @@ export class AkStatusBadge extends LitElement {
       }
     }
     .label {
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-xs, 12px);
     }
   `
 

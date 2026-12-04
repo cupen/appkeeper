@@ -559,3 +559,71 @@ describe('launch URL bootstrap precedes the first console request (6.4)', () => 
   })
 })
 
+
+// -- refine-webui-visual-actions 3.3: result panel survives navigation ------
+
+describe('custom action result panel at the shell layer (refine 3.3)', () => {
+  let ws: FakeWebSocket
+
+  beforeEach(async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          program: 'web',
+          action: 'poke',
+          exit_code: 0,
+          duration_ms: 12,
+          timed_out: false,
+          output: 'ok\n',
+        }),
+      }),
+    )
+    FakeWebSocket.instances = []
+    localStorage.clear()
+    history.replaceState({}, '', '/app/alpha')
+    consoleStore.clearActionOutcomes()
+    consoleStore.start()
+    ws = FakeWebSocket.instances[0]!
+    ws.serverOpen()
+    ws.serverFrame(snapshotFrame(doc([program('alpha', 'web')])))
+    await tick()
+  })
+
+  afterEach(() => {
+    consoleStore.stop()
+    consoleStore.clearActionOutcomes()
+    document.body.innerHTML = ''
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('keeps the result card after a route change until the user closes it', async () => {
+    await consoleStore.runAction('web', 'poke')
+
+    const shell = document.createElement('ak-app') as AkApp
+    document.body.appendChild(shell)
+    await shell.updateComplete
+
+    const panel = (): { shadowRoot: ShadowRoot } =>
+      shell.shadowRoot!.querySelector('ak-action-results') as unknown as { shadowRoot: ShadowRoot }
+    expect(panel().shadowRoot.textContent).toContain('web.poke')
+
+    // Another route: the shell (and the panel) stays mounted.
+    navigate('/')
+    await tick()
+    await shell.updateComplete
+    await tick()
+    await shell.updateComplete
+    expect(location.pathname).toBe('/')
+    expect(panel().shadowRoot.textContent).toContain('web.poke')
+
+    panel().shadowRoot.querySelector<HTMLButtonElement>('.close')!.click()
+    await tick()
+    await shell.updateComplete
+    expect(panel().shadowRoot.querySelector('.card')).toBeNull()
+    shell.remove()
+  })
+})

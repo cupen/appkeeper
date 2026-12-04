@@ -15,6 +15,7 @@ import { customElement, state } from 'lit/decorators.js'
 import { matchRoute, navigate, type RouteDef } from './router.js'
 import { ConsoleController, consoleStore } from './lib/store.js'
 import { isStandalone, type ProgramInfo } from './lib/types.js'
+import { scrollbarStyles } from './styles/shared.js'
 
 // Views (side-effect imports register the custom elements).
 import './views/dashboard.js'
@@ -24,6 +25,7 @@ import './components/console-tree.js'
 import './components/overview-bar.js'
 import './components/credential-gate.js'
 import './components/version-dialog.js'
+import './components/action-results.js'
 
 // Exported for tests: the route resolution audit iterates these. Deep links
 // to unknown paths fall through to the dashboard like any unmatched path.
@@ -51,6 +53,8 @@ export class AkApp extends LitElement {
   private onClick: (e: MouseEvent) => void = () => {}
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       /* 应用框架：100vh 固定高度 + overflow hidden，侧栏与出口区各自
          内部滚动，页面本身不滚。环境渐变背景沿用模板骨架。 */
@@ -109,7 +113,7 @@ export class AkApp extends LitElement {
       background: linear-gradient(135deg, var(--ak-accent-strong), #4338ca);
       color: var(--ak-accent-ink);
       font-family: var(--ak-font-mono);
-      font-size: 0.9rem;
+      font-size: var(--ak-fs-md, 14px);
       font-weight: 700;
       box-shadow:
         var(--ak-shadow-1),
@@ -117,7 +121,7 @@ export class AkApp extends LitElement {
     }
     .brand .name {
       font-weight: 700;
-      font-size: var(--ak-fs-lg, 1rem);
+      font-size: var(--ak-fs-lg, 16px);
       letter-spacing: 0.01em;
     }
     /* Version slot under the app name (show-build-version D3): same small
@@ -129,9 +133,8 @@ export class AkApp extends LitElement {
       border: none;
       background: none;
       font: inherit;
-      font-size: var(--ak-fs-xs, 0.72rem);
-      letter-spacing: 0.09em;
-      color: var(--ak-text-faint);
+      font-size: var(--ak-fs-xs, 12px);
+      color: var(--ak-text-dim);
       cursor: pointer;
     }
     .version:hover {
@@ -395,6 +398,9 @@ export class AkApp extends LitElement {
             @ak-version-closed=${() => void this.closeVersionDialog()}
           ></ak-version-dialog>`
         : nothing}
+      <!-- Custom-action results live at the shell layer so they survive
+           route changes until dismissed (webui-ui: 结果面板跨路由保留). -->
+      <ak-action-results></ak-action-results>
       <ak-credential-gate></ak-credential-gate>
     `
   }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   formatBytes,
+  formatDurationMs,
+  formatLastExit,
   formatPercent,
   formatRate,
   formatUptime,
@@ -51,6 +53,41 @@ describe('format', () => {
     expect(formatWindow(10)).toBe('10s')
     expect(formatWindow(60)).toBe('1m')
     expect(formatWindow(300)).toBe('5m')
+  })
+
+  it('formats action durations (ms below a second, seconds above)', () => {
+    expect(formatDurationMs(12)).toBe('12ms')
+    expect(formatDurationMs(999)).toBe('999ms')
+    expect(formatDurationMs(1500)).toBe('1.5s')
+    expect(formatDurationMs(Number.NaN)).toBe('—')
+  })
+
+  it('renders the last exit as readable text from the structured fields', () => {
+    // Exit code: the code plus how long that run lasted; never the raw string.
+    expect(formatLastExit({ last_exit_code: 0, last_exit_duration_secs: 4.5 })).toBe(
+      '退出码 0（运行 4.5s）',
+    )
+    expect(formatLastExit({ last_exit_code: 3 })).toBe('退出码 3')
+    // Signal death: the signal number and its name.
+    expect(formatLastExit({ last_exit_signal: 9, last_exit_duration_secs: 2 })).toBe(
+      '终止信号 9（SIGKILL）（运行 2.0s）',
+    )
+    expect(formatLastExit({ last_exit_signal: 31 })).toBe('终止信号 31')
+    // A failed start shows the daemon's reason verbatim, even if an older
+    // code/signal were still around.
+    expect(
+      formatLastExit({
+        last_exit_error: 'spawn error: no such file or directory',
+        last_exit_code: 3,
+      }),
+    ).toBe('spawn error: no such file or directory')
+    expect(formatLastExit({ last_exit_error: '  ' })).toBeNull()
+    // No structured value: no last-exit notice. The raw `last_exit` string is
+    // never parsed for it.
+    expect(
+      formatLastExit({ last_exit_code: null, last_exit_duration_secs: null }),
+    ).toBeNull()
+    expect(formatLastExit({})).toBeNull()
   })
 
   it('gives every lifecycle state a distinct glyph', () => {

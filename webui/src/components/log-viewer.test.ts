@@ -233,4 +233,36 @@ describe('ak-log-viewer', () => {
     expect(el.getAttribute('data-log-palette')).toBe('black')
     document.documentElement.classList.remove('wa-dark')
   })
+
+  // -- refine-webui-visual-actions 5.4: 控件同源 -----------------------------
+
+  it('themes the follow checkbox instead of the platform default', () => {
+    const input = el.shadowRoot!.querySelector<HTMLInputElement>('.follow input[type="checkbox"]')!
+    expect(input).not.toBeNull()
+    const css = (el.constructor as typeof AkLogViewer).styles.cssText as string
+    // The default control is replaced (appearance: none) and drawn from the
+    // theme's accent token — no stray platform blue in either theme.
+    expect(css).toMatch(/\.follow input\s*\{[^}]*appearance:\s*none/)
+    expect(css).toMatch(/\.follow input:checked\s*\{[^}]*var\(--ak-accent-strong\)/)
+    expect(css).not.toContain('accent-color')
+  })
+
+  it('puts the stdout/stderr tabs on the shared control baseline', () => {
+    const css = (el.constructor as typeof AkLogViewer).styles.cssText as string
+    // Tab group, follow label and palette select all take --ak-control-h, so
+    // their text shares one baseline (webui-visual-system: 控件同源).
+    expect(css).toMatch(/\.tabs\s*\{[^}]*height:\s*var\(--ak-control-h\)/)
+    expect(css).toMatch(/\.tabs button\s*\{[^}]*height:\s*100%/)
+    expect(css).toMatch(/\.follow\s*\{[^}]*height:\s*var\(--ak-control-h\)/)
+    expect(css).toMatch(/\.palette select\s*\{[^}]*height:\s*var\(--ak-control-h\)/)
+  })
+
+  it('gives the inner log scroller the page scrollbar styling', () => {
+    const css = (el.constructor as typeof AkLogViewer).styles.cssText as string
+    // Shadow roots do not inherit the document's scrollbar rules: the kit's
+    // shared fragment must be part of this component's own styles.
+    expect(css).toMatch(/scrollbar-width:\s*thin/)
+    expect(css).toMatch(/scrollbar-color:\s*var\(--ak-border-strong\)/)
+    expect(css).toMatch(/::-webkit-scrollbar-thumb/)
+  })
 })

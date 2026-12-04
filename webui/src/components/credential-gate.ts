@@ -54,18 +54,18 @@ export class AkCredentialGate extends LitElement {
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
     }
     h2 {
-      margin: 0 0 8px;
-      font-size: 15px;
+      margin: 0 0 var(--ak-space-2);
+      font-size: var(--ak-fs-lg, 16px);
     }
     p {
-      margin: 0 0 14px;
-      font-size: 13px;
+      margin: 0 0 var(--ak-space-3);
+      font-size: var(--ak-fs-sm, 13px);
       line-height: 1.5;
       color: var(--ak-text-dim, #9aa3bd);
     }
     label {
       display: block;
-      font-size: 12px;
+      font-size: var(--ak-fs-xs, 12px);
       margin-bottom: 6px;
       color: var(--ak-text-dim, #9aa3bd);
     }
@@ -82,8 +82,8 @@ export class AkCredentialGate extends LitElement {
     .row {
       display: flex;
       justify-content: flex-end;
-      gap: 8px;
-      margin-top: 16px;
+      gap: var(--ak-space-2);
+      margin-top: var(--ak-space-4);
     }
     button {
       font: inherit;
@@ -104,8 +104,8 @@ export class AkCredentialGate extends LitElement {
       cursor: not-allowed;
     }
     .error {
-      margin-top: 10px;
-      font-size: 12px;
+      margin-top: var(--ak-space-2);
+      font-size: var(--ak-fs-xs, 12px);
       color: var(--ak-danger, #f0616d);
     }
     .expired {

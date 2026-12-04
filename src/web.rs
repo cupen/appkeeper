@@ -126,15 +126,12 @@ async fn programs(State(sup): State<Arc<Supervisor>>) -> Json<serde_json::Value>
 async fn program_detail(State(sup): State<Arc<Supervisor>>, Path(name): Path<String>) -> Response {
     let st = sup.state.lock().unwrap();
     match st.programs.get(&name) {
-        Some(p) => {
-            let st = sup.state.lock().unwrap();
-            Json(crate::server::program_info_state(
-                &st,
-                p,
-                Some(&sup.metrics),
-            ))
-            .into_response()
-        }
+        Some(p) => Json(crate::server::program_info_state(
+            &st,
+            p,
+            Some(&sup.metrics),
+        ))
+        .into_response(),
         None => api_error(StatusCode::NOT_FOUND, &format!("unknown program {name:?}")),
     }
 }
@@ -285,6 +282,31 @@ async fn program_action(
     }
 }
 
+/// `POST /api/programs/{name}/actions/{action}` — the console entry for a
+/// declared custom action (webui-api spec: Web 自定义动作端点). It calls the
+/// same execution function as `/v1`: no command assembly, timeout rewrite or
+/// separate mutex lives here. The blocking wait runs off the async workers.
+async fn program_custom_action(
+    State(sup): State<Arc<Supervisor>>,
+    Path((name, action)): Path<(String, String)>,
+) -> Response {
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::server::execute_custom_action(&sup, &name, &action)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(e)) => api_error(
+            StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            &e.to_string(),
+        ),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("action worker did not answer: {e}"),
+        ),
+    }
+}
+
 /// Build the console router (exposed for integration tests). `stop` is the
 /// external lifecycle state shared with the WS sessions (see [`serve`]).
 /// `auth_token` non-empty = `/api/*` (except `/api/health`) and `/ws` require
@@ -300,6 +322,10 @@ pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token:
         .route("/api/programs", get(programs))
         .route("/api/programs/{name}", get(program_detail))
         .route("/api/programs/{name}/logs", get(program_logs))
+        .route(
+            "/api/programs/{name}/actions/{action}",
+            post(program_custom_action),
+        )
         .route("/api/programs/{name}/{action}", post(program_action))
         .route("/api/pending", get(pending))
         .route("/api/apply", post(apply))
@@ -1304,6 +1330,11 @@ mod tests {
             total_exits: 0,
             restart_backoff: 1.0,
             last_exit: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_exit_duration_secs: None,
+            last_exit_error: None,
+            actions: Vec::new(),
             fatal_reason: None,
             wait_reason: None,
             cpu_percent: None,
@@ -1342,6 +1373,11 @@ mod tests {
             total_exits: 0,
             restart_backoff: 1.0,
             last_exit: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_exit_duration_secs: None,
+            last_exit_error: None,
+            actions: Vec::new(),
             fatal_reason: None,
             wait_reason: None,
             cpu_percent: None,
@@ -1377,6 +1413,11 @@ mod tests {
             total_exits: 0,
             restart_backoff: 1.0,
             last_exit: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_exit_duration_secs: None,
+            last_exit_error: None,
+            actions: Vec::new(),
             fatal_reason: None,
             wait_reason: None,
             cpu_percent: None,
@@ -1983,6 +2024,345 @@ mod tests {
             Ok(Some(Err(_))) => {} // abrupt TCP close after handshake is fine
             Err(_) => {}
         }
+    }
+    // -- custom action endpoint (webui-api: Web 自定义动作端点) ---------------
+
+    /// One app `demo` with program `act` declaring action `poke`. `run_loop`
+    /// starts the supervisor loop, needed only by the lifecycle routes.
+    fn sup_with_action(
+        tag: &str,
+        action_command: &str,
+        timeout: u64,
+        run_loop: bool,
+    ) -> (Arc<Supervisor>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("ak-test-web-act-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app.d")).unwrap();
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let cfg_path = dir.join("daemon.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[daemon]\nlog_dir = {:?}\nmonitor_interval = 0.05\n",
+                dir.join("logs").to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let body = dir.join("demo-appkeeper.toml");
+        std::fs::write(
+            &body,
+            format!(
+                "[app]\nrestart = \"no\"\n\n[program.act]\ncommand = \"true\"\nstartsecs = 0.0\n\n\
+                 [program.act.action.poke]\ncommand = {action_command:?}\ntimeout = {timeout}\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&body, dir.join("app.d/demo.toml")).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&body, dir.join("app.d/demo.toml")).is_err() {
+                std::fs::hard_link(&body, dir.join("app.d/demo.toml")).unwrap();
+            }
+        }
+        let (config, _) = DaemonConfig::load_or_default(&cfg_path).unwrap();
+        let sup = Supervisor::new(config, &dir).unwrap();
+        sup.set_config_path(&cfg_path);
+        sup.bootstrap().unwrap();
+        if run_loop {
+            let sup2 = sup.clone();
+            std::thread::spawn(move || sup2.run());
+        }
+        (sup, dir)
+    }
+
+    fn tmp_marker(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ak-test-web-act-{tag}-marker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// 2.1: the Web endpoint returns the `/v1` result shape — same keys and
+    /// same program/action/exit code/timed_out/output values.
+    #[tokio::test]
+    async fn api_custom_action_result_is_isomorphic_to_v1() {
+        let (sup, dir) = sup_with_action("iso", "echo hello; exit 4", 10, false);
+        let app = build_router(sup.clone(), test_stop(), "");
+        let (status, body, _) =
+            call(app, "POST", "/api/programs/act/actions/poke", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let api: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let raw = crate::server::run_custom_action(&sup, "act", "poke");
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response has a header/body split");
+        let v1: serde_json::Value = serde_json::from_slice(&raw[split + 4..]).unwrap();
+
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&api), keys(&v1), "{api} vs {v1}");
+        assert_eq!(api["program"], "act");
+        assert_eq!(api["action"], "poke");
+        assert_eq!(api["exit_code"], 4);
+        assert_eq!(api["exit_code"], v1["exit_code"]);
+        assert_eq!(api["timed_out"], false);
+        assert_eq!(api["timed_out"], v1["timed_out"]);
+        assert_eq!(api["output"], "hello\n");
+        assert_eq!(api["output"], v1["output"]);
+        assert!(api["duration_ms"].is_u64(), "{api}");
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// webui-api spec: `/api/overview`, `/api/programs` and
+    /// `/api/programs/{name}` carry the same `actions` and structured exit
+    /// fields as the control plane.
+    #[tokio::test]
+    async fn api_projections_carry_actions_and_structured_exit_info() {
+        let (sup, dir) = sup_with_action("projection", "true", 42, false);
+        let app = build_router(sup.clone(), test_stop(), "");
+
+        let (status, body) = get(app.clone(), "/api/programs/act").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["actions"][0]["name"], "poke");
+        assert_eq!(detail["actions"][0]["command"], "true");
+        assert_eq!(detail["actions"][0]["timeout"], 42);
+        assert!(detail["last_exit_code"].is_null(), "{detail}");
+        assert!(detail["last_exit_signal"].is_null(), "{detail}");
+        assert!(detail["last_exit_duration_secs"].is_null(), "{detail}");
+        assert!(detail["last_exit_error"].is_null(), "{detail}");
+
+        let (status, body) = get(app.clone(), "/api/overview").await;
+        assert_eq!(status, StatusCode::OK);
+        let overview: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(overview["programs"][0]["actions"], detail["actions"]);
+        assert_eq!(
+            overview["programs"][0]["last_exit_code"],
+            detail["last_exit_code"]
+        );
+
+        let (status, body) = get(app, "/api/programs").await;
+        assert_eq!(status, StatusCode::OK);
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["programs"][0]["actions"], detail["actions"]);
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.2: unknown program and undeclared action are 404 with a reason.
+    #[tokio::test]
+    async fn api_custom_action_unknown_program_or_action_is_404() {
+        let (sup, dir) = sup_with_action("404", "true", 10, false);
+        let app = build_router(sup.clone(), test_stop(), "");
+        let (status, body, _) = call(
+            app.clone(),
+            "POST",
+            "/api/programs/ghost/actions/poke",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            String::from_utf8_lossy(&body).contains("unknown program"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, body, _) =
+            call(app, "POST", "/api/programs/act/actions/nope", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            String::from_utf8_lossy(&body).contains("declares no action"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.2: an overlapping second request gets 409 and the action runs once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_custom_action_already_running_is_409_and_runs_once() {
+        let marker = tmp_marker("409");
+        let command = format!("echo run >> '{}'; sleep 1", marker.display());
+        let (sup, dir) = sup_with_action("409", &command, 10, false);
+        let app = build_router(sup.clone(), test_stop(), "");
+
+        let first = tokio::spawn({
+            let app = app.clone();
+            async move { call(app, "POST", "/api/programs/act/actions/poke", None, None).await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first action never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (status, body, _) =
+            call(app, "POST", "/api/programs/act/actions/poke", None, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            String::from_utf8_lossy(&body).contains("already running"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (status, body, _) = first.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let runs = std::fs::read_to_string(&marker).unwrap().lines().count();
+        assert_eq!(runs, 1, "the refused trigger must not execute the action");
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// 2.2: without a session the endpoint is 401 and the action never runs;
+    /// with the exchanged cookie it runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_custom_action_requires_a_session_and_does_not_execute() {
+        let marker = tmp_marker("auth");
+        let command = format!("touch '{}'", marker.display());
+        let (sup, dir) = sup_with_action("auth", &command, 10, false);
+        let app = build_router(sup.clone(), test_stop(), "s3cr3t");
+
+        let (status, _, _) = call(
+            app.clone(),
+            "POST",
+            "/api/programs/act/actions/poke",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            !marker.exists(),
+            "an unauthenticated trigger must not execute"
+        );
+
+        let (status, body, set_cookie) = call(
+            app.clone(),
+            "POST",
+            "/api/auth",
+            None,
+            Some(r#"{"token":"s3cr3t"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+        let (status, body, _) = call(
+            app,
+            "POST",
+            "/api/programs/act/actions/poke",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(marker.exists(), "the authenticated trigger executes");
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// 2.3: the two-segment lifecycle route and the three-segment action
+    /// route each keep their own handler and error text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builtin_and_custom_action_routes_keep_their_own_handlers() {
+        let (sup, dir) = sup_with_action("route", "true", 10, true);
+        let app = build_router(sup.clone(), test_stop(), "");
+
+        let (status, body, _) =
+            call(app.clone(), "POST", "/api/programs/act/stop", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["result"].as_str().unwrap().contains("stop"), "{v}");
+
+        let (status, body, _) =
+            call(app.clone(), "POST", "/api/programs/act/poke", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            String::from_utf8_lossy(&body).contains("unknown action"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (status, body, _) = call(
+            app.clone(),
+            "POST",
+            "/api/programs/act/actions/start",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            String::from_utf8_lossy(&body).contains("declares no action"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (status, body, _) =
+            call(app, "POST", "/api/programs/act/actions/poke", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1.4: an `actions`-only difference still pushes that program.
+    #[test]
+    fn status_delta_reports_action_list_changes() {
+        let a = ProgramInfo {
+            app: "app".into(),
+            app_name: None,
+            standalone: false,
+            name: "a".into(),
+            state: "running".into(),
+            pid: Some(1),
+            unhealthy: false,
+            uptime_secs: 1.0,
+            total_exits: 0,
+            restart_backoff: 1.0,
+            last_exit: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_exit_duration_secs: None,
+            last_exit_error: None,
+            actions: Vec::new(),
+            fatal_reason: None,
+            wait_reason: None,
+            cpu_percent: None,
+            mem_bytes: None,
+            log_rate: crate::metrics::LogRates::default(),
+            command: String::new(),
+            args: Vec::new(),
+            work_dir: String::new(),
+            config_path: None,
+            description: None,
+            health_confirmed: true,
+        };
+        let mut b = a.clone();
+        b.actions.push(crate::server::ProgramActionInfo {
+            name: "rebuild".into(),
+            command: "cargo build".into(),
+            timeout: 120,
+        });
+        let delta = status_delta(std::slice::from_ref(&a), std::slice::from_ref(&b));
+        assert_eq!(delta, vec![b]);
     }
 }
 

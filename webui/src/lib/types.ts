@@ -52,6 +52,18 @@ export interface DaemonInfo {
   config_source: string
 }
 
+/**
+ * One declared custom action as it appears in the projection (control-plane
+ * spec: 程序投影的动作清单). `command` is the template exactly as declared —
+ * variables are substituted only at spawn time — and `timeout` is the
+ * effective timeout in seconds.
+ */
+export interface ProgramActionInfo {
+  name: string
+  command: string
+  timeout: number
+}
+
 export interface ProgramInfo {
   /** Owning app name; empty for a standalone program (never forged). */
   app: string
@@ -75,6 +87,21 @@ export interface ProgramInfo {
   total_exits: number
   restart_backoff: number
   last_exit: string | null
+  /**
+   * Structured last-exit information (control-plane spec: 退出信息结构化).
+   * Exactly one of `last_exit_code` / `last_exit_signal` is non-null after an
+   * observed exit; all three are null before the first one and after a run
+   * attempt that produced no child (`last_exit_error` is set instead).
+   * Additive fields: older payloads may omit them entirely.
+   */
+  last_exit_code?: number | null
+  last_exit_signal?: number | null
+  /** Duration of the last observed run in seconds. */
+  last_exit_duration_secs?: number | null
+  /** Daemon-authored failure reason when the last attempt produced no child. */
+  last_exit_error?: string | null
+  /** Declared custom actions, sorted by name (empty/absent when none). */
+  actions?: ProgramActionInfo[]
   fatal_reason: string | null
   wait_reason: string | null
   cpu_percent: number | null

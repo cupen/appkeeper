@@ -10,13 +10,14 @@ import './action-menu.js'
 import {
   AkActionMenu,
   actionsFor,
+  hasMenuActions,
   type ProgramAction,
   type ProgramActionResultDetail,
 } from './action-menu.js'
-import type { ConsoleStore } from '../lib/store.js'
+import type { ActionOutcome, ConsoleStore } from '../lib/store.js'
 import type { ProgramInfo } from '../lib/types.js'
 
-function program(name: string, state = 'running'): ProgramInfo {
+function program(name: string, state = 'running', overrides: Partial<ProgramInfo> = {}): ProgramInfo {
   return {
     app: 'demo',
     name,
@@ -38,6 +39,7 @@ function program(name: string, state = 'running'): ProgramInfo {
     command: 'sleep 300',
     args: [],
     work_dir: '',
+    ...overrides,
   }
 }
 
@@ -60,6 +62,25 @@ function stubStore(): { store: ConsoleStore; action: ReturnType<typeof vi.fn>; g
   return { store: { programAction: action } as unknown as ConsoleStore, action, gate }
 }
 
+/** Store stub for the custom-action paths (`runAction` gate + spy). */
+function customStore(): {
+  store: ConsoleStore
+  runAction: ReturnType<typeof vi.fn>
+  gate: { resolve: (o: ActionOutcome | null) => void; reject: (e: Error) => void }
+} {
+  let resolve!: (o: ActionOutcome | null) => void
+  let reject!: (e: Error) => void
+  const gate = { resolve: (o: ActionOutcome | null) => resolve(o), reject: (e: Error) => reject(e) }
+  const runAction = vi.fn().mockImplementation(
+    () =>
+      new Promise<ActionOutcome | null>((res, rej) => {
+        resolve = res
+        reject = rej
+      }),
+  )
+  return { store: { runAction } as unknown as ConsoleStore, runAction, gate }
+}
+
 describe('actionsFor (menu items match the program state)', () => {
   it('running/starting → stop + restart, stopping → nothing, else → start', () => {
     expect(actionsFor('running')).toEqual<ProgramAction[]>(['stop', 'restart'])
@@ -69,6 +90,12 @@ describe('actionsFor (menu items match the program state)', () => {
     expect(actionsFor('exited')).toEqual<ProgramAction[]>(['start'])
     expect(actionsFor('backoff')).toEqual<ProgramAction[]>(['start'])
     expect(actionsFor('fatal')).toEqual<ProgramAction[]>(['start'])
+  })
+
+  it('keeps a menu for a stopping program that declares custom actions', () => {
+    const actions = [{ name: 'rebuild', command: 'make', timeout: 5 }]
+    expect(hasMenuActions(program('plain', 'stopping'))).toBe(false)
+    expect(hasMenuActions(program('with-actions', 'stopping', { actions }))).toBe(true)
   })
 })
 
@@ -311,5 +338,131 @@ describe('ak-action-menu', () => {
     now.mockReturnValue(5200)
     expect(el.wasRecentlyClosed(150)).toBe(false)
     now.mockRestore()
+  })
+
+  // -- refine-webui-visual-actions 4.1/4.2/4.3: custom actions --------------
+
+  const rebuild = { name: 'rebuild', command: 'make -j4', timeout: 120 }
+  const migrate = { name: 'migrate', command: 'db migrate', timeout: 30 }
+
+  it('lists declared custom actions below the built-ins, in projection order, neutral', async () => {
+    const { store } = customStore()
+    el.store = store
+    open(program('web', 'running', { actions: [migrate, rebuild] }))
+    await el.updateComplete
+
+    // Built-in verbs first, then the declared actions in projection order.
+    expect(items().map((b) => b.dataset.kind)).toEqual(['stop', 'restart', 'action', 'action'])
+    const custom = items().slice(2)
+    expect(custom.map((b) => b.dataset.action)).toEqual(['migrate', 'rebuild'])
+    expect(custom[0]!.getAttribute('aria-label')).toContain('migrate')
+    expect(custom[0]!.getAttribute('title')).toContain('db migrate')
+    // A separator marks the boundary; custom items stay neutral.
+    expect(el.shadowRoot!.querySelector('.menu-sep')?.getAttribute('role')).toBe('separator')
+    const cssText = (AkActionMenu.styles as unknown as { cssText: string }).cssText
+    expect(cssText).toMatch(
+      /\.menu-item\[data-kind='action'\]\s*\{[^}]*color:\s*var\(--ak-text\)/,
+    )
+  })
+
+  it('offers custom actions in the stopping phase (no lifecycle verbs)', async () => {
+    const { store } = customStore()
+    el.store = store
+    open(program('web', 'stopping', { actions: [migrate, rebuild] }))
+    await el.updateComplete
+    expect(items().map((b) => b.dataset.kind)).toEqual(['action', 'action'])
+    // No built-in verbs → no separator to draw.
+    expect(el.shadowRoot!.querySelector('.menu-sep')).toBeNull()
+  })
+
+  it('keeps the projection order even when it differs from localeCompare', async () => {
+    const { store } = customStore()
+    el.store = store
+    // BTreeMap byte order puts uppercase ASCII before lowercase; re-sorting
+    // in the browser would flip these (localeCompare).
+    open(
+      program('web', 'stopping', {
+        actions: [
+          { name: 'Zeta', command: 'z', timeout: 5 },
+          { name: 'alpha', command: 'a', timeout: 5 },
+        ],
+      }),
+    )
+    await el.updateComplete
+    expect(items().map((b) => b.dataset.action)).toEqual(['Zeta', 'alpha'])
+  })
+
+  it('confirms a custom action before requesting and shows its command', async () => {
+    const { store, runAction } = customStore()
+    el.store = store
+    open(program('web', 'running', { actions: [rebuild] }))
+    await el.updateComplete
+    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    await el.updateComplete
+
+    expect(runAction).not.toHaveBeenCalled()
+    const confirm = confirmButton()!
+    expect(confirm.dataset.kind).toBe('action')
+    const text = el.shadowRoot!.querySelector('.confirm')!.textContent!
+    expect(text).toContain('web.rebuild')
+    expect(text).toContain('make -j4')
+  })
+
+  it('runs the action exactly once on confirm and shows busy while it runs', async () => {
+    const { store, runAction, gate } = customStore()
+    el.store = store
+    open(program('web', 'running', { actions: [rebuild] }))
+    await el.updateComplete
+    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    await el.updateComplete
+    confirmButton()!.click()
+    await el.updateComplete
+
+    expect(runAction).toHaveBeenCalledTimes(1)
+    expect(runAction).toHaveBeenCalledWith('web', 'rebuild')
+    // Busy: every item is disabled and the triggering one reads 执行中….
+    expect(items().every((b) => b.disabled)).toBe(true)
+    expect(
+      el.shadowRoot!.querySelector('.menu-item[data-action="rebuild"]')!.textContent,
+    ).toContain('执行中…')
+    // A second trigger while busy sends nothing.
+    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    await el.updateComplete
+    expect(runAction).toHaveBeenCalledTimes(1)
+
+    gate.resolve(null)
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+    expect(el.isOpen).toBe(false)
+  })
+
+  it('cancelling a custom action sends nothing and returns to the item list', async () => {
+    const { store, runAction } = customStore()
+    el.store = store
+    open(program('web', 'running', { actions: [rebuild] }))
+    await el.updateComplete
+    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    await el.updateComplete
+    el.shadowRoot!.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    await el.updateComplete
+
+    expect(runAction).not.toHaveBeenCalled()
+    expect(items().map((b) => b.dataset.kind)).toEqual(['stop', 'restart', 'action'])
+    // Esc closes the still-open menu without executing.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await el.updateComplete
+    expect(el.isOpen).toBe(false)
+    expect(runAction).not.toHaveBeenCalled()
+  })
+
+  it('openForAction anchors directly on the confirm step (detail-page entry)', async () => {
+    const { store, runAction } = customStore()
+    el.store = store
+    el.openForAction(program('web', 'running', { actions: [rebuild] }), 'rebuild', 10, 10)
+    await el.updateComplete
+    const confirm = confirmButton()!
+    expect(confirm.dataset.kind).toBe('action')
+    expect(el.shadowRoot!.querySelector('.confirm')!.textContent).toContain('make -j4')
+    expect(runAction).not.toHaveBeenCalled()
   })
 })

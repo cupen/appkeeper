@@ -100,9 +100,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
 #[cfg(target_os = "linux")]
 use anyhow::anyhow;
+use anyhow::{Context, Result, bail};
 
 pub(crate) struct Args {
     pub keep: bool,
@@ -5081,11 +5081,7 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     // spec: 显示名与描述旗标在 compose up 被拒绝). Both positions are checked.
     step("CU0b. `compose up` refuses `--name` / `--desc` before the subcommand and after it");
     for (flag, value) in [("--name", "商城前台"), ("--desc", "面向顾客")] {
-        let (ok, code, combined) = cli_try(
-            bin,
-            ws,
-            &["compose", flag, value, "up", &proj_s],
-        )?;
+        let (ok, code, combined) = cli_try(bin, ws, &["compose", flag, value, "up", &proj_s])?;
         expect(
             !ok && code == 2,
             &format!("`compose {flag} X up` is a usage error (exit 2), got {code}: {combined:?}"),
@@ -5094,11 +5090,7 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
             combined.contains(flag) && combined.contains("[app]"),
             &format!("the refusal names {flag} and the declaration `[app]` table: {combined:?}"),
         )?;
-        let (ok, code, combined) = cli_try(
-            bin,
-            ws,
-            &["compose", "up", &proj_s, flag, value],
-        )?;
+        let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &proj_s, flag, value])?;
         expect(
             !ok && code == 2,
             &format!("`compose up {flag} X` is a usage error (exit 2), got {code}: {combined:?}"),
@@ -9241,20 +9233,37 @@ fn tcp_control_scenarios(bin: &Path, ws: &TcpWs, root: &Path) -> Result<()> {
 /// config is rewritten (metadata only — no pending, no restart) before the
 /// script runs and restored afterwards.
 fn browser_pass(bin: &Path, ws: &Workspace) -> Result<()> {
-    step("F. browser: badge appears, app-scoped apply works, result renders");
+    step("F. browser: badge appears, app-scoped apply works, result renders, custom actions run");
     let alpha = ws.root.join("app-alpha/appkeeper.toml");
     let original = std::fs::read_to_string(&alpha)?;
-    // Metadata-only injection: the script starts from "no pending", so the
-    // `[program.*]` definitions on disk must stay byte-identical to what the
-    // daemon already loaded (only `[app] name` / `desc` are added).
-    let injected = inject_app_identity(
-        &original,
-        "商城前台",
-        "面向顾客的 Web 前端\n第二行说明",
+    // Custom-action fixtures (refine-webui-visual-actions 6.1): a declared
+    // action that writes a workspace file and exits 3, so the browser can
+    // prove the failure card shows the exit code AND the command really ran.
+    let action_out = ws.root.join("action-e2e-out.txt");
+    let _ = std::fs::remove_file(&action_out);
+    let action_out_js = action_out.display().to_string().replace('\\', "/");
+    let fail_command = if cfg!(windows) {
+        format!("echo custom-fail & echo custom-fail>\"{action_out_js}\" & exit /b 3")
+    } else {
+        format!("echo custom-fail; echo custom-fail > \"{action_out_js}\"; exit 3")
+    };
+    let toml_string = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    // Metadata + two declared actions. Reloading before the browser starts
+    // keeps pending empty (the script asserts "no pending" on entry).
+    let injected = format!(
+        "{}\n[program.web.action.e2e_fail]\ncommand = {}\ntimeout = 10\n\n\
+         [program.web.action.e2e_ok]\ncommand = {}\ntimeout = 10\n",
+        inject_app_identity(&original, "商城前台", "面向顾客的 Web 前端\n第二行说明"),
+        toml_string(&fail_command),
+        toml_string("echo custom-ok"),
     );
     std::fs::write(&alpha, injected)?;
     let run_pass = (|| -> Result<()> {
+        // Declaring actions changes the program definition (not metadata),
+        // so the reload publishes a pending program change; apply it so the
+        // browser sees `actions` in the projection and starts from no pending.
         cli(bin, ws, &["config", "--reload"])?;
+        cli(bin, ws, &["apply"])?;
         wait_projected_app_name(ws, "web", "商城前台")?;
         wait_pending_empty(ws)?;
         // add-webui-launch-command 7.2: enter through the same URL `ak webui`
@@ -9268,10 +9277,11 @@ fn browser_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         run_playwright_script(
             ws,
             "e2e-browser.mjs",
-            browser_script(ws, &launch, &token_literal),
+            browser_script(ws, &launch, &token_literal, &action_out_js),
         )
     })();
     std::fs::write(&alpha, &original)?;
+    let _ = std::fs::remove_file(&action_out);
     let _ = cli(bin, ws, &["config", "--reload"]);
     run_pass
 }
@@ -9335,7 +9345,12 @@ fn repo_root() -> PathBuf {
 
 /// The browser script asserts the webui-ui spec scenarios. Node-side asserts
 /// print `ok:` lines; failures throw and exit non-zero.
-fn browser_script(ws: &Workspace, launch_url: &str, token_literal: &str) -> String {
+fn browser_script(
+    ws: &Workspace,
+    launch_url: &str,
+    token_literal: &str,
+    action_out_js: &str,
+) -> String {
     // app-id-name-desc ⑩: the metadata browser_pass installs on alpha.
     let alpha_name = "商城前台";
     let alpha_desc_first = "面向顾客的 Web 前端";
@@ -9351,6 +9366,8 @@ const LAUNCH_URL = '{launch_url}';
 const TOKEN = {token_literal};
 const URL = 'http://127.0.0.1:{webui}/';
 const ALPHA_CFG = '{alpha}';
+// The file the failing custom action writes (refine-webui-visual-actions 6.1).
+const ACTION_OUT = '{action_out}';
 const ALPHA_NAME = '{alpha_name}';
 const ALPHA_DESC_FIRST = '{alpha_desc_first}';
 const ok = (m) => console.log('    ok: ' + m);
@@ -9884,7 +9901,12 @@ try {{
     return null;
   }});
   if (!row) throw new Error('dashboard has no running row with an action trigger');
-  if (row.opacity !== '0') throw new Error('row actions must be hidden at rest, opacity ' + row.opacity);
+  // refine-webui-visual-actions 4.5: the ⋯ trigger is resident but weakened at
+  // rest (no longer zero opacity), strengthening on hover/focus.
+  const restOpacity = Number.parseFloat(row.opacity);
+  if (!(restOpacity > 0 && restOpacity < 1)) {{
+    throw new Error('row actions must stay visible but weakened at rest, opacity ' + row.opacity);
+  }}
   await page.mouse.move(row.x, row.y);
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
@@ -9915,6 +9937,8 @@ try {{
   ok('hover reveals the ⋯ trigger without shifting other columns');
 
   // Focus (keyboard path) reveals the same trigger after the pointer leaves.
+  // Leaving the row returns the resident ⋯ to its weakened rest opacity
+  // (never zero, per 4.5).
   await page.mouse.move(1, 1);
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
@@ -9922,7 +9946,7 @@ try {{
     for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
       for (const tr of table.shadowRoot?.querySelectorAll('tbody tr[data-program]') ?? []) {{
         const ops = tr.querySelector('td.ops .row-actions');
-        if (ops && getComputedStyle(ops).opacity !== '0') return false;
+        if (ops && Number.parseFloat(getComputedStyle(ops).opacity) >= 1) return false;
       }}
     }}
     return true;
@@ -10195,7 +10219,364 @@ try {{
         ')',
     );
   }}
+
+  // 5.5: at 820px the overview bar folds into two rows; every metric value
+  // stays whole (no ellipsis, no clip) and the refresh control stays visible
+  // (webui-visual-system: 顶栏指标完整显示).
+  const bar820 = await page.evaluate(() => {{
+    const bar = document
+      .querySelector('ak-app')
+      ?.shadowRoot?.querySelector('ak-overview-bar')
+      ?.shadowRoot?.querySelector('.bar');
+    const item = (cls) => {{
+      const el = bar?.querySelector('.item.' + cls);
+      const v = el?.querySelector('.v');
+      return el && v
+        ? {{
+            top: el.getBoundingClientRect().top,
+            scroll: el.scrollWidth,
+            client: el.clientWidth,
+            text: v.textContent.trim(),
+            overflow: getComputedStyle(v).textOverflow,
+            right: v.getBoundingClientRect().right,
+          }}
+        : null;
+    }};
+    const refresh = bar?.querySelector('.refresh select')?.getBoundingClientRect();
+    return {{
+      width: window.innerWidth,
+      barRight: bar?.getBoundingClientRect().right ?? null,
+      uptime: item('uptime'),
+      monitor: item('monitor'),
+      cpu: item('cpu'),
+      mem: item('mem'),
+      refreshRight: refresh?.right ?? null,
+    }};
+  }});
+  if (!bar820.uptime || !bar820.monitor || !bar820.cpu || !bar820.mem) {{
+    throw new Error('overview bar metric hooks missing at 820: ' + JSON.stringify(bar820));
+  }}
+  if (bar820.cpu.top <= bar820.uptime.top + 1) {{
+    throw new Error('the 820px overview bar must fold into two rows: ' + JSON.stringify(bar820));
+  }}
+  for (const key of ['uptime', 'monitor', 'cpu', 'mem']) {{
+    const m = bar820[key];
+    if (!m.text) throw new Error('bar metric ' + key + ' is blank at 820');
+    if (m.overflow === 'ellipsis' || m.scroll > m.client + 1) {{
+      throw new Error('bar metric ' + key + ' is truncated at 820: ' + JSON.stringify(m));
+    }}
+    if (bar820.barRight !== null && m.right > bar820.barRight + 1) {{
+      throw new Error('bar metric ' + key + ' escapes the bar at 820: ' + JSON.stringify(m));
+    }}
+  }}
+  if (
+    bar820.refreshRight === null ||
+    bar820.refreshRight > bar820.width + 1
+  ) {{
+    throw new Error('the refresh control leaves the viewport at 820: ' + JSON.stringify(bar820));
+  }}
+  ok('820px: overview bar folds to two rows, all metric values whole, refresh visible');
   await page.setViewportSize({{ width: 1440, height: 900 }});
+  // Let the resize settle before opening a floating menu: its resize handler
+  // closes an overlay that is open when a late resize event lands.
+  await new Promise((r) => setTimeout(r, 250));
+
+  // -- custom actions end to end (refine-webui-visual-actions 6.1) ----------
+  // The daemon sorts declared actions by name and the projection carries the
+  // command template + timeout (control-plane spec). Everything below runs
+  // through the real UI and the real /api endpoint, then opens the detail
+  // page for the success path (webui-ui: 自定义动作入口与结果反馈).
+  const actionProj = await page.evaluate(async () => {{
+    const res = await fetch('/api/overview');
+    if (!res.ok) throw new Error('/api/overview answered ' + res.status);
+    return res.json();
+  }});
+  const webEntry = actionProj.programs.find((p) => p.name === 'web' && p.app === 'alpha');
+  if (!webEntry) throw new Error('alpha web is missing from /api/overview');
+  const declared = webEntry.actions ?? [];
+  if (JSON.stringify(declared.map((a) => a.name)) !== JSON.stringify(['e2e_fail', 'e2e_ok'])) {{
+    throw new Error('projection must carry the actions sorted by name: ' + JSON.stringify(declared));
+  }}
+  if (!declared[0].command.includes('exit 3') || declared[0].timeout !== 10) {{
+    throw new Error('projection must carry the original command + timeout: ' + JSON.stringify(declared[0]));
+  }}
+  ok('projection: declared actions sorted by name with command and timeout');
+
+  let actionPosts = 0;
+  const countAction = (r) => {{
+    if (r.method() === 'POST' && r.url().includes('/actions/')) actionPosts++;
+  }};
+  page.on('request', countAction);
+
+  const openRowMenu = (appId, program) =>
+    page.evaluate(
+      ([a, p]) => {{
+        const app = document.querySelector('ak-app');
+        const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+        for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
+          for (const tr of table.shadowRoot?.querySelectorAll('tbody tr[data-program]') ?? []) {{
+            if (
+              tr.getAttribute('data-program') !== p ||
+              tr.getAttribute('data-app') !== a
+            ) {{
+              continue;
+            }}
+            tr.querySelector('td.ops .op-trigger')?.click();
+            return;
+          }}
+        }}
+        throw new Error('no row for ' + a + '/' + p);
+      }},
+      [appId, program],
+    );
+  const waitMenu = (selector) =>
+    page.waitForFunction(
+      (sel) => {{
+        const app = document.querySelector('ak-app');
+        const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+        for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
+          const menu = table.shadowRoot?.querySelector('ak-action-menu');
+          if (menu?.shadowRoot?.querySelector(sel)) return true;
+        }}
+        const view = app?.shadowRoot?.querySelector('ak-program-detail');
+        return !!view?.shadowRoot?.querySelector('ak-action-menu')?.shadowRoot?.querySelector(sel);
+      }},
+      selector,
+      {{ timeout: 10_000 }},
+    );
+
+  await openRowMenu('alpha', 'web');
+  await menuOpenWait();
+  const customMenu = await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+    for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
+      const menu = table.shadowRoot?.querySelector('ak-action-menu');
+      if (!menu?.shadowRoot?.querySelector('.overlay[role="menu"]')) continue;
+      return {{
+        items: [...menu.shadowRoot.querySelectorAll('.menu-item[data-kind]')].map((b) => ({{
+          kind: b.dataset.kind,
+          action: b.dataset.action ?? null,
+        }})),
+        sep: !!menu.shadowRoot.querySelector('.menu-sep'),
+      }};
+    }}
+    return null;
+  }});
+  if (!customMenu) throw new Error('the alpha web menu did not open');
+  // Built-ins follow the program's current state (running/starting → stop +
+  // restart, stopping → none, else start); the two declared actions always
+  // come last, in projection order, after a separator when any built-in exists.
+  const builtin =
+    webEntry.state === 'running' || webEntry.state === 'starting'
+      ? ['stop', 'restart']
+      : webEntry.state === 'stopping'
+        ? []
+        : ['start'];
+  const expectedItems = [
+    ...builtin.map((kind) => ({{ kind, action: null }})),
+    {{ kind: 'action', action: 'e2e_fail' }},
+    {{ kind: 'action', action: 'e2e_ok' }},
+  ];
+  if (JSON.stringify(customMenu.items) !== JSON.stringify(expectedItems)) {{
+    throw new Error('built-ins first, then the sorted custom actions: ' + JSON.stringify(customMenu.items));
+  }}
+  if ((builtin.length > 0) !== customMenu.sep) {{
+    throw new Error('a separator must divide built-ins from custom actions');
+  }}
+
+  // Select the failing action → inline confirm names it, shows the command,
+  // and nothing is sent before the confirm click.
+  await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+    for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
+      table.shadowRoot
+        ?.querySelector('ak-action-menu')
+        ?.shadowRoot?.querySelector('.menu-item[data-kind="action"][data-action="e2e_fail"]')
+        ?.click();
+    }}
+  }});
+  await waitMenu('.confirm-action[data-kind="action"]');
+  const confirmStep = await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+    for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
+      const menu = table.shadowRoot?.querySelector('ak-action-menu');
+      const confirm = menu?.shadowRoot?.querySelector('.confirm-action[data-kind="action"]');
+      if (!confirm) continue;
+      return {{
+        text: menu.shadowRoot.querySelector('.confirm-text')?.textContent?.trim() ?? '',
+        command: menu.shadowRoot.querySelector('.confirm-command')?.textContent?.trim() ?? '',
+      }};
+    }}
+    return null;
+  }});
+  if (!confirmStep) throw new Error('selecting a custom action must morph into the confirm step');
+  if (!confirmStep.text.includes('web.e2e_fail')) {{
+    throw new Error('the confirm step must name the program.action: ' + confirmStep.text);
+  }}
+  if (!confirmStep.command.includes('exit 3') || !confirmStep.command.includes('action-e2e-out.txt')) {{
+    throw new Error('the confirm step must show the exact command: ' + confirmStep.command);
+  }}
+  if (actionPosts !== 0) throw new Error('the action ran before confirmation: ' + actionPosts);
+  ok('custom action: inline confirm names web.e2e_fail and shows the command (nothing sent yet)');
+
+  await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const dash = app?.shadowRoot?.querySelector('ak-dashboard');
+    for (const table of dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? []) {{
+      table.shadowRoot
+        ?.querySelector('ak-action-menu')
+        ?.shadowRoot?.querySelector('.confirm-action[data-kind="action"]')
+        ?.click();
+    }}
+  }});
+  await page.waitForFunction(
+    () => {{
+      const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+      return !!panel?.shadowRoot?.querySelector('.card[data-status="failed"]');
+    }},
+    null,
+    {{ timeout: 20_000 }},
+  );
+  const failedCard = await page.evaluate(() => {{
+    const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+    const card = panel?.shadowRoot?.querySelector('.card[data-status="failed"]');
+    return {{
+      name: card?.querySelector('.name')?.textContent?.trim() ?? '',
+      status: card?.querySelector('.status')?.textContent?.trim() ?? '',
+      output: card?.querySelector('.output')?.textContent ?? '',
+      meta: card?.querySelector('.meta')?.textContent?.trim() ?? '',
+    }};
+  }});
+  if (failedCard.name !== 'web.e2e_fail') {{
+    throw new Error('the result card must name web.e2e_fail, got ' + failedCard.name);
+  }}
+  if (!failedCard.status.includes('失败') || !failedCard.status.includes('3')) {{
+    throw new Error('the failed card must carry the failure and exit code 3: ' + failedCard.status);
+  }}
+  if (!failedCard.output.includes('custom-fail')) {{
+    throw new Error('the failed card must show the captured output: ' + failedCard.output);
+  }}
+  if (!failedCard.meta.includes('耗时')) {{
+    throw new Error('the failed card must show the elapsed time: ' + failedCard.meta);
+  }}
+  const fsx = await import('node:fs');
+  const written = fsx.existsSync(ACTION_OUT) ? fsx.readFileSync(ACTION_OUT, 'utf8') : '';
+  if (!written.includes('custom-fail')) {{
+    throw new Error('the failing action must really run (no file written at ' + ACTION_OUT + ')');
+  }}
+  if (actionPosts !== 1) throw new Error('the action must run exactly once, saw ' + actionPosts);
+  ok('menu custom action: failed card shows 退出码 3, output tail renders, file was written');
+
+  // Detail page: the resident custom-action section, then the success path
+  // through the same confirmation overlay. The failed card must survive the
+  // route change (results panel is shell-level).
+  await menuGoneWait();
+  await page.evaluate(() => {{
+    history.pushState({{}}, '', '/app/alpha/program/web');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }});
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-program-detail');
+    return !!view?.shadowRoot?.querySelector('.actions .action-run');
+  }});
+  const detailActions = await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-program-detail');
+    const rows = [...(view?.shadowRoot?.querySelectorAll('.actions .action-run') ?? [])];
+    const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+    return {{
+      declared: rows.map((b) => {{
+        const name = b.querySelector('.action-name')?.textContent?.trim() ?? '';
+        return {{
+          name,
+          command: b.querySelector('.action-command')?.textContent?.trim() ?? '',
+          timeout: b.querySelector('.action-timeout')?.textContent?.trim() ?? '',
+          disabled: b.disabled,
+        }};
+      }}),
+      kept: !!panel?.shadowRoot?.querySelector('.card[data-status="failed"]'),
+      // webui-ui: the log viewer still takes the remaining height even with
+      // the action section above it.
+      viewer: view?.shadowRoot?.querySelector('ak-log-viewer')?.getBoundingClientRect() ?? null,
+      host: view?.shadowRoot?.host?.getBoundingClientRect() ?? null,
+    }};
+  }});
+  if (JSON.stringify(detailActions.declared.map((a) => a.name)) !== JSON.stringify(['e2e_fail', 'e2e_ok'])) {{
+    throw new Error('detail must list both actions in order: ' + JSON.stringify(detailActions.declared));
+  }}
+  for (const a of detailActions.declared) {{
+    if (!a.command) throw new Error('detail action ' + a.name + ' shows no command');
+    if (!a.timeout.includes('10s')) throw new Error('detail action ' + a.name + ' shows no timeout');
+  }}
+  if (!detailActions.kept) throw new Error('the result card must survive the route change');
+  if (!detailActions.viewer || !detailActions.host) {{
+    throw new Error('detail log-viewer geometry hooks missing');
+  }}
+  if (detailActions.viewer.height < 260) {{
+    throw new Error('the detail log viewer shrank behind the action section: ' + detailActions.viewer.height);
+  }}
+  if (detailActions.host.bottom - detailActions.viewer.bottom > 32) {{
+    throw new Error(
+      'the log viewer must still reach the bottom with the action section above it: ' +
+        JSON.stringify({{ hostBottom: detailActions.host.bottom, viewerBottom: detailActions.viewer.bottom }}),
+    );
+  }}
+  ok('detail: custom-action section lists name/command/timeout; prior result survives routing; logs still fill the rest');
+
+  await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-program-detail');
+    view?.shadowRoot
+      ?.querySelector('.actions .action-run[data-action="e2e_ok"]')
+      ?.click();
+  }});
+  await waitMenu('.confirm-action[data-kind="action"]');
+  if (actionPosts !== 1) throw new Error('the detail button must not send before confirmation');
+  await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-program-detail');
+    view?.shadowRoot
+      ?.querySelector('ak-action-menu')
+      ?.shadowRoot?.querySelector('.confirm-action[data-kind="action"]')
+      ?.click();
+  }});
+  await page.waitForFunction(
+    () => {{
+      const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+      return !!panel?.shadowRoot?.querySelector('.card[data-status="ok"]');
+    }},
+    null,
+    {{ timeout: 20_000 }},
+  );
+  const okCard = await page.evaluate(() => {{
+    const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+    const card = panel?.shadowRoot?.querySelector('.card[data-status="ok"]');
+    return {{
+      name: card?.querySelector('.name')?.textContent?.trim() ?? '',
+      status: card?.querySelector('.status')?.textContent?.trim() ?? '',
+      output: card?.querySelector('.output')?.textContent ?? '',
+    }};
+  }});
+  if (okCard.name !== 'web.e2e_ok' || okCard.status !== '成功') {{
+    throw new Error('the success card must read web.e2e_ok 成功: ' + JSON.stringify(okCard));
+  }}
+  if (!okCard.output.includes('custom-ok')) {{
+    throw new Error('the success card must show its output: ' + okCard.output);
+  }}
+  if (actionPosts !== 2) throw new Error('the detail action must run exactly once, saw ' + actionPosts);
+  ok('detail custom action: success card reads 成功 with its output');
+
+  // Closing dismisses the cards; the panel is shell-level, so clearing it
+  // keeps the later steps' geometry untouched.
+  await page.evaluate(() => {{
+    const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+    for (const b of panel?.shadowRoot?.querySelectorAll('.card .close') ?? []) b.click();
+  }});
+  await page.waitForFunction(() => {{
+    const panel = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-action-results');
+    return (panel?.shadowRoot?.querySelectorAll('.card')?.length ?? 0) === 0;
+  }});
+  page.removeListener('request', countAction);
 
   // Edit alpha's config on disk → badge with count 1.
   const fs = await import('node:fs');
@@ -10560,6 +10941,7 @@ try {{
 console.log('BROWSER PASS OK');
 "###,
         webui = ws.webui_port,
+        action_out = action_out_js,
         // Forward slashes: a raw Windows path would put `\x`-style escapes
         // into the JS string literal (node fs accepts `/` everywhere).
         alpha = ws
@@ -11076,9 +11458,7 @@ fn inject_app_identity(text: &str, display: &str, desc: &str) -> String {
         toml_string(display),
         toml_string(desc)
     );
-    let has_app = text
-        .lines()
-        .any(|l| is_app_header(l.trim()));
+    let has_app = text.lines().any(|l| is_app_header(l.trim()));
     let mut out = String::with_capacity(text.len() + keys.len() + 8);
     let mut in_app = false;
     let mut inserted = false;

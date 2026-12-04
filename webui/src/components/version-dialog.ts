@@ -157,15 +157,13 @@ export class AkVersionDialog extends LitElement {
     }
     h2 {
       margin: 0;
-      font-size: var(--ak-fs-lg, 1rem);
+      font-size: var(--ak-fs-lg, 16px);
       color: var(--ak-text-bright, #f3f5ff);
     }
     h3 {
       margin: 0 0 var(--ak-space-2, 8px);
-      font-size: var(--ak-fs-sm, 0.8rem);
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ak-text-faint, #9aa3b7);
+      font-size: var(--ak-fs-sm, 13px);
+      color: var(--ak-text-dim);
     }
     section + section {
       margin-top: var(--ak-space-4, 16px);
@@ -175,7 +173,7 @@ export class AkVersionDialog extends LitElement {
       grid-template-columns: max-content minmax(0, 1fr);
       gap: var(--ak-space-1, 4px) var(--ak-space-4, 16px);
       margin: 0;
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
     }
     dt {
       color: var(--ak-text-dim, #9aa3bd);
@@ -189,7 +187,7 @@ export class AkVersionDialog extends LitElement {
     }
     .offline {
       margin: 0;
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
       color: var(--ak-text-dim, #9aa3bd);
     }
     .close {

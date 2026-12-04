@@ -22,6 +22,7 @@ import { customElement, property, state } from 'lit/decorators.js'
 import { consoleStore, type ConsoleStore, type LogListener } from '../lib/store.js'
 import type { LogEntry, StreamId } from '../lib/types.js'
 import { LOG_STYLE_CHOICES, loadLogStyle, saveLogStyle, type LogStyle } from '../lib/prefs.js'
+import { scrollbarStyles } from '../styles/shared.js'
 
 const MAX_ENTRIES = 5000
 const MAX_RENDER_FPS_MS = 100
@@ -57,6 +58,8 @@ export class AkLogViewer extends LitElement {
   private scroller: HTMLElement | null = null
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       display: flex;
       flex-direction: column;
@@ -89,6 +92,10 @@ export class AkLogViewer extends LitElement {
       --log-err: #a63d40;
       --log-gap: #8a6d3b;
     }
+    /* One baseline for the whole toolbar: the tab group, the follow checkbox
+       and the palette select all take the single control height, so their
+       text sits on the same line (webui-visual-system: 控件同源 / 工具条控件
+       等高对齐). */
     .toolbar {
       display: flex;
       align-items: center;
@@ -101,12 +108,14 @@ export class AkLogViewer extends LitElement {
     }
     .tabs {
       display: inline-flex;
+      height: var(--ak-control-h);
+      box-sizing: border-box;
       border: 1px solid var(--ak-border);
       border-radius: var(--ak-radius-sm, 6px);
       overflow: hidden;
     }
     .tabs button {
-      height: calc(var(--ak-control-h) - var(--ak-space-2));
+      height: 100%;
       padding: 0 var(--ak-space-3);
       box-sizing: border-box;
       border: none;
@@ -114,6 +123,7 @@ export class AkLogViewer extends LitElement {
       color: var(--ak-text-dim);
       font: inherit;
       font-size: var(--ak-fs-sm);
+      line-height: 1;
       cursor: pointer;
     }
     .tabs button[aria-pressed='true'] {
@@ -124,14 +134,46 @@ export class AkLogViewer extends LitElement {
     .follow {
       display: inline-flex;
       align-items: center;
-      gap: var(--ak-space-1);
+      gap: var(--ak-space-2);
+      height: var(--ak-control-h);
       color: var(--ak-text-dim);
       cursor: pointer;
       user-select: none;
       font-size: var(--ak-fs-sm);
     }
+    /* Themed checkbox: the platform's default control is a different blue in
+       both themes, so it is replaced by an accent-coloured box drawn from the
+       same tokens as the rest of the kit (webui-visual-system: 控件同源). The
+       tick is an inline SVG so it stays crisp and needs no extra asset. */
     .follow input {
-      accent-color: var(--ak-accent-strong);
+      appearance: none;
+      -webkit-appearance: none;
+      flex: 0 0 auto;
+      margin: 0;
+      width: 16px;
+      height: 16px;
+      box-sizing: border-box;
+      border: 1px solid var(--ak-border-strong);
+      border-radius: 4px;
+      background: var(--ak-surface-2);
+      cursor: pointer;
+      display: inline-grid;
+      place-items: center;
+    }
+    .follow input:hover {
+      border-color: var(--ak-accent);
+    }
+    .follow input:checked {
+      border-color: var(--ak-accent-strong);
+      background-color: var(--ak-accent-strong);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 6.4 4.6 9 10 3.2' fill='none' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+      background-size: 12px 12px;
+      background-position: center;
+      background-repeat: no-repeat;
+    }
+    .follow input:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
     }
     /* Palette switch: the toolbar keeps the surface's own colours — only the
        log scroller below changes with the selected档. */
@@ -144,7 +186,7 @@ export class AkLogViewer extends LitElement {
       white-space: nowrap;
     }
     .palette select {
-      height: calc(var(--ak-control-h) - var(--ak-space-2));
+      height: var(--ak-control-h);
       padding: 0 var(--ak-space-1);
       box-sizing: border-box;
       background: var(--ak-surface-2);
@@ -159,8 +201,8 @@ export class AkLogViewer extends LitElement {
       flex: 1;
     }
     .meta {
-      color: var(--ak-text-faint);
-      font-size: var(--ak-fs-xs);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
@@ -170,7 +212,7 @@ export class AkLogViewer extends LitElement {
       min-height: 0;
       padding: var(--ak-space-2) var(--ak-space-3);
       font-family: var(--ak-font-mono, monospace);
-      font-size: 0.78rem;
+      font-size: var(--ak-fs-sm);
       line-height: 1.5;
     }
     .row {
@@ -187,13 +229,13 @@ export class AkLogViewer extends LitElement {
       display: flex;
       align-items: center;
       gap: 8px;
-      margin: 2px 0;
-      padding: 2px 8px;
+      margin: var(--ak-space-1) 0;
+      padding: 2px var(--ak-space-2);
       border-left: 3px solid var(--log-gap);
       background: color-mix(in srgb, var(--log-gap) 12%, transparent);
       color: var(--log-gap);
       font-family: var(--ak-font-sans, sans-serif);
-      font-size: 0.76rem;
+      font-size: var(--ak-fs-xs);
       font-weight: 600;
       user-select: none;
     }
