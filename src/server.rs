@@ -58,10 +58,6 @@ pub(crate) struct ProgramActionInfo {
 pub(crate) struct ProgramInfo {
     /// Owning app name; empty for a standalone program (never forged).
     pub app: String,
-    /// `[app] name` of the owning app (display only); `null` for a standalone
-    /// program or an app that declares no display name (design D6).
-    #[serde(default)]
-    pub app_name: Option<String>,
     pub name: String,
     /// True when the program comes from an `app_dir/adhoc/` record and is not
     /// part of an app (add-standalone-programs D7). Backward-compatible
@@ -112,9 +108,16 @@ pub(crate) struct ProgramInfo {
     pub config_path: Option<String>,
     /// `[app] description`, carried in the projection so the default `ak ps`
     /// view needs no local registry read (control-plane spec: 缺省 ps 只看
-    /// 控制面投影). Backward-compatible addition.
+    /// 控制面投影). Semantics unchanged: the owning record's `desc`; `null`
+    /// for a standalone program. Backward-compatible addition.
     #[serde(default)]
     pub description: Option<String>,
+    /// The program's own `desc` (`[program.<name>] desc`; an older standalone
+    /// record's `[app] desc` counts as declared). `null` when undeclared.
+    /// Display rule: the shown program description is `program_desc`, falling
+    /// back to `description` (unify-name-desc D3).
+    #[serde(default)]
+    pub program_desc: Option<String>,
     /// True once the program's health has been positively confirmed (D6):
     /// no-health programs confirm at spawn, checked ones on the first
     /// successful probe. Backward-compatible addition.
@@ -300,21 +303,20 @@ pub(crate) fn webui_console_url(listen: &str) -> String {
 /// Build the status projection of one program. `metrics` is the shared
 /// sampler table; passing `None` leaves metric fields empty (used by tests).
 /// `config_path` is the app's config file path (run-daemon-first D7),
-/// `app_name` the app's `[app] name` and `description` its `[app] desc`; all
-/// are looked up by the caller from the app records.
+/// `description` the record's `[app] desc` and `program_desc` the program's
+/// own `desc` (unify-name-desc D3); all are looked up by the caller.
 pub(crate) fn program_info(
     p: &crate::program::ManagedProgram,
     metrics: Option<&crate::metrics::MetricsTable>,
     config_path: Option<&str>,
-    app_name: Option<&str>,
     description: Option<&str>,
+    program_desc: Option<&str>,
 ) -> ProgramInfo {
     let m = metrics
         .and_then(|t| t.program(&p.def.name))
         .unwrap_or_default();
     ProgramInfo {
         app: p.def.app.clone().unwrap_or_default(),
-        app_name: app_name.map(String::from),
         standalone: p.def.is_standalone(),
         name: p.def.name.clone(),
         state: p.state().to_string(),
@@ -348,6 +350,7 @@ pub(crate) fn program_info(
         work_dir: p.def.work_dir.display().to_string(),
         config_path: config_path.map(String::from),
         description: description.map(String::from),
+        program_desc: program_desc.map(String::from),
         health_confirmed: p.health_confirmed(),
     }
 }
@@ -408,14 +411,16 @@ pub(crate) fn program_info_state(
         .apps
         .iter()
         .find(|a| p.def.owner() == Some(a.name.as_str()));
-    let app_name = record.and_then(|a| a.display_name.clone());
     let description = record.and_then(|a| a.desc.clone());
+    // The program's own `desc`; for a standalone record the resolver has
+    // already folded an older `[app] desc` into it (unify-name-desc D3).
+    let program_desc = p.def.desc.clone();
     program_info(
         p,
         metrics,
         config_path.as_deref(),
-        app_name.as_deref(),
         description.as_deref(),
+        program_desc.as_deref(),
     )
 }
 
@@ -2009,7 +2014,6 @@ mod tests {
     fn sample_doc() -> StatusDoc {
         let info = ProgramInfo {
             app: "app".into(),
-            app_name: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
@@ -2046,6 +2050,7 @@ mod tests {
             work_dir: String::new(),
             config_path: Some("/etc/appkeeper/app.d/a.toml".into()),
             description: None,
+            program_desc: None,
             health_confirmed: true,
         };
         StatusDoc {
@@ -2228,42 +2233,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// control-plane: the projection carries the app id, its `[app] name` and
-    /// its `[app] desc`, so `ps` can show them without reading the local
-    /// registry (the default view's only data source is the daemon).
+    /// control-plane 3.2: the projection carries `app` / `name` as identity,
+    /// the record `desc` as `description`, and the program's own `desc` as
+    /// `program_desc` — no `app_name` key at all.
     #[test]
-    fn projection_carries_the_app_identity_and_description() {
+    fn projection_carries_description_and_program_desc() {
         let dir = std::env::temp_dir().join(format!("ak-test-projdesc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::config::DaemonConfig::default();
         let sup = Supervisor::new(config, &dir).unwrap();
         let raw: AppRaw = toml::from_str(
-            "[app]\nname = \"Demo\"\ndesc = \"the demo app\"\n\n[program.p]\ncommand = 'true'\n",
+            "[app]\ndesc = \"the demo app\"\n\n\
+             [program.p]\ncommand = 'true'\ndesc = \"the program\"\n\n\
+             [program.q]\ncommand = 'true'\n",
         )
         .unwrap();
         let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
-        let display_name = app.display_name.clone();
         let desc = app.desc.clone();
-        let def = app.programs.into_iter().next().unwrap();
+        let programs = app.programs;
+        let p = programs.iter().find(|p| p.name == "p").unwrap().clone();
+        let q = programs.iter().find(|p| p.name == "q").unwrap().clone();
         {
             let mut st = sup.state.lock().unwrap();
             st.programs.insert(
-                def.name.clone(),
-                ManagedProgram::new(def.clone(), dir.clone(), 10),
+                p.name.clone(),
+                ManagedProgram::new(p.clone(), dir.clone(), 10),
+            );
+            st.programs.insert(
+                q.name.clone(),
+                ManagedProgram::new(q.clone(), dir.clone(), 10),
             );
             st.apps.push(crate::supervisor::AppRecord {
                 name: "demo".into(),
                 path: std::path::PathBuf::from("x.toml"),
-                display_name,
                 desc,
                 priority: 0,
             });
         }
         let doc = status_doc(&sup);
-        let info = doc.programs.iter().find(|p| p.name == def.name).unwrap();
-        assert_eq!(info.app, "demo");
-        assert_eq!(info.app_name.as_deref(), Some("Demo"));
-        assert_eq!(info.description.as_deref(), Some("the demo app"));
+        let info_p = doc.programs.iter().find(|i| i.name == "p").unwrap();
+        assert_eq!(info_p.app, "demo");
+        assert_eq!(info_p.description.as_deref(), Some("the demo app"));
+        assert_eq!(info_p.program_desc.as_deref(), Some("the program"));
+        let info_q = doc.programs.iter().find(|i| i.name == "q").unwrap();
+        assert_eq!(info_q.description.as_deref(), Some("the demo app"));
+        assert!(info_q.program_desc.is_none(), "undeclared program desc");
+        let json = serde_json::to_value(&doc).unwrap();
+        for p in json["programs"].as_array().unwrap() {
+            assert!(p.get("app_name").is_none(), "no app_name: {p}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2720,6 +2738,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 3.1: the `/v1/run` request key `description` (unchanged wire name) is
+    /// stored as the staged program's `desc` in `[program.<name>]` — the
+    /// record never carries an `[app]` table.
+    #[test]
+    fn run_endpoint_description_lands_in_program_desc() {
+        let (sup, dir, ep) = serve_harness("run-desc");
+        let (cmd, args) = sleep_cmd();
+        let resp = ep.post(
+            "/v1/run",
+            &serde_json::json!({
+                "name": "agent",
+                "command": cmd,
+                "args": args,
+                "description": "本机采集代理",
+                "register_only": true,
+                "restart": "no",
+            }),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let record = dir.join("app.d").join("adhoc").join("agent.toml");
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert!(!text.contains("[app]"), "no [app] table: {text}");
+        assert!(text.contains("desc = \"本机采集代理\""), "{text}");
+        let raw: AppRaw = toml::from_str(&text).unwrap();
+        let resolved = crate::config::resolve_standalone(&record, &raw, None).unwrap();
+        assert_eq!(
+            resolved.programs[0].desc.as_deref(),
+            Some("本机采集代理"),
+            "staged program desc"
+        );
+        // The projection surfaces it as `program_desc`.
+        let doc = status_doc(&sup);
+        let info = doc.programs.iter().find(|p| p.name == "agent").unwrap();
+        assert_eq!(info.program_desc.as_deref(), Some("本机采集代理"));
+        assert!(info.description.is_none(), "standalone has no record desc");
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 4.2/D4: without `--name` the endpoint registers the command stem; a
     /// taken stem advances to `<stem>-1` and the terminal frame says
     /// `auto_named: true` (both frames carry `standalone: true`).
@@ -2813,9 +2870,19 @@ mod tests {
                 record.display().to_string(),
                 "{route}: the adhoc record path: {p}"
             );
-            // The old `[app]` desc is metadata, not an app identity.
+            // The old `[app]` desc is the program's description, not an app
+            // identity.
             assert!(p["app"] != "legacy", "{route}: {p}");
-            assert!(p["app_name"].is_null(), "{route}: no display name: {p}");
+            assert!(p.get("app_name").is_none(), "{route}: no display name: {p}");
+            assert_eq!(
+                p["program_desc"].as_str(),
+                Some("old run"),
+                "{route}: the legacy [app] desc folds into program_desc: {p}"
+            );
+            assert!(
+                p["description"].is_null(),
+                "{route}: no owning record desc: {p}"
+            );
         }
         // The app namespace does not see it: a start fan-out is a 404.
         let fanout = ep.post("/v1/apps/legacy/start", &serde_json::json!({}));
@@ -4060,6 +4127,28 @@ mod tests {
         );
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
         assert!(resp.contains("reserved"), "{resp}");
+        // The declared `[app] name` must match the request's app name (3.5):
+        // the refusal names both values without the retired `id` wording.
+        let resp = ep.post(
+            "/v1/compose/up/preview",
+            &compose_body(
+                &dir,
+                "shop",
+                "[app]\nname = \"other\"\n\n[program.web]\ncommand = 'x'\n",
+                serde_json::json!({}),
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        assert!(
+            resp.contains("declares [app] name")
+                && resp.contains("other")
+                && resp.contains("shop"),
+            "the declared-name mismatch names both values: {resp}"
+        );
+        assert!(
+            !resp.contains("`id`"),
+            "the retired id wording is gone: {resp}"
+        );
         // A file path instead of content is refused by contract (the body
         // carries the declaration TEXT; a path would not round-trip over tcp).
         let resp = ep.post(

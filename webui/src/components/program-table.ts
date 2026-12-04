@@ -21,7 +21,6 @@
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, query, state } from 'lit/decorators.js'
 import { isStandalone, type ProgramInfo } from '../lib/types.js'
-import { appLabel, appTitle } from '../lib/app-label.js'
 import {
   formatBytes,
   formatPercent,
@@ -393,6 +392,13 @@ export class AkProgramTable extends LitElement {
     return `${p.restart_backoff}s 后重启`
   }
 
+  /** The APP cell's hover hint: the app name plus the program's fallback
+      description (`program_desc`, else the owning record's `description`). */
+  private appCellTitle(p: ProgramInfo): string {
+    const desc = p.program_desc ?? p.description
+    return desc ? `${p.app} — ${desc}` : p.app
+  }
+
   /** A standalone record has no app segment in its detail route. */
   private detailPath(p: ProgramInfo): string {
     if (isStandalone(p)) return `/program/${encodeURIComponent(p.name)}`
@@ -598,8 +604,8 @@ export class AkProgramTable extends LitElement {
                       </span>
                     </td>
                     ${this.showApp
-                      ? html`<td class="app-cell" title=${appTitle(p)}>
-                          ${isStandalone(p) ? '-' : appLabel(p)}
+                      ? html`<td class="app-cell" title=${this.appCellTitle(p)}>
+                          ${isStandalone(p) ? '-' : p.app}
                         </td>`
                       : nothing}
                     <td class="status">

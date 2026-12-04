@@ -21,8 +21,8 @@
   非 root 只能同 uid、所属组。
 - 内置默认 `restart = "no"`（`DEFAULT_RESTART`）；守护启动时 `no` 不拉起，
   补救路是 `ak start`。
-- 本变更建在 `app-id-name-desc` 之上：`[app]` 有 `id` / `name` / `desc` 三段，
-  `id` 与记录文件名的一致性在解析入口（`resolve_app`）里比对。
+- 本变更建在 `unify-name-desc` 之上：`[app]` 有 `name` / `desc` 两段，
+  `name` 与记录文件名的一致性在解析入口（`resolve_app`）里比对。
 - `compose up` 已有完整的声明发现、`-e` 占位符替换、相对路径渲染与命令解析
   规则；`ak dev` 复用同一套渲染，只是不落盘、不注册。
 
@@ -39,7 +39,7 @@
 
 **Non-Goals:**
 
-- 不做注册（`app_dir`）、撞名检测、`--force` 覆盖、`--id` / `--name` /
+- 不做注册（`app_dir`）、撞名检测、`--force` 覆盖、`--name` /
   `--desc` 重命名。
 - 不提供控制面 API、Web 控制台、`ps/log/pid/stop` 外部寻址。
 - 不执行自定义 action：声明里写了就忽略并提示一次。
@@ -165,7 +165,7 @@
   - 单程序透传与 ak 自己的 2（配置错误）撞码时靠 stderr 区分；`fatal` 恒为 1。
 - 前台模式不产生「守护进程不可达」，退出码 3 不使用。
 
-### D8 声明发现、渲染与 `id` 处理复用 `compose up`
+### D8 声明发现、渲染与 `name` 处理复用 `compose up`
 
 - `dir` 缺省 `.`；只在该目录找 `.appkeeper.toml`，不向上递归；`-f/--file`
   显式指定任意文件名。找不到时列出查找过的路径，退出 2。
@@ -175,10 +175,10 @@
 - 相对路径（`work_dir` 等）以声明文件所在目录为基准解析；`command` 单行按
   shell 词法拆分（不经 shell），首 token 为裸命令名时按提交方环境解析为绝对
   路径。与 `compose up` 的渲染结果一致，只是不写注册记录。
-- `[app] id`：`ak dev` 把声明的 `id`（有则用）否则目录名作为渲染入口的标识
-  参数。`app-id-name-desc` 把 `id` 与记录文件名的一致性比对放在解析入口里，
+- `[app] name`：`ak dev` 把声明的 `name`（有则用）否则目录名作为渲染入口的
+  名称参数。`unify-name-desc` 把 `name` 与记录文件名的一致性比对放在解析入口里，
   这样比对自然成立，不必给共享渲染路径加「跳过」开关；`ak dev` 自己也不拿
-  `id` 比对目录名——那是注册记录的规矩。`name` / `desc` 不参与运行。
+  `name` 比对目录名——那是注册记录的规矩。`desc` 不参与运行。
 - `depends_on` 只允许引用本次声明内的程序；引用未知程序按校验错误拒绝。
 
 ### D9 边界：零落盘、与 daemon 并存
@@ -198,7 +198,7 @@
 | 注册一个临时命令行（散装程序） | `ak run --` |
 | 守护进程自身 | `ak daemon start` |
 
-`ak dev` 拒绝 `--id` / `--name` / `--desc` / `--force` / `--json` / `--restart` 等
+`ak dev` 拒绝 `--name` / `--desc` / `--force` / `--json` / `--restart` 等
 内容与注册类旗标（clap 未知参数，退出 2）；声明文件是唯一内容事实源。
 
 ## Risks / Trade-offs
@@ -213,7 +213,7 @@
 - **透传退出码与 ak 自己的 2 撞码** → stderr 说明来源；`fatal` 恒为 1。
 - **多程序输出加前缀改变 TTY 语义**：子进程看不到 TTY，颜色/进度条可能退化
   → 接受：多程序以聚合输出为主。
-- **与 `app-id-name-desc` 的先后**：本变更须在其之后实施；顺序颠倒则 D8 的 `id`
+- **与 `unify-name-desc` 的先后**：本变更须在其之后实施；顺序颠倒则 D8 的 `name`
   处理失去前提 → tasks 以其为前置条件。
 - **Windows 进程树兜底**：沿用 Job Object（kill-on-close）；被 SIGKILL 强杀时
   Unix 侧无法兜底，与 daemon 的限制相同。

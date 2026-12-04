@@ -31,9 +31,9 @@ socket 普通用户够不着。为了在终端里跑一个 debug 二进制，这
   码结束；单程序声明透传程序的退出码；0 = 全部以期望码结束；130 = Ctrl+C / 信号
   停机。不引入守护不可达的 3。
 - **边界**：不提供控制面、Web 控制台、自定义 action，也不能被 `ak ps/log/stop`
-  寻址；`compose up` 的注册、撞名、`--force`、`--json` 语义完全不适用。`[app] id`
-  不与目录名比对（那是注册表的规矩），`name` / `desc` 不参与运行。`ak dev` 不接受
-  内容微调与注册类旗标，声明文件是唯一内容事实源。
+  寻址；`compose up` 的注册、撞名、`--force`、`--json` 语义完全不适用。`[app]`
+  的 `name` / `desc` 不参与运行；`name` 不与目录名比对（那是注册表的规矩）。`ak dev`
+  不接受内容微调与注册类旗标，声明文件是唯一内容事实源。
 
 ## Capabilities
 
@@ -62,5 +62,6 @@ socket 普通用户够不着。为了在终端里跑一个 debug 二进制，这
   信号优雅停机、退出码矩阵、root 拒绝、零落盘；`xtask e2e` 增加 `ak dev` 场景。
 - **文档**：README / AGENTS 的动词表补 `ak dev` 一行；不改变既有命令行为。
 - **兼容性**：纯新增动词，无配置字段变化、无迁移。
-- **规范依赖**：建在 `app-id-name-desc` 之上（`[app] id` / `name` / `desc` 三段），
-  须在该变更合入之后实施；`ak dev` 的旗标拒绝清单随之包含 `--id` / `--desc`。
+- **规范依赖**：建在 `unify-name-desc` 之上（`[app] name` / `desc` 两段，`id` 与
+  `description` 被拒），须在该变更合入之后实施；`ak dev` 的旗标拒绝清单随之包含
+  `--name` / `--desc`。

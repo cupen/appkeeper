@@ -17,7 +17,6 @@
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
 import { navigate } from '../router.js'
-import { appLabel, appSecondary, appTitle, type AppLabelled } from '../lib/app-label.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { stateLabel } from '../lib/format.js'
 import { scrollbarStyles } from '../styles/shared.js'
@@ -189,6 +188,8 @@ export class AkConsoleTree extends LitElement {
       app === null
         ? p.name === this.selectedProgram && this.selectedApp === ''
         : p.name === this.selectedProgram && app === this.selectedApp
+    const desc = p.program_desc ?? p.description
+    const hint = desc ? `${p.name} — ${stateLabel(p.state)} — ${desc}` : `${p.name} — ${stateLabel(p.state)}`
     return html`
       <a
         class="prog"
@@ -199,8 +200,8 @@ export class AkConsoleTree extends LitElement {
         data-active=${active}
         href=${href}
         @click=${(e: MouseEvent) => this.go(e, href)}
-        title=${`${p.name} — ${stateLabel(p.state)}`}
-        aria-label=${`${p.name} — ${stateLabel(p.state)}`}
+        title=${hint}
+        aria-label=${hint}
       >
         <span class="dot" aria-hidden="true"></span>
         <span class="name">${p.name}</span>
@@ -208,28 +209,27 @@ export class AkConsoleTree extends LitElement {
     `
   }
 
-  /** A tree app always has at least one program in practice; fall back to the
-      bare id if not, so the label helpers still have an input. */
-  private appMeta(app: TreeApp): AppLabelled {
-    return app.programs[0] ?? { app: app.name, app_name: null, description: null }
+  /** A tree app's own description (the owning record's `desc`), if any row
+      carries one; shown as the hover/accessible hint. */
+  private appDesc(app: TreeApp): string | null {
+    return app.programs.find((p) => p.description)?.description ?? null
   }
 
   private renderApp(app: TreeApp) {
-    const meta = this.appMeta(app)
-    const secondary = appSecondary(meta)
+    const desc = this.appDesc(app)
+    const title = desc ? `${app.name} — ${desc}` : app.name
     return html`
       <section class="app" data-app=${app.name}>
         <a
           class="app-link"
           href=${`/app/${encodeURIComponent(app.name)}`}
           data-active=${app.name === this.selectedApp}
-          aria-label=${`${appTitle(meta)}，${app.programs.length} 个程序`}
-          title=${appTitle(meta)}
+          aria-label=${`${title}，${app.programs.length} 个程序`}
+          title=${title}
           @click=${(e: MouseEvent) => this.go(e, `/app/${encodeURIComponent(app.name)}`)}
         >
           <span aria-hidden="true">▤</span>
-          <span class="name">${appLabel(meta)}</span>
-          ${secondary ? html`<span class="id">${secondary}</span>` : nothing}
+          <span class="name">${app.name}</span>
           <span class="count">${app.programs.length}</span>
         </a>
         ${app.programs.length > 0

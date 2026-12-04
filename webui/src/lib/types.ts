@@ -65,15 +65,16 @@ export interface ProgramActionInfo {
 }
 
 export interface ProgramInfo {
-  /** Owning app name; empty for a standalone program (never forged). */
+  /** Owning app name (identity); empty for a standalone program (never forged). */
   app: string
-  /**
-   * Display name of the owning app (`[app] name`); `null` when undeclared or
-   * for a standalone program. Display only — addressing always uses `app`.
-   */
-  app_name?: string | null
   /** `[app] desc` of the owning app (may span lines); display only. */
   description?: string | null
+  /**
+   * The program's own description (`[program.<name>] desc`; an older standalone
+   * record's `[app] desc` counts as declared). Display rule: show this, falling
+   * back to `description` (unify-name-desc D3).
+   */
+  program_desc?: string | null
   name: string
   /**
    * True for an `app_dir/adhoc/` run product, which belongs to no app

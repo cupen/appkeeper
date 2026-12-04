@@ -741,25 +741,25 @@ impl ApplyScope {
 /// (apply-workflow spec).
 pub const ALL_KEYWORD: &str = "all";
 
-/// Validate a run `--id` as a **program name** (add-standalone-programs D1):
+/// Validate a run `--name` as a **program name** (add-standalone-programs D1):
 /// identifier charset, non-empty, and not the reserved `all` keyword. `/` is
 /// rejected by the charset — the run name is never a target expression. The
 /// daemon applies this to both explicit and derived names; the CLI calls it
 /// before sending the spec so a syntax error exits 2 without a round trip.
 pub fn validate_standalone_name(name: &str) -> std::result::Result<(), String> {
     if name.is_empty() {
-        return Err("a program name must not be empty; pass --id <program>".into());
+        return Err("a program name must not be empty; pass --name <program>".into());
     }
     if !config::is_valid_name(name) {
         return Err(format!(
-            "program name {name:?} is invalid: {}; pass --id <program>",
+            "program name {name:?} is invalid: {}; pass --name <program>",
             config::NAME_RULE
         ));
     }
     if name == ALL_KEYWORD {
         return Err(format!(
             "program name {name:?} is reserved: `all` is the full-scope keyword; \
-             pass another --id"
+             pass another --name"
         ));
     }
     Ok(())
@@ -865,12 +865,10 @@ pub fn resolve_apply_scope(
 
 #[derive(Clone)]
 pub struct AppRecord {
-    /// App id (addressing always uses it).
+    /// The app name (addressing always uses it).
     pub name: String,
     #[allow(dead_code)]
     pub path: PathBuf,
-    /// `[app] name`: display label only, never used for addressing.
-    pub display_name: Option<String>,
     /// `[app] desc` (configuration spec). Carried in the runtime record so the
     /// projection can serve `ps` without the client reading the local registry
     /// (control-plane spec: 缺省 ps 只看控制面投影).
@@ -1329,7 +1327,6 @@ impl Supervisor {
                             records.push(AppRecord {
                                 name: a.name.clone(),
                                 path: a.path.clone(),
-                                display_name: a.display_name.clone(),
                                 desc: a.desc.clone(),
                                 priority: a.priority,
                             });
@@ -1997,7 +1994,6 @@ impl Supervisor {
                         new_records.push(AppRecord {
                             name: a.name.clone(),
                             path: a.path.clone(),
-                            display_name: a.display_name.clone(),
                             desc: a.desc.clone(),
                             priority: a.priority,
                         });
@@ -2018,7 +2014,6 @@ impl Supervisor {
                         new_records.push(AppRecord {
                             name: a.name.clone(),
                             path: a.path.clone(),
-                            display_name: a.display_name.clone(),
                             desc: a.desc.clone(),
                             priority: a.priority,
                         });
@@ -2144,8 +2139,19 @@ impl Supervisor {
             // membership and program definitions still change only via apply.
             for rec in &new_records {
                 if let Some(live) = st.apps.iter_mut().find(|a| a.name == rec.name) {
-                    live.display_name = rec.display_name.clone();
                     live.desc = rec.desc.clone();
+                }
+            }
+            // Program-level `desc` is metadata too (unify-name-desc D4): a
+            // hash-unchanged program whose `desc` changed is refreshed in
+            // place — no pending, no restart, pid unchanged.
+            for app in &resolved {
+                for def in &app.programs {
+                    if let Some(live) = st.programs.get_mut(&def.name)
+                        && live.def.hash == def.hash
+                    {
+                        live.def.desc = def.desc.clone();
+                    }
                 }
             }
             st.file_stamps = stamps;
@@ -2172,7 +2178,6 @@ impl Supervisor {
             records.push(AppRecord {
                 name: s.resolved.name.clone(),
                 path: s.resolved.path.clone(),
-                display_name: s.resolved.display_name.clone(),
                 desc: s.resolved.desc.clone(),
                 priority: s.resolved.priority,
             });
@@ -2404,8 +2409,7 @@ impl Supervisor {
             })?,
         };
         let opts = registry::AddOptions {
-            id: Some(name.to_string()),
-            display_name: None,
+            name: Some(name.to_string()),
             desc: spec.desc.clone(),
             restart: spec.restart,
             restart_backoff: spec.restart_backoff,
@@ -2822,7 +2826,6 @@ impl Supervisor {
                     st.apps.push(AppRecord {
                         name: staged.resolved.name.clone(),
                         path: staged.resolved.path.clone(),
-                        display_name: staged.resolved.display_name.clone(),
                         desc: staged.resolved.desc.clone(),
                         priority: staged.resolved.priority,
                     });
@@ -3416,7 +3419,6 @@ impl Supervisor {
                         new_records.push(AppRecord {
                             name: a.name.clone(),
                             path: a.path.clone(),
-                            display_name: a.display_name.clone(),
                             desc: a.desc.clone(),
                             priority: a.priority,
                         });
@@ -3812,7 +3814,6 @@ impl Supervisor {
                     apps.push(AppRecord {
                         name: s.app.clone(),
                         path: s.target.clone(),
-                        display_name: s.resolved.display_name.clone(),
                         desc: s.resolved.desc.clone(),
                         priority: s.resolved.priority,
                     });
@@ -4370,11 +4371,11 @@ fn answer(reply: Option<Reply>, r: Result<String>) {
 
 /// The refusal a same-name `ak run` gets without `--force`
 /// (refuse-run-existing-app D3/D8): names the colliding program and points at
-/// the two escapes (a different `--id`, or an explicit overwrite).
+/// the two escapes (a different `--name`, or an explicit overwrite).
 fn adhoc_conflict_message(name: &str) -> String {
     format!(
         "program {name:?} is already registered — `ak run` refuses to replace an existing \
-         program or app; choose another `--id`, or pass `--force` to overwrite the run \
+         program or app; choose another `--name`, or pass `--force` to overwrite the run \
          record"
     )
 }
@@ -5175,23 +5176,23 @@ mod tests {
         let _ = sup.shutdown_all();
     }
 
-    /// configuration (按应用粒度的热更新) / design D7: an edit limited to
-    /// `[app] name` / `desc` hot-applies — the rescan publishes no pending,
-    /// the pid stays, and the live record plus the projection see the new
-    /// metadata immediately.
+    /// configuration (按应用粒度的热更新) / design D7 + 3.3: an edit limited
+    /// to `[app] desc` / `[program.*] desc` hot-applies — the rescan publishes
+    /// no pending, the pid stays, and the live record plus the projection see
+    /// the new description immediately (`program_desc` included).
     #[test]
     fn metadata_only_rescan_refreshes_without_pending() {
         let (sup, app_file) = setup(
             "shop",
-            "[app]\nname = \"商城\"\ndesc = \"first\"\nrestart = \"always\"\n\n\
-             [program.web]\ncommand = 'sleep 30'\nstartsecs = 0.0\n",
+            "[app]\ndesc = \"first\"\nrestart = \"always\"\n\n\
+             [program.web]\ncommand = 'sleep 30'\nstartsecs = 0.0\ndesc = \"web-first\"\n",
         );
         wait_state(&sup, "web", ProgramState::Running);
         let pid = sup.state.lock().unwrap().programs["web"].pid();
         std::fs::write(
             &app_file,
-            "[app]\nname = \"商城前台\"\ndesc = \"second\"\nrestart = \"always\"\n\n\
-             [program.web]\ncommand = 'sleep 30'\nstartsecs = 0.0\n",
+            "[app]\ndesc = \"second\"\nrestart = \"always\"\n\n\
+             [program.web]\ncommand = 'sleep 30'\nstartsecs = 0.0\ndesc = \"web-second\"\n",
         )
         .unwrap();
         let doc = sup.detect(true).unwrap();
@@ -5203,12 +5204,11 @@ mod tests {
             let st = sup.state.lock().unwrap();
             assert_eq!(st.programs["web"].pid(), pid, "pid unchanged");
             let app = st.apps.iter().find(|a| a.name == "shop").unwrap();
-            assert_eq!(app.display_name.as_deref(), Some("商城前台"));
             assert_eq!(app.desc.as_deref(), Some("second"));
             let info = crate::server::program_info_state(&st, &st.programs["web"], None);
             assert_eq!(info.app.as_str(), "shop");
-            assert_eq!(info.app_name.as_deref(), Some("商城前台"));
             assert_eq!(info.description.as_deref(), Some("second"));
+            assert_eq!(info.program_desc.as_deref(), Some("web-second"));
         }
         let _ = sup.shutdown_all();
         let _ = std::fs::remove_dir_all(app_file.parent().unwrap());
@@ -6185,7 +6185,6 @@ mod tests {
             st.apps.push(AppRecord {
                 name: "hollow".into(),
                 path: PathBuf::new(),
-                display_name: None,
                 desc: None,
                 priority: 0,
             });
@@ -7651,6 +7650,50 @@ mod tests {
             assert!(
                 !st.staged.contains_key("web"),
                 "the force path stages nothing"
+            );
+        }
+        stop_adhoc(&sup, h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.6: `--force` keeps the byte comparison — a desc-only difference is
+    /// still "different content", so the record is rewritten and the process
+    /// stopped/restarted.
+    #[test]
+    fn adhoc_force_desc_only_change_relaunches() {
+        let (sup, dir, h) = adhoc_harness("force-desc");
+        let spec = |force: bool, desc: &str| AdhocSpec {
+            name: Some("web".into()),
+            desc: Some(desc.to_string()),
+            force,
+            ..spec_for(sleep_bin().to_str().unwrap(), &["30"])
+        };
+        let first = adhoc_up(&sup, spec(false, "old desc")).unwrap();
+        let pid1 = first.pid.expect("spawned");
+        adhoc_commit(&sup, "web").unwrap();
+        let record = dir.join("app.d").join("adhoc").join("web.toml");
+        let text1 = std::fs::read_to_string(&record).unwrap();
+        assert!(text1.contains("desc = \"old desc\""), "{text1}");
+        assert!(
+            !text1.contains("[app]"),
+            "run records carry no [app]: {text1}"
+        );
+
+        let again = adhoc_up(&sup, spec(true, "new desc")).unwrap();
+        assert!(!again.unchanged && !again.residual, "{again:?}");
+        assert!(again.landed, "a desc-only edit still rewrites: {again:?}");
+        let pid2 = again.pid.expect("respawned");
+        assert_ne!(pid2, pid1, "desc-only change restarts the process");
+        let text2 = std::fs::read_to_string(&record).unwrap();
+        assert!(text2.contains("desc = \"new desc\""), "{text2}");
+        assert!(!text2.contains("old desc"), "{text2}");
+        {
+            let st = sup.state.lock().unwrap();
+            assert_eq!(st.programs["web"].pid(), Some(pid2));
+            assert_eq!(
+                st.programs["web"].def.desc.as_deref(),
+                Some("new desc"),
+                "the live definition carries the new description"
             );
         }
         stop_adhoc(&sup, h);

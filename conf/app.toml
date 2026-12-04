@@ -8,8 +8,8 @@
 # 校验本文件：ak validate --path /path/to/appkeeper.toml
 
 [app]
-# 描述信息，仅展示用
-description = "我的应用"
+# 描述信息，仅展示用（app 名即注册记录文件名，可用 name 显式声明）
+desc = "我的应用"
 # —— 以下全部可选，省略则继承 [app-default] / 内置默认值 ——
 restart = "always"         # no | on-failure | always | unless-stopped
 # priority = 0             # 数字小的先启动

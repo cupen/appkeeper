@@ -113,6 +113,15 @@ export class AkProgramDetail extends LitElement {
       font-size: var(--ak-fs-sm);
       white-space: nowrap;
     }
+    /* Program description (program_desc, falling back to the owning app's
+       description), one quiet line under the header. */
+    .desc {
+      margin: 0;
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
     /* Same page-title step as the dashboard and app overview: sibling views
        must compute the same title size (webui-visual-system: 收敛的排版尺度). */
     h1 {
@@ -671,6 +680,7 @@ export class AkProgramDetail extends LitElement {
         ? `${p.restart_backoff}s 后重启`
         : ''
     const lastExit = formatLastExit(p)
+    const description = p.program_desc ?? p.description
     return html`
       <header>
         ${this.app
@@ -688,6 +698,7 @@ export class AkProgramDetail extends LitElement {
         ${backoff ? html`<span class="backoff-note" title=${backoff}>${backoff}</span>` : nothing}
         ${this.renderHeadActions()}
       </header>
+      ${description ? html`<p class="desc">${description}</p>` : nothing}
       ${this.notice
         ? html`<div
             class="notice"

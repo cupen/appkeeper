@@ -22,12 +22,13 @@ SHALL 以退出码 2 报错并列出查找过的路径，不启动任何进程�
 路径；`command` 与显式 `args` 互斥的既有校验不变。
 
 `ak dev` SHALL 只接受 `-f/--file` 与 `-e/--env` 两类专有旗标（全局 `-c` 除外）。
-注册与内容微调旗标（`--id`、`--name`、`--desc`、`--force`、`--json`、`--restart`、
+注册与内容微调旗标（`--name`、`--desc`、`--force`、`--json`、`--restart`、
 `--priority` 等）SHALL 以未知参数用法错误拒绝（退出码 2）。`depends_on` SHALL 只
 允许引用本次声明内的程序，引用声明外程序时 SHALL 以校验错误拒绝。
 
-应用名不参与前台运行（无注册）：`[app]` 仅作为程序字段的默认值层，其 `id` MUST NOT
-与目录名或文件名比对（那是注册记录的规矩），`name` / `desc` SHALL 不影响运行。
+应用名不参与前台运行（无注册）：`[app]` 仅作为程序字段的默认值层，其 `name` /
+`desc` SHALL 不影响运行；`name` MUST NOT 与目录名或文件名比对（那是注册记录的
+规矩）。
 
 #### Scenario: 缺省目录发现并运行
 
@@ -51,14 +52,14 @@ SHALL 以退出码 2 报错并列出查找过的路径，不启动任何进程�
 - **THEN** 子进程环境/参数中 `${PORT}` 为 `8080`、`${MODE:-dev}` 为 `dev`，
   `${HOME}` 原样保留，且变量值不写入任何文件
 
-#### Scenario: 声明的 id 与目录名不同照常运行
+#### Scenario: 声明的 name 与目录名不同照常运行
 
-- **WHEN** 目录 `shop-dev` 下的声明写 `[app] id = "shop"`，执行 `ak dev shop-dev`
-- **THEN** 声明照常装载并运行，MUST NOT 因 `id` 与目录名不一致而拒绝
+- **WHEN** 目录 `shop-dev` 下的声明写 `[app] name = "shop"`，执行 `ak dev shop-dev`
+- **THEN** 声明照常装载并运行，MUST NOT 因 `name` 与目录名不一致而拒绝
 
 #### Scenario: 内容与注册旗标被拒绝
 
-- **WHEN** 执行 `ak dev --restart always` 或 `ak dev --id web`
+- **WHEN** 执行 `ak dev --restart always` 或 `ak dev --name web`
 - **THEN** 以退出码 2 报未知参数，不启动任何进程
 
 #### Scenario: 依赖引用声明外程序被拒绝

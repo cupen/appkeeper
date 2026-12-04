@@ -14,7 +14,6 @@ import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
 import { isStandalone, type ProgramInfo } from '../lib/types.js'
-import { appLabel, appSecondary, appTitle, type AppLabelled } from '../lib/app-label.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
 import '../components/program-table.js'
@@ -33,9 +32,9 @@ interface AppGroup {
   worst: number
 }
 
-/** The group's app metadata for the label helpers (groups are non-empty). */
-function groupMeta(group: AppGroup): AppLabelled {
-  return group.programs[0] ?? { app: group.app, app_name: null, description: null }
+/** The group's app-level description (any row's `description`), if declared. */
+function groupDescription(group: AppGroup): string | null {
+  return group.programs.find((p) => p.description)?.description ?? null
 }
 
 @customElement('ak-dashboard')
@@ -190,19 +189,19 @@ export class AkDashboard extends LitElement {
               </p>
             </div>
           </div>`
-        : html`${groups.map(
-            (g) => html`<ak-program-table
+        : html`${groups.map((g) => {
+            const desc = groupDescription(g)
+            return html`<ak-program-table
               .programs=${g.programs}
               .pending=${this.pendingOf(g.app)}
               .store=${this.store}
-              heading=${appLabel(groupMeta(g))}
-              headingSecondary=${appSecondary(groupMeta(g)) ?? ''}
-              headingTitle=${appTitle(groupMeta(g))}
+              heading=${g.app}
+              headingTitle=${desc ? `${g.app} — ${desc}` : g.app}
               caption=${`${g.programs.length} 个程序`}
               .showApp=${true}
               @program-select=${this.onSelect}
-            ></ak-program-table>`,
-          )}
+            ></ak-program-table>`
+          })}
           ${standalone.length > 0
             ? html`<ak-program-table
                 .programs=${standalone}

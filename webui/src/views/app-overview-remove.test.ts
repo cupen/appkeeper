@@ -331,13 +331,12 @@ describe('app overview program table (redesign)', () => {
     view.remove()
   })
 
-  it('titles the app with its display name, shows the full desc, and confirms removal by 显示名 (id)', async () => {
+  it('titles the app with its name, shows the full desc, and confirms removal by name', async () => {
     ws.serverFrame(
       snapshotFrame(
         baseDoc([
           {
             ...program('alpha', 'web', 'running'),
-            app_name: '商城前台',
             description: '面向顾客的前端\n第二行说明',
           },
           program('beta', 'job', 'running'),
@@ -348,8 +347,11 @@ describe('app overview program table (redesign)', () => {
     await new Promise((r) => setTimeout(r, 0))
     const { view } = await mount()
 
-    expect(view.shadowRoot!.querySelector('h1')!.textContent).toBe('商城前台')
-    expect(view.shadowRoot!.querySelector('.app-id')!.textContent).toBe('alpha')
+    expect(view.shadowRoot!.querySelector('h1')!.textContent).toBe('alpha')
+    expect(view.shadowRoot!.querySelector('.app-id')).toBeNull()
+    expect(view.shadowRoot!.querySelector('h1')!.getAttribute('title')).toContain(
+      '面向顾客的前端',
+    )
     const desc = view.shadowRoot!.querySelector('.page-desc')!
     expect(desc.textContent).toContain('面向顾客的前端')
     expect(desc.textContent).toContain('第二行说明')
@@ -359,12 +361,12 @@ describe('app overview program table (redesign)', () => {
       .join('')
     expect(styleText).toContain('white-space: pre-wrap')
 
-    // Routing/actions keep the app id; only the confirmation text is prettier.
+    // Routing/actions keep the app name.
     const confirm = vi.fn().mockReturnValue(false)
     vi.stubGlobal('confirm', confirm)
     view.shadowRoot!.querySelector<HTMLButtonElement>('button[data-kind="remove"]')!.click()
     await new Promise((r) => setTimeout(r, 0))
-    expect(String(confirm.mock.calls[0]![0])).toContain('商城前台 (alpha)')
+    expect(String(confirm.mock.calls[0]![0])).toContain('移除 app「alpha」')
     expect(fetch).not.toHaveBeenCalled()
     view.remove()
   })

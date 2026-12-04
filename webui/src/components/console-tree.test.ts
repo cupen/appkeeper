@@ -167,33 +167,32 @@ describe('ak-console-tree', () => {
     el.remove()
   })
 
-  it('labels app nodes with the display name and a secondary app id', async () => {
-    const named = (app: string, appName: string, desc: string | null): TreeApp => ({
+  it('labels app nodes with the plain app name and puts desc in the hint', async () => {
+    const named = (app: string, desc: string | null): TreeApp => ({
       name: app,
-      programs: [{ ...program(app, 'web', 'running'), app_name: appName, description: desc }],
+      programs: [{ ...program(app, 'web', 'running'), description: desc }],
     })
     const el = document.createElement('ak-console-tree') as AkConsoleTree
-    // Same display name: the secondary app id must keep them distinguishable.
     el.apps = [
-      named('shop-web', '同名应用', '面向顾客的前端\n第二行'),
-      named('shop-admin', '同名应用', null),
+      named('shop-web', '面向顾客的前端\n第二行'),
+      named('shop-admin', null),
     ]
     document.body.appendChild(el)
     await el.updateComplete
 
     const links = [...el.shadowRoot!.querySelectorAll('a.app-link')]
     expect(links.map((a) => a.querySelector('.name')!.textContent)).toEqual([
-      '同名应用',
-      '同名应用',
+      'shop-web',
+      'shop-admin',
     ])
-    expect(links.map((a) => a.querySelector('.id')!.textContent)).toEqual(['shop-web', 'shop-admin'])
-    // Addressing still uses the app id, never the display name.
+    expect(links.map((a) => a.querySelector('.id'))).toEqual([null, null])
+    // Addressing uses the app name (identity).
     expect(links.map((a) => a.getAttribute('href'))).toEqual(['/app/shop-web', '/app/shop-admin'])
-    expect(links[0]!.getAttribute('title')).toContain('同名应用 (shop-web)')
+    expect(links[0]!.getAttribute('title')).toContain('shop-web')
     expect(links[0]!.getAttribute('title')).toContain('面向顾客的前端')
     expect(links[0]!.getAttribute('aria-label')).toContain('shop-web')
 
-    // An undeclared display name renders the bare app id and no secondary id.
+    // No desc: the bare app name.
     const bare = document.createElement('ak-console-tree') as AkConsoleTree
     bare.apps = apps()
     document.body.appendChild(bare)
