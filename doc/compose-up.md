@@ -57,3 +57,9 @@ ak compose up -e PORT=9090      # 落盘记录里就是 9090
 
 `compose up` 依赖守护进程在线；后台拉起在 Windows 上建议先在另一个终端
 `ak daemon start --foreground` 显式起守护，再跑 `compose up`。
+
+## 防复活
+
+dev 栈不希望关掉后又自己爬起来——声明里用 `restart = "unless-stopped"`
+（或 `no`），收工时 `ak stop <app>/all`。用户停止记录持久化在 `state_dir`，
+跨守护进程重启、重启机器都不会复活；想拉起时 `ak start <app>/all`。

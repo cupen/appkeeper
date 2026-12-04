@@ -149,11 +149,6 @@ ak ps              # 随时看状态；ak log -f <程序> 跟日志
 # …改完代码重新 up：声明有差异时 TTY 确认即停旧启新
 ```
 
-- **防复活**：dev 栈不希望关掉后又自己爬起来——声明里用
-  `restart = "unless-stopped"`（或 `no`），收工时 `ak stop <app>/all`。用户
-  停止记录持久化在 `state_dir`，跨守护进程重启、重启机器都不会复活；想拉起
-  时 `ak start <app>/all`。
-
 ## 配置
 
 完整模板见 `conf/daemon.toml`、`conf/app.toml`，可运行示例见 `examples/`。
