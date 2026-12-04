@@ -826,6 +826,8 @@ daemon 报告已启用且正在伺服后，命令 SHALL 在 stdout 打印完整 
 
 无图形会话、探测失败与启动失败三种降级 SHALL 在 stderr 各给出一行提示（分别说明无图形会话、探测失败原因、启动失败原因，并在需要时提示手动打开 stdout 上的 URL），前缀统一为 `ak: warning:`（命令并未失败，MUST NOT 使用 `error:` 前缀），三种路径均以退出码 0 结束。自动打开与可达性探测属于便利功能，MUST NOT 使命令失败，MUST NOT 以退出码 1 表达；退出码 1 只留给「daemon 自述控制台未启用/未伺服」的配置问题。
 
+提权调用（euid 为 0 且调用来自非 root 用户，如 sudo）时，命令 SHALL 把浏览器启动交还给调用者：root 只用于读取控制台状态与探测可达性，浏览器 MUST 以调用者的身份在其图形会话中打开，MUST NOT 以 root 身份启动。此时图形会话的判定 SHALL 以调用者的会话为准（调用者所处终端的环境；取不到时按该用户的运行目录推导），MUST NOT 因 root 自身环境缺少图形变量而判定为无图形会话。定位不到调用者的图形会话时 MUST NOT 启动浏览器，也 MUST NOT 退回以 root 启动，按「浏览器启动失败」降级交付 URL 与一行提示。无调用者可交还的 root（root 登录 shell、`su -`、系统服务）与非 root 直接调用 SHALL 沿用上述既有规则，行为不变。
+
 `ak webui` MUST NOT 修改 daemon 配置、MUST NOT 停止或启动任何受管程序。
 
 #### Scenario: auto 模式一条命令进入控制台
@@ -870,7 +872,7 @@ daemon 报告已启用且正在伺服后，命令 SHALL 在 stdout 打印完整 
 
 #### Scenario: 无图形会话
 
-- **WHEN** Linux 环境下 `DISPLAY` 与 `WAYLAND_DISPLAY` 均未设置，执行 `ak webui`
+- **WHEN** 非提权调用且 Linux 环境下 `DISPLAY` 与 `WAYLAND_DISPLAY` 均未设置，执行 `ak webui`
 - **THEN** stdout 恰为完整 URL（一行），stderr 给出一行 `ak: warning:` 无图形会话提示，不探测可达性、不启动浏览器，退出码 0
 
 #### Scenario: 探测失败仍交付 URL
@@ -882,3 +884,52 @@ daemon 报告已启用且正在伺服后，命令 SHALL 在 stdout 打印完整 
 
 - **WHEN** 存在图形会话且探测成功，但系统 launcher 不存在或启动后返回非 0（例如主机没有安装浏览器），执行 `ak webui`
 - **THEN** stdout 打印完整 URL，stderr 给出一行 `ak: warning:` 提示（含失败原因与「手动打开 stdout 上的 URL」），退出码 0
+
+#### Scenario: 经 sudo 调用在调用者的桌面打开
+
+- **WHEN** 普通用户在图形会话的终端里执行 `sudo ak webui`，控制台已启用且伺服
+- **THEN** 浏览器以该用户身份在其桌面会话中打开 stdout 上的 URL（系统默认浏览器为该用户所设），root 进程自身不启动任何浏览器，退出码 0
+
+#### Scenario: 图形会话以调用者为准
+
+- **WHEN** 经 sudo 调用，root 的环境里 `DISPLAY` 与 `WAYLAND_DISPLAY` 均未设置，而调用者的终端带有图形会话
+- **THEN** 命令照常探测并打开浏览器，不输出「无图形会话」提示
+
+#### Scenario: 定位不到调用者的会话
+
+- **WHEN** 经 sudo 调用，但既取不到调用者终端的环境，也无法从该用户的运行目录推导出图形会话
+- **THEN** stdout 打印完整 URL，stderr 给出一行 `ak: warning:` 提示手动打开，不以 root 启动浏览器，退出码 0
+
+#### Scenario: 无调用者的 root 行为不变
+
+- **WHEN** 在 root 登录 shell（环境里没有 `SUDO_UID`）中执行 `ak webui`
+- **THEN** 按 root 自身环境判定图形会话，行为与交还规则引入之前一致
+
+### Requirement: 程序投影的动作清单与退出信息
+
+程序投影 SHALL 携带该程序声明的自定义动作清单 `actions`：每项含 `name`、`command`（声明中的命令模板原文，未做变量替换）与 `timeout`（秒），按名称排序；未声明动作时为空数组。程序投影 SHALL 另含四个可空的字段，描述最近一次结束的运行尝试：子进程以退出码结束时 `last_exit_code` 为该码、`last_exit_signal` 为 `null`；被信号终止时前者为 `null`、后者为信号编号；这两种情况下 `last_exit_duration_secs` 为该次运行的时长（秒），`last_exit_error` 为 `null`。运行尝试未能产生子进程（沙箱准备失败或 spawn 失败）时，`last_exit_code`、`last_exit_signal` 与 `last_exit_duration_secs` 均为 `null`，`last_exit_error` 为守护写下的失败原因。尚未有任何运行尝试结束时四个字段均为 `null`。既有 `last_exit` 字段保留且语义不变。以上字段为增量扩展，随程序投影同源导出到 `/v1/status`、`/v1/programs`、`/api/*` 与 WS 帧，不得只在其中一处出现；仅动作清单发生变化时，WS 增量 SHALL 推送该程序。
+
+#### Scenario: 投影携带动作清单
+
+- **WHEN** 程序声明了 `[program.web.action.rebuild]`（`timeout = 120`），请求 `GET /v1/status`
+- **THEN** 该程序的 `actions` 含 `{ name: "rebuild", command: <命令原文>, timeout: 120 }`
+
+#### Scenario: 退出信息结构化
+
+- **WHEN** 程序的子进程运行 4.5 秒后以退出码 3 结束
+- **THEN** `last_exit_code` 为 3、`last_exit_signal` 与 `last_exit_error` 为 null、`last_exit_duration_secs` 约为 4.5；随后一次运行被 SIGKILL 终止后 `last_exit_code` 为 null、`last_exit_signal` 为 9
+
+#### Scenario: 未能启动的退出信息
+
+- **WHEN** 最近一次运行尝试因沙箱准备失败或 spawn 失败而没有产生子进程
+- **THEN** `last_exit_code`、`last_exit_signal` 与 `last_exit_duration_secs` 为 null，`last_exit_error` 为守护写下的失败原因；此后的一次正常退出把 `last_exit_error` 置回 null
+
+#### Scenario: 动作变更随增量推送
+
+- **WHEN** 一次已生效的配置变更只为某程序新增了一个动作
+- **THEN** WS 增量帧推送该程序，其 `actions` 含新动作
+
+#### Scenario: 未声明动作与尚未退出
+
+- **WHEN** 程序没有声明任何动作，且启动后尚未有运行尝试结束
+- **THEN** 其 `actions` 为空数组，四个退出字段均为 null

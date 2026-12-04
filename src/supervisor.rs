@@ -3916,6 +3916,11 @@ impl Supervisor {
         // Last chance for leaves retired during shutdown; still non-blocking.
         #[cfg(target_os = "linux")]
         crate::sandbox::reap_retired();
+        // Leaves are gone; release the appkeeper-owned branch too. A branch
+        // that still has leaves (another daemon's runs) is kept, and a daemon
+        // that needs it again re-creates it before its next leaf.
+        #[cfg(target_os = "linux")]
+        crate::sandbox::cleanup_branch();
         // Log archives are compressed off the pump threads; apply whatever is
         // still queued before exiting so a graceful stop does not leave `.tmp`
         // files behind (log-management spec: 不丢失已写入内容). Bounded — a

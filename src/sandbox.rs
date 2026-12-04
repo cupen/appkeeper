@@ -5,16 +5,25 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use log::warn;
+use log::{debug, warn};
 
 use crate::config::{FileRuleAccess, SandboxSpec};
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const PROC_SELF_CGROUP: &str = "/proc/self/cgroup";
+/// The appkeeper-owned branch that hosts every per-run leaf. It lives under an
+/// ancestor that can legally distribute controllers, never under the daemon's
+/// own cgroup (which always contains the daemon and therefore cannot).
+const BRANCH_NAME: &str = "ak-sandbox";
+/// Controllers the branch must distribute. [`select_ancestor`] guarantees the
+/// ancestor lists both, so enabling them in the branch cannot fail for lack of
+/// availability.
+const BRANCH_CONTROLLERS: [&str; 2] = ["cpu", "memory"];
 const CPU_PERIOD_US: u64 = 100_000;
 /// Upper bound on cgroups waiting for their derived processes to exit. Each
 /// entry is just a path; the cap keeps a pathological tree from growing the
@@ -86,6 +95,28 @@ impl PreparedSandbox {
     pub fn test_cgroup_path(&self) -> Option<&Path> {
         self.cgroup.as_ref().map(|cgroup| cgroup.path.as_path())
     }
+
+    /// Build a handle against an injected cgroup tree. Landlock is skipped:
+    /// the tests here cover the resource-limit branch rule, which only needs
+    /// the cgroup half and must not depend on the host kernel's ABI.
+    #[cfg(test)]
+    pub fn prepare_at(
+        root: &Path,
+        proc_file: &Path,
+        spec: Option<&SandboxSpec>,
+        name: &str,
+    ) -> Result<Self> {
+        let cgroup = match spec {
+            Some(spec) if spec.cpu.is_some() || spec.mem.is_some() => {
+                Some(Cgroup::create_at(root, proc_file, spec, name)?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            landlock: None,
+            cgroup,
+        })
+    }
 }
 
 impl Drop for PreparedSandbox {
@@ -102,18 +133,16 @@ struct Cgroup {
 
 impl Cgroup {
     fn create(root: &Path, spec: &SandboxSpec, name: &str) -> Result<Self> {
-        Self::create_at(root, Path::new("/proc/self/cgroup"), spec, name)
+        Self::create_at(root, Path::new(PROC_SELF_CGROUP), spec, name)
     }
 
     fn create_at(root: &Path, proc_file: &Path, spec: &SandboxSpec, name: &str) -> Result<Self> {
-        let relative = current_cgroup(proc_file)?;
-        let parent = root.join(relative.strip_prefix("/").unwrap_or(&relative));
-        if !parent.is_dir() {
-            bail!(
-                "sandbox: cgroup: {} is not a cgroup v2 directory",
-                parent.display()
-            );
-        }
+        let daemon = daemon_cgroup_dir(root, proc_file)?;
+        // Only runs for programs that declare `cpu`/`mem`; `prepare` gates it.
+        // The leaf never goes under the daemon's own cgroup (D4): that cgroup
+        // holds the daemon and can neither distribute controllers nor accept
+        // an already-distributed one. It goes under our branch instead.
+        let branch = ensure_branch_for(root, &daemon)?;
         let safe_name: String = name
             .chars()
             .map(|c| {
@@ -128,14 +157,19 @@ impl Cgroup {
             .duration_since(UNIX_EPOCH)
             .context("sandbox: cgroup: system clock precedes Unix epoch")?
             .as_nanos();
-        let path = parent.join(format!("ak-{safe_name}-{}-{stamp}", std::process::id()));
+        let path = branch.join(format!("ak-{safe_name}-{}-{stamp}", std::process::id()));
         fs::create_dir(&path)
             .with_context(|| format!("sandbox: cgroup: cannot create {}", path.display()))?;
+        #[cfg(test)]
+        materialize_cgroup_dir(
+            &path,
+            &[("cgroup.procs", ""), ("cpu.max", ""), ("memory.max", "")],
+        );
 
-        match Self::initialize(&parent, &path, spec) {
+        match Self::initialize(&branch, &path, spec) {
             Ok(procs) => Ok(Self { path, procs }),
             Err(error) => {
-                if let Err(cleanup) = fs::remove_dir(&path) {
+                if let Err(cleanup) = remove_leaf(&path) {
                     warn!("sandbox: failed to clean {}: {cleanup}", path.display());
                 }
                 Err(error)
@@ -229,6 +263,417 @@ impl Cgroup {
     }
 }
 
+// -- branch layout (add-process-sandbox 6.1–6.5) -----------------------------
+//
+// cgroup v2 forbids an internal-process cgroup from distributing controllers
+// and a distribution cgroup from accepting members ("no internal process").
+// The daemon's own cgroup always contains the daemon, so a leaf placed there
+// can never get `cpu.max`/`memory.max`, whatever systemd delegates. Instead we
+// walk up from the daemon's parent and reuse the first ancestor that is empty,
+// already distributes `cpu` and `memory`, and is writable by us, creating our
+// own `ak-sandbox` branch there. Ancestor files are only ever read.
+
+/// Everything the selection rule needs to know about one candidate ancestor.
+/// It is plain data so the rule stays pure and unit tests can fake a hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AncestorFacts {
+    pub path: PathBuf,
+    /// Raw `cgroup.procs` contents; whitespace-only means no member process.
+    pub procs: String,
+    /// Raw `cgroup.subtree_control` contents.
+    pub subtree_control: String,
+    /// Whether this process may create child cgroups here.
+    pub writable: bool,
+}
+
+/// Why one ancestor was rejected. A level can carry several reasons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AncestorRejection {
+    HasProcesses,
+    MissingControllers {
+        missing: Vec<String>,
+        actual: Vec<String>,
+    },
+    NotWritable,
+}
+
+impl std::fmt::Display for AncestorRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HasProcesses => write!(f, "has member processes"),
+            Self::MissingControllers { missing, actual } => {
+                let missing = missing
+                    .iter()
+                    .map(|controller| format!("+{controller}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if actual.is_empty() {
+                    write!(f, "missing {missing} (cgroup.subtree_control is empty)")
+                } else {
+                    write!(
+                        f,
+                        "missing {missing} (cgroup.subtree_control lists: {})",
+                        actual.join(" ")
+                    )
+                }
+            }
+            Self::NotWritable => write!(f, "not writable by this process"),
+        }
+    }
+}
+
+/// No ancestor qualified. Carries the nearest-first per-level reasons so the
+/// start failure tells the operator exactly which level failed and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoAncestor {
+    pub levels: Vec<(PathBuf, Vec<AncestorRejection>)>,
+}
+
+impl std::fmt::Display for NoAncestor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.levels.is_empty() {
+            return write!(
+                f,
+                "sandbox: cgroup: the daemon cgroup is the cgroup v2 root; \
+                 no ancestor can host the {BRANCH_NAME:?} branch"
+            );
+        }
+        write!(
+            f,
+            "sandbox: cgroup: no ancestor can host the {BRANCH_NAME:?} branch (nearest first)"
+        )?;
+        for (path, reasons) in &self.levels {
+            write!(f, "; {}: ", path.display())?;
+            for (index, reason) in reasons.iter().enumerate() {
+                if index > 0 {
+                    write!(f, " / ")?;
+                }
+                write!(f, "{reason}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NoAncestor {}
+
+/// Pick the nearest eligible ancestor. Pure: all facts are inputs.
+pub(crate) fn select_ancestor(ancestors: &[AncestorFacts]) -> Result<&AncestorFacts, NoAncestor> {
+    let mut levels = Vec::new();
+    for facts in ancestors {
+        let reasons = rejections(facts);
+        if reasons.is_empty() {
+            return Ok(facts);
+        }
+        levels.push((facts.path.clone(), reasons));
+    }
+    Err(NoAncestor { levels })
+}
+
+fn rejections(facts: &AncestorFacts) -> Vec<AncestorRejection> {
+    let mut reasons = Vec::new();
+    if !facts.procs.trim().is_empty() {
+        reasons.push(AncestorRejection::HasProcesses);
+    }
+    let actual = listed_controllers(&facts.subtree_control);
+    let missing: Vec<String> = BRANCH_CONTROLLERS
+        .iter()
+        .filter(|required| !actual.iter().any(|present| present == *required))
+        .map(|required| (*required).to_string())
+        .collect();
+    if !missing.is_empty() {
+        reasons.push(AncestorRejection::MissingControllers { missing, actual });
+    }
+    if !facts.writable {
+        reasons.push(AncestorRejection::NotWritable);
+    }
+    reasons
+}
+
+/// Controller names listed in `cgroup.subtree_control`. A kernel read lists
+/// enabled names bare (`cpu memory`); the command syntax written by us uses
+/// `+name`, so both forms parse. `-name` never appears in a read; it is
+/// ignored for safety.
+fn listed_controllers(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter(|token| !token.starts_with('-'))
+        .map(|token| token.trim_start_matches('+').to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Resolve the daemon's own cgroup directory under `root`. Kept separate so
+/// tests can inject a fake hierarchy and a fake `cgroup` file.
+fn daemon_cgroup_dir(root: &Path, proc_file: &Path) -> Result<PathBuf> {
+    let relative = current_cgroup(proc_file)?;
+    let dir = root.join(relative.strip_prefix("/").unwrap_or(&relative));
+    if !dir.is_dir() {
+        bail!(
+            "sandbox: cgroup: {} is not a cgroup v2 directory",
+            dir.display()
+        );
+    }
+    Ok(dir)
+}
+
+/// Facts for every ancestor of `daemon` in `root`, nearest first.
+fn probe_ancestors(root: &Path, daemon: &Path) -> Result<Vec<AncestorFacts>> {
+    let mut ancestors = Vec::new();
+    let mut current = daemon.parent();
+    while let Some(dir) = current {
+        if !dir.starts_with(root) {
+            break;
+        }
+        ancestors.push(probe_ancestor(dir)?);
+        if dir == root {
+            break;
+        }
+        current = dir.parent();
+    }
+    Ok(ancestors)
+}
+
+fn probe_ancestor(path: &Path) -> Result<AncestorFacts> {
+    Ok(AncestorFacts {
+        path: path.to_path_buf(),
+        procs: read_cgroup_file(&path.join("cgroup.procs"))?,
+        subtree_control: read_cgroup_file(&path.join("cgroup.subtree_control"))?,
+        writable: writable_by_self(path)?,
+    })
+}
+
+/// cgroupfs always exposes these files. Plain directories used by unit tests
+/// may omit them; a missing file reads as empty so the rule can be exercised
+/// without emulating every kernel-created file.
+fn read_cgroup_file(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => {
+            Err(error).with_context(|| format!("sandbox: cgroup: cannot read {}", path.display()))
+        }
+    }
+}
+
+/// Whether this process may create a child cgroup here, derived from the
+/// directory mode and our effective identity. Read-only: unlike a create/delete
+/// probe this never writes to an ancestor. The authoritative answer remains the
+/// `create_dir` result, which reports its own error.
+fn writable_by_self(path: &Path) -> Result<bool> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("sandbox: cgroup: cannot stat {}", path.display()))?;
+    let credentials = self_credentials()?;
+    Ok(mode_permits_create(&meta, &credentials))
+}
+
+struct Credentials {
+    euid: u32,
+    /// Effective GID plus supplementary groups.
+    groups: Vec<u32>,
+}
+
+fn self_credentials() -> Result<Credentials> {
+    let status = fs::read_to_string("/proc/self/status")
+        .context("sandbox: cgroup: cannot read /proc/self/status")?;
+    let mut euid = None;
+    let mut egid = None;
+    let mut groups = Vec::new();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            euid = rest.split_whitespace().nth(1).and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            egid = rest.split_whitespace().nth(1).and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            groups = rest
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+        }
+    }
+    let euid = euid.context("sandbox: cgroup: no effective UID in /proc/self/status")?;
+    let egid = egid.context("sandbox: cgroup: no effective GID in /proc/self/status")?;
+    if !groups.contains(&egid) {
+        groups.push(egid);
+    }
+    Ok(Credentials { euid, groups })
+}
+
+fn mode_permits_create(meta: &fs::Metadata, credentials: &Credentials) -> bool {
+    // Root bypasses directory permission bits; a read-only mount still fails
+    // at create_dir and reports it there.
+    if credentials.euid == 0 {
+        return true;
+    }
+    let shift = if credentials.euid == meta.uid() {
+        6
+    } else if credentials.groups.contains(&meta.gid()) {
+        3
+    } else {
+        0
+    };
+    // Creating a child needs write *and* search (execute) on the directory.
+    (meta.mode() >> shift) & 0o3 == 0o3
+}
+
+/// Ensure the `ak-sandbox` branch exists, is empty of foreign member processes
+/// and distributes `cpu` and `memory`. Re-run before every leaf creation: the
+/// branch may have been removed by a daemon that exited in between.
+fn ensure_branch_for(root: &Path, daemon: &Path) -> Result<PathBuf> {
+    let ancestors = probe_ancestors(root, daemon)?;
+    let selected = select_ancestor(&ancestors)?;
+    ensure_branch(&selected.path)
+}
+
+fn ensure_branch(ancestor: &Path) -> Result<PathBuf> {
+    let branch = ancestor.join(BRANCH_NAME);
+    match fs::create_dir(&branch) {
+        Ok(()) => {
+            #[cfg(test)]
+            materialize_cgroup_dir(
+                &branch,
+                &[("cgroup.controllers", "cpu memory\n"), ("cgroup.procs", "")],
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !branch.is_dir() {
+                bail!(
+                    "sandbox: cgroup: {} exists but is not a directory",
+                    branch.display()
+                );
+            }
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("sandbox: cgroup: cannot create branch {}", branch.display())
+            });
+        }
+    }
+    let procs = read_cgroup_file(&branch.join("cgroup.procs"))?;
+    if !procs.trim().is_empty() {
+        bail!(
+            "sandbox: cgroup: branch {} already contains member processes; \
+             refusing to reuse it",
+            branch.display()
+        );
+    }
+    enable_controllers(&branch, &BRANCH_CONTROLLERS)?;
+    Ok(branch)
+}
+
+/// Idempotently enable each required controller in the branch's
+/// `cgroup.subtree_control`, writing only the ones still missing and reading
+/// them back.
+fn enable_controllers(branch: &Path, required: &[&str]) -> Result<()> {
+    let path = branch.join("cgroup.subtree_control");
+    let current = read_cgroup_file(&path)?;
+    let enabled = listed_controllers(&current);
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|controller| !enabled.iter().any(|present| present == controller))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let command = missing
+        .iter()
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(&path, format!("{command}\n")).with_context(|| {
+        format!(
+            "sandbox: cgroup: cannot enable {command:?} in {}",
+            path.display()
+        )
+    })?;
+    let after = listed_controllers(&read_cgroup_file(&path)?);
+    let still: Vec<&str> = missing
+        .iter()
+        .copied()
+        .filter(|controller| !after.iter().any(|present| present == controller))
+        .collect();
+    if !still.is_empty() {
+        bail!(
+            "sandbox: cgroup: {} did not enable {} (cgroup.subtree_control lists: {})",
+            path.display(),
+            still
+                .iter()
+                .map(|controller| format!("+{controller}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            after.join(" ")
+        );
+    }
+    Ok(())
+}
+
+/// Best-effort removal of the appkeeper-owned branch once the daemon stopped
+/// every program and reaped its leaves (D5). A branch that still has leaves
+/// (another daemon's runs, or ours waiting for the patrol) is kept; a daemon
+/// that later needs it re-creates it before its next leaf.
+pub fn cleanup_branch() {
+    let root = Path::new(CGROUP_ROOT);
+    let Ok(daemon) = daemon_cgroup_dir(root, Path::new(PROC_SELF_CGROUP)) else {
+        return;
+    };
+    let Ok(ancestors) = probe_ancestors(root, &daemon) else {
+        return;
+    };
+    let Ok(selected) = select_ancestor(&ancestors) else {
+        return;
+    };
+    remove_empty_branch(&selected.path);
+}
+
+fn remove_empty_branch(ancestor: &Path) {
+    let branch = ancestor.join(BRANCH_NAME);
+    if !branch.is_dir() {
+        return;
+    }
+    let procs_empty = procs_is_empty(&branch).unwrap_or(false);
+    let no_children = has_child_cgroups(&branch).map(|has| !has).unwrap_or(false);
+    if !(procs_empty && no_children) {
+        debug!(
+            "sandbox: cgroup: keeping non-empty branch {}",
+            branch.display()
+        );
+        return;
+    }
+    match remove_leaf(&branch) {
+        Ok(()) => debug!("sandbox: cgroup: removed branch {}", branch.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            "sandbox: cgroup: cannot remove branch {}: {error}",
+            branch.display()
+        ),
+    }
+}
+
+/// True when the branch has child cgroups (other daemons' leaves or retired
+/// ones). cgroupfs exposes only ordinary files besides child cgroups, so any
+/// sub-directory means the branch must stay.
+fn has_child_cgroups(branch: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(branch)? {
+        if entry?.file_type()?.is_dir() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Simulate the files cgroupfs creates for a new directory. Test-only: plain
+/// directories do not get them, and the availability checks below are
+/// deliberately based on real files.
+#[cfg(test)]
+fn materialize_cgroup_dir(path: &Path, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        let file = path.join(name);
+        if !file.exists() {
+            let _ = fs::write(&file, content);
+        }
+    }
+}
+
 /// Queue a cgroup leaf for deferred removal. Bounded: beyond [`MAX_RETIRED`]
 /// the leaf is left in place with a warning instead of growing memory.
 fn retire(path: PathBuf) {
@@ -288,10 +733,15 @@ fn remove_leaf(path: &Path) -> io::Result<()> {
 }
 
 /// A plain directory cannot emulate cgroupfs discarding its virtual files on
-/// rmdir, so simulated leaves are removed recursively (tests only).
+/// rmdir, so simulated leaves are removed recursively (tests only). Real
+/// cgroupfs accepts rmdir with its virtual files in place, so it is tried
+/// first: unit tests also exercise the real hierarchy on capable hosts.
 #[cfg(test)]
 fn remove_leaf(path: &Path) -> io::Result<()> {
-    fs::remove_dir_all(path)
+    match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => fs::remove_dir_all(path),
+        other => other,
+    }
 }
 
 fn write_raw(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
@@ -855,5 +1305,298 @@ mod tests {
         drop(PreparedSandbox::prepare(Some(&sandbox(None, None)), "demo").unwrap());
         assert_eq!(retired_under(&case.path), 0);
         assert!(!is_retired(&case.path));
+    }
+
+    // -- ancestor selection and branch layout (6.1–6.5) ---------------------
+
+    fn facts(path: &str, procs: &str, subtree_control: &str, writable: bool) -> AncestorFacts {
+        AncestorFacts {
+            path: PathBuf::from(path),
+            procs: procs.to_string(),
+            subtree_control: subtree_control.to_string(),
+            writable,
+        }
+    }
+
+    /// A fake hierarchy that mirrors the common user-daemon layout:
+    /// the daemon lives in a `.scope` inside a slice that does not distribute
+    /// `cpu`; the unit above it does; the hierarchy root has member processes.
+    fn fake_hierarchy(tag: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("ak-cgroup-hier-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Root: a real systemd root always has some members, so it is the last
+        // line of defence, not the landing point.
+        write_fake_cgroup(&root, "1\n2\n", "cpu memory pids\n");
+        let unit = root.join("user.slice/user@1000.service");
+        write_fake_cgroup(&unit, "", "cpu memory pids\n");
+        fs::write(unit.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        // `app.slice` distributes memory but not cpu: the rule must skip it.
+        write_fake_cgroup(&unit.join("app.slice"), "", "memory pids\n");
+        let daemon = unit.join("app.slice/scope");
+        write_fake_cgroup(&daemon, "4321\n", "");
+        let proc_file = root.join("current-cgroup");
+        fs::write(
+            &proc_file,
+            "0::/user.slice/user@1000.service/app.slice/scope\n",
+        )
+        .unwrap();
+        (root, proc_file)
+    }
+
+    fn write_fake_cgroup(dir: &Path, procs: &str, subtree_control: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("cgroup.procs"), procs).unwrap();
+        fs::write(dir.join("cgroup.subtree_control"), subtree_control).unwrap();
+    }
+
+    fn branch_of(ancestor: &Path) -> PathBuf {
+        ancestor.join(BRANCH_NAME)
+    }
+
+    #[test]
+    fn selects_the_nearest_eligible_ancestor() {
+        let ancestors = [
+            facts("/a", "", "memory pids\n", true),
+            facts("/b", "", "cpu memory pids\n", true),
+            facts("/c", "", "cpu memory pids\n", true),
+        ];
+        let selected = select_ancestor(&ancestors).unwrap();
+        assert_eq!(selected.path, PathBuf::from("/b"));
+    }
+
+    #[test]
+    fn skips_ancestors_with_members_or_missing_controllers() {
+        let ancestors = [
+            facts("/with-procs", "123\n", "cpu memory\n", true),
+            facts("/no-cpu", "", "memory pids\n", true),
+            facts("/no-memory", "", "cpu pids\n", true),
+            facts("/good", "", "+cpu +memory\n", true),
+        ];
+        let selected = select_ancestor(&ancestors).unwrap();
+        assert_eq!(selected.path, PathBuf::from("/good"));
+    }
+
+    #[test]
+    fn skips_unwritable_ancestors() {
+        let ancestors = [
+            facts("/read-only", "", "cpu memory\n", false),
+            facts("/writable", " \n", "cpu memory\n", true),
+        ];
+        let selected = select_ancestor(&ancestors).unwrap();
+        assert_eq!(selected.path, PathBuf::from("/writable"));
+    }
+
+    /// 6.5: when nothing qualifies, the error names every level from nearest to
+    /// farthest with its actual reason, including the controllers that *are*
+    /// present.
+    #[test]
+    fn no_ancestor_reports_every_level_and_reason() {
+        let ancestors = [
+            facts("/nearest", "42\n", "cpu memory\n", true),
+            facts("/middle", "", "memory pids\n", true),
+            facts("/farthest", "", "cpu memory\n", false),
+        ];
+        let error = select_ancestor(&ancestors).unwrap_err().to_string();
+        assert!(error.contains("no ancestor can host"), "{error}");
+        for path in ["/nearest", "/middle", "/farthest"] {
+            assert!(error.contains(path), "{path} missing from {error}");
+        }
+        assert!(error.contains("has member processes"), "{error}");
+        assert!(error.contains("missing +cpu"), "{error}");
+        assert!(
+            error.contains("cgroup.subtree_control lists: memory pids"),
+            "{error}"
+        );
+        assert!(error.contains("not writable by this process"), "{error}");
+        // Nearest-first order is part of the contract.
+        let nearest = error.find("/nearest").unwrap();
+        let middle = error.find("/middle").unwrap();
+        let farthest = error.find("/farthest").unwrap();
+        assert!(nearest < middle && middle < farthest, "{error}");
+    }
+
+    #[test]
+    fn empty_ancestor_list_explains_the_root_case() {
+        let error = select_ancestor(&[]).unwrap_err().to_string();
+        assert!(error.contains("cgroup v2 root"), "{error}");
+    }
+
+    #[test]
+    fn branch_is_created_under_the_nearest_eligible_ancestor() {
+        let (root, proc_file) = fake_hierarchy("branch");
+        let daemon = daemon_cgroup_dir(&root, &proc_file).unwrap();
+        let branch = ensure_branch_for(&root, &daemon).unwrap();
+        let unit = root.join("user.slice/user@1000.service");
+        assert_eq!(branch, branch_of(&unit));
+        assert!(branch.is_dir());
+        let enabled = fs::read_to_string(branch.join("cgroup.subtree_control")).unwrap();
+        for controller in BRANCH_CONTROLLERS {
+            assert!(
+                enabled
+                    .split_whitespace()
+                    .any(|v| v == format!("+{controller}")),
+                "{controller} not enabled in {enabled:?}"
+            );
+        }
+        // Ancestors are read-only: the skipped slice and the root must keep
+        // exactly what they had.
+        assert_eq!(
+            fs::read_to_string(unit.join("app.slice/cgroup.subtree_control")).unwrap(),
+            "memory pids\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(),
+            "cpu memory pids\n"
+        );
+        assert!(!root.join(BRANCH_NAME).exists(), "never branch at the root");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_enabled_branch_is_reused_without_rewriting() {
+        let (root, _proc_file) = fake_hierarchy("reuse");
+        let unit = root.join("user.slice/user@1000.service");
+        let branch = branch_of(&unit);
+        write_fake_cgroup(&branch, "", "cpu memory\n");
+        let resolved = ensure_branch(&unit).unwrap();
+        assert_eq!(resolved, branch);
+        assert_eq!(
+            fs::read_to_string(branch.join("cgroup.subtree_control")).unwrap(),
+            "cpu memory\n",
+            "an already-enabled branch must not be rewritten"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_branch_is_recreated_before_the_next_leaf() {
+        let (root, _proc_file) = fake_hierarchy("recreate");
+        let unit = root.join("user.slice/user@1000.service");
+        ensure_branch(&unit).unwrap();
+        fs::remove_dir_all(branch_of(&unit)).unwrap();
+        assert!(!branch_of(&unit).exists());
+        let recreated = ensure_branch(&unit).unwrap();
+        assert!(recreated.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn branch_with_member_processes_is_refused() {
+        let (root, _proc_file) = fake_hierarchy("foreign");
+        let unit = root.join("user.slice/user@1000.service");
+        let branch = branch_of(&unit);
+        write_fake_cgroup(&branch, "777\n", "cpu memory\n");
+        let error = ensure_branch(&unit).unwrap_err().to_string();
+        assert!(error.contains("member processes"), "{error}");
+        assert!(error.contains(&branch.display().to_string()), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 6.3: the leaf lands under the branch, gets both limits, and never uses
+    /// the daemon's own cgroup as its parent.
+    #[test]
+    fn create_at_places_the_leaf_under_the_branch() {
+        let (root, proc_file) = fake_hierarchy("leaf");
+        let daemon = daemon_cgroup_dir(&root, &proc_file).unwrap();
+        let leaf = Cgroup::create_at(
+            &root,
+            &proc_file,
+            &sandbox(Some(0.5), Some(1024 * 1024)),
+            "demo",
+        )
+        .unwrap();
+        let branch = branch_of(&root.join("user.slice/user@1000.service"));
+        assert!(
+            leaf.path.starts_with(&branch),
+            "{} is not under {}",
+            leaf.path.display(),
+            branch.display()
+        );
+        assert_ne!(leaf.path.parent().unwrap(), daemon.as_path());
+        assert_eq!(
+            fs::read_to_string(leaf.path.join("cpu.max")).unwrap(),
+            "50000 100000\n"
+        );
+        assert_eq!(
+            fs::read_to_string(leaf.path.join("memory.max")).unwrap(),
+            "1048576\n"
+        );
+        let path = leaf.path.clone();
+        drop(PreparedSandbox {
+            landlock: None,
+            cgroup: Some(leaf),
+        });
+        assert!(!path.exists(), "an idle leaf must be removed on drop");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_at_without_an_eligible_ancestor_names_the_levels() {
+        let root = std::env::temp_dir().join(format!("ak-cgroup-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        write_fake_cgroup(&root, "9\n", "memory pids\n");
+        let daemon = root.join("scope");
+        write_fake_cgroup(&daemon, "1\n", "");
+        let proc_file = root.join("current-cgroup");
+        fs::write(&proc_file, "0::/scope\n").unwrap();
+        let error = Cgroup::create_at(&root, &proc_file, &sandbox(Some(1.0), None), "demo")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no ancestor can host"), "{error}");
+        assert!(error.contains("has member processes"), "{error}");
+        assert!(error.contains("missing +cpu"), "{error}");
+        assert!(!root.join(BRANCH_NAME).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 6.3: a program that declares no cpu/mem never reaches the branch rule.
+    #[test]
+    fn program_without_resource_limits_creates_no_branch() {
+        let (root, proc_file) = fake_hierarchy("no-resource");
+        let file_only = SandboxSpec {
+            cpu: None,
+            mem: None,
+            file: Some(Vec::new()),
+        };
+        let prepared =
+            PreparedSandbox::prepare_at(&root, &proc_file, Some(&file_only), "demo").unwrap();
+        assert!(prepared.test_cgroup_path().is_none());
+        assert!(
+            !root
+                .join("user.slice/user@1000.service")
+                .join(BRANCH_NAME)
+                .exists()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 6.4: the branch is removed only when it is empty.
+    #[test]
+    fn empty_branch_is_removed_and_non_empty_branches_are_kept() {
+        let root = std::env::temp_dir().join(format!("ak-cgroup-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let empty = branch_of(&root);
+        write_fake_cgroup(&empty, "", "cpu memory\n");
+        remove_empty_branch(&root);
+        assert!(!empty.exists(), "an empty branch is removed");
+
+        // A retired leaf (or another daemon's leaf) is a child cgroup.
+        let with_leaf = branch_of(&root);
+        write_fake_cgroup(&with_leaf, "", "cpu memory\n");
+        fs::create_dir_all(with_leaf.join("ak-other-1-2")).unwrap();
+        remove_empty_branch(&root);
+        assert!(with_leaf.exists(), "a branch with leaves is kept");
+
+        // A branch that still holds member processes is kept too.
+        let with_members = branch_of(&root);
+        write_fake_cgroup(&with_members, "4242\n", "cpu memory\n");
+        remove_empty_branch(&root);
+        assert!(with_members.exists(), "a branch with members is kept");
+        fs::remove_dir_all(root).unwrap();
     }
 }
