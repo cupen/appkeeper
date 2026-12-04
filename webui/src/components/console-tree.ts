@@ -20,6 +20,7 @@ import { navigate } from '../router.js'
 import { appLabel, appSecondary, appTitle, type AppLabelled } from '../lib/app-label.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { stateLabel } from '../lib/format.js'
+import { scrollbarStyles } from '../styles/shared.js'
 
 export interface TreeApp {
   name: string
@@ -36,6 +37,8 @@ export class AkConsoleTree extends LitElement {
   @property() selectedProgram = ''
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       display: block;
     }
@@ -46,13 +49,13 @@ export class AkConsoleTree extends LitElement {
       display: flex;
       align-items: center;
       gap: var(--ak-space-2);
-      min-height: var(--ak-control-h, 28px);
+      min-height: var(--ak-control-h, 32px);
       padding: var(--ak-space-2) var(--ak-space-3);
       border-radius: var(--ak-radius-md);
       text-decoration: none;
       color: var(--ak-text-bright);
       font-weight: 600;
-      font-size: var(--ak-fs-md, 0.875rem);
+      font-size: var(--ak-fs-md, 14px);
       box-sizing: border-box;
     }
     .app-link:hover {
@@ -77,16 +80,16 @@ export class AkConsoleTree extends LitElement {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-xs, 12px);
       font-weight: 500;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
     }
     .app-link .count {
       flex: 0 0 auto;
       margin-left: auto;
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-xs, 12px);
       font-weight: 500;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
       font-variant-numeric: tabular-nums;
     }
     .progs {
@@ -100,13 +103,13 @@ export class AkConsoleTree extends LitElement {
       display: flex;
       align-items: center;
       gap: var(--ak-space-2);
-      min-height: var(--ak-control-h, 28px);
+      min-height: var(--ak-control-h, 32px);
       padding: 0 var(--ak-space-2);
       border-radius: var(--ak-radius-sm, 6px);
       text-decoration: none;
       /* Neutral: status colour lives on the dot, never on the name. */
       color: var(--ak-text-dim);
-      font-size: var(--ak-fs-md, 0.875rem);
+      font-size: var(--ak-fs-md, 14px);
       font-variant-numeric: tabular-nums;
       box-sizing: border-box;
     }
@@ -149,8 +152,8 @@ export class AkConsoleTree extends LitElement {
     }
     .empty {
       padding: var(--ak-space-3);
-      color: var(--ak-text-faint);
-      font-size: var(--ak-fs-sm, 0.8rem);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm, 13px);
     }
     /* Standalone records: a small section label, then top-level program rows
        (same node style as an app's programs, without the app indent). */
@@ -159,10 +162,9 @@ export class AkConsoleTree extends LitElement {
     }
     .section-label {
       padding: var(--ak-space-1) var(--ak-space-3);
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-sm, 13px);
       font-weight: 600;
-      letter-spacing: 0.08em;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
     }
     .progs.standalone-list {
       margin-left: 0;

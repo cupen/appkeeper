@@ -73,7 +73,7 @@ export class AkAppOverview extends LitElement {
         flex-wrap: wrap;
       }
       .app-id {
-        color: var(--ak-text-faint);
+        color: var(--ak-text-dim);
         font-size: var(--ak-fs-sm);
         font-weight: 500;
       }
@@ -127,23 +127,24 @@ export class AkAppOverview extends LitElement {
         color: var(--ak-text-dim);
         white-space: pre-wrap;
       }
+      /* Tone in the border only: explanatory text keeps the regular token,
+         so the strip never drops below 4.5:1
+         (webui-visual-system: App 概况汇总提示条降噪). */
       .remove-strip[data-error='true'] {
-        border-color: var(--ak-status-failed, #ef4444);
-        background: var(--ak-status-failed-bg);
-        color: var(--ak-text);
+        border-color: var(--ak-status-failed-border);
       }
       .remove-strip[data-ok='true'] {
-        border-color: var(--ak-status-done-border, #15803d);
-        background: var(--ak-status-done-bg);
-        color: var(--ak-status-done, #22c55e);
+        border-color: var(--ak-status-done-border);
       }
       .apply-strip {
         display: flex;
         align-items: center;
         gap: var(--ak-space-3);
         padding: var(--ak-space-2) var(--ak-space-4);
-        background: color-mix(in srgb, var(--ak-accent-strong, #6366f1) 12%, var(--ak-surface));
-        border: 1px solid color-mix(in srgb, var(--ak-accent-strong, #6366f1) 35%, var(--ak-border));
+        /* Low-saturation summary strip: the accent lives in the border, the
+           rows behind it are gone (webui-visual-system: App 概况汇总提示条降噪). */
+        background: var(--ak-surface);
+        border: 1px solid color-mix(in srgb, var(--ak-accent-strong, #6366f1) 45%, var(--ak-border));
         border-radius: var(--ak-radius-lg);
         font-size: var(--ak-fs-sm);
       }
@@ -177,7 +178,7 @@ export class AkAppOverview extends LitElement {
         max-width: 52ch;
         max-height: 8em;
         overflow-y: auto;
-        font-size: var(--ak-fs-xs);
+        font-size: var(--ak-fs-sm);
       }
       .apply-strip .feedback[data-error='true'] {
         color: var(--ak-status-failed, #ef4444);

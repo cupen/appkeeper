@@ -8,6 +8,34 @@
 
 import { css } from 'lit'
 
+/**
+ * Page scrollbar styling, shared by every component that owns an inner
+ * scroller. Document-level rules cannot reach shadow roots, so a log block,
+ * a table container or an output tail would otherwise fall back to the
+ * platform scrollbar — the shell and the content would look like two
+ * different apps (webui-visual-system: 控件同源).
+ */
+export const scrollbarStyles = css`
+  :host,
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ak-border-strong) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--ak-border-strong);
+    border-radius: var(--ak-radius-full);
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+`
+
 export const viewStyles = css`
   :host {
     display: block;
@@ -24,7 +52,7 @@ export const viewStyles = css`
   }
   .page-title {
     margin: 0;
-    font-size: var(--ak-fs-xl);
+    font-size: var(--ak-fs-2xl);
     font-weight: 650;
     letter-spacing: -0.015em;
     color: var(--ak-text-bright);
@@ -69,7 +97,9 @@ export const viewStyles = css`
     color: var(--ak-text-bright);
   }
   .panel-caption {
-    color: var(--ak-text-faint);
+    /* Explanatory text: never below the sm step, never the weakest colour
+       (webui-visual-system: 文字对比度与标签语言). */
+    color: var(--ak-text-dim);
     font-size: var(--ak-fs-sm);
   }
 
@@ -86,11 +116,11 @@ export const viewStyles = css`
     vertical-align: middle;
   }
   th {
-    color: var(--ak-text-faint);
-    font-weight: 550;
-    font-size: var(--ak-fs-xs);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
+    color: var(--ak-text-dim);
+    font-weight: 600;
+    /* Table headers are explanatory text: never below the sm step, never
+       upper-cased or letter-spaced (webui-visual-system: 文字对比度与标签语言). */
+    font-size: var(--ak-fs-sm);
     background: var(--ak-surface-2);
     white-space: nowrap;
   }
@@ -103,27 +133,11 @@ export const viewStyles = css`
   tbody tr:last-child td {
     border-bottom: none;
   }
-  /* Status accent on the leading edge of a row (set data-status on the tr). */
-  tbody tr[data-status] td:first-child {
-    box-shadow: inset 2px 0 0 0 var(--ak-status-dormant);
-  }
-  tbody tr[data-status='starting'] td:first-child {
-    box-shadow: inset 2px 0 0 0 var(--ak-status-starting);
-  }
-  tbody tr[data-status='queued'] td:first-child {
-    box-shadow: inset 2px 0 0 0 var(--ak-status-queued);
-  }
-  tbody tr[data-status='working'] td:first-child {
-    box-shadow: inset 2px 0 0 0 var(--ak-status-working);
-  }
-  tbody tr[data-status='done'] td:first-child {
-    box-shadow: inset 2px 0 0 0 var(--ak-status-done);
-  }
-  tbody tr[data-status='failed'] td:first-child {
+  /* Only a fatal row keeps a leading-edge marker; every other state is told
+     by its badge alone and row backgrounds stay uniform
+     (webui-visual-system: 状态的颜色与形状分工). */
+  tbody tr[data-status='fatal'] td:first-child {
     box-shadow: inset 2px 0 0 0 var(--ak-status-failed);
-  }
-  tbody tr[data-status='dormant'] td:first-child {
-    box-shadow: inset 2px 0 0 0 var(--ak-status-dormant);
   }
 
   /* --ak---ak- Typography helpers --ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak---ak- */
@@ -181,7 +195,7 @@ export const viewStyles = css`
     border-radius: var(--ak-radius-full);
     background: var(--ak-surface-2);
     border: 1px solid var(--ak-border);
-    color: var(--ak-text-faint);
+    color: var(--ak-text-dim);
     margin-bottom: var(--ak-space-2);
   }
   .empty .title {
@@ -251,20 +265,23 @@ export const viewStyles = css`
     flex: 0 0 auto;
     margin-top: 2px;
   }
+  /* Callouts carry their tone in the border only: a saturated fill behind
+     explanatory text lowers contrast and competes with the status badges
+     (webui-visual-system: 状态的颜色与形状分工 / App 概况汇总提示条降噪). */
   .callout-error {
-    color: var(--ak-status-failed);
-    background: var(--ak-status-failed-bg);
+    color: var(--ak-text);
+    background: var(--ak-surface);
     border-color: var(--ak-status-failed-border);
   }
   .callout-warn,
   .callout-warning {
-    color: var(--ak-status-working);
-    background: var(--ak-status-working-bg);
+    color: var(--ak-text);
+    background: var(--ak-surface);
     border-color: var(--ak-status-working-border);
   }
   .callout-info {
-    color: var(--ak-status-done);
-    background: var(--ak-status-done-bg);
+    color: var(--ak-text);
+    background: var(--ak-surface);
     border-color: var(--ak-status-done-border);
   }
 

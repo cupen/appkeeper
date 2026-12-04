@@ -285,6 +285,147 @@ describe('store', () => {
     store.stop()
   })
 
+  // -- refine-webui-visual-actions 3.1: custom action outcomes ---------------
+
+  function actionBody(overrides: Record<string, unknown> = {}) {
+    return {
+      program: 'web',
+      action: 'poke',
+      exit_code: 0,
+      duration_ms: 12,
+      timed_out: false,
+      output: 'hello\n',
+      ...overrides,
+    }
+  }
+
+  it('runAction() records a success with duration and output tail', async () => {
+    const { store } = openStore()
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => actionBody() })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const pending = store.runAction('web', 'poke')
+    // Busy while the daemon waits synchronously (no client timeout).
+    expect(store.isActionRunning('web', 'poke')).toBe(true)
+    expect(store.runningActionList).toEqual([{ program: 'web', action: 'poke' }])
+    const outcome = await pending
+    expect(outcome).toMatchObject({
+      program: 'web',
+      action: 'poke',
+      status: 'ok',
+      exitCode: 0,
+      durationMs: 12,
+      output: 'hello\n',
+      error: null,
+    })
+    expect(store.isActionRunning('web', 'poke')).toBe(false)
+    expect(store.runningActionList).toEqual([])
+    expect(store.actionOutcomes).toHaveLength(1)
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('/api/programs/web/actions/poke')
+    expect(init.method).toBe('POST')
+    store.stop()
+  })
+
+  it('runAction() records a non-zero exit as failed and a timeout as timeout', async () => {
+    const { store, ws } = openStore()
+    ws.serverFrame(frameFor(MSG.SNAPSHOT, encode(doc([prog('web')]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => actionBody({ exit_code: 3 }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => actionBody({ exit_code: null, timed_out: true, output: '…' }),
+      })
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect((await store.runAction('web', 'poke'))?.status).toBe('failed')
+    expect((await store.runAction('web', 'poke'))?.status).toBe('timeout')
+    expect(store.actionOutcomes.map((o) => o.status)).toEqual(['failed', 'timeout'])
+    store.stop()
+  })
+
+  it('runAction() turns a 409 into one line, not a result card', async () => {
+    const { store } = openStore()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 409,
+        json: async () => ({ error: 'action web.poke is already running' }),
+      }),
+    )
+
+    const outcome = await store.runAction('web', 'poke')
+    expect(outcome).toBeNull()
+    expect(store.actionOutcomes).toHaveLength(0)
+    expect(store.actionHint).toContain('已在运行')
+    expect(store.isActionRunning('web', 'poke')).toBe(false)
+    store.dismissActionHint()
+    expect(store.actionHint).toBeNull()
+    store.stop()
+  })
+
+  it('runAction() records unknown program/action and network failures with a reason', async () => {
+    const { store, ws } = openStore()
+    ws.serverFrame(frameFor(MSG.SNAPSHOT, encode(doc([prog('web')]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({ error: 'unknown program "web"' }) })
+      .mockRejectedValueOnce(new Error('connection refused'))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const notFound = await store.runAction('web', 'ghost')
+    expect(notFound?.status).toBe('error')
+    expect(notFound?.error).toContain('unknown program')
+    const offline = await store.runAction('web', 'poke')
+    expect(offline?.status).toBe('error')
+    expect(offline?.error).toContain('connection refused')
+    expect(store.actionOutcomes).toHaveLength(2)
+    store.stop()
+  })
+
+  it('runAction() refuses a second trigger while the same action runs', async () => {
+    const { store, ws } = openStore()
+    ws.serverFrame(frameFor(MSG.SNAPSHOT, encode(doc([prog('web')]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    let resolveFetch!: (v: unknown) => void
+    const fetchMock = vi.fn().mockImplementation(
+      () => new Promise((r) => {
+        resolveFetch = r
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const first = store.runAction('web', 'poke')
+    const second = await store.runAction('web', 'poke')
+    expect(second).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(store.actionHint).toContain('已在运行')
+    resolveFetch({ ok: true, json: async () => actionBody() })
+    await first
+    expect(store.actionOutcomes).toHaveLength(1)
+    store.stop()
+  })
+
+  it('dismissActionOutcome() closes one card at a time', async () => {
+    const { store } = openStore()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, json: async () => actionBody() }),
+    )
+    await store.runAction('web', 'poke')
+    await store.runAction('web', 'poke')
+    const [a, b] = store.actionOutcomes
+    store.dismissActionOutcome(a!.id)
+    expect(store.actionOutcomes.map((o) => o.id)).toEqual([b!.id])
+    store.clearActionOutcomes()
+    expect(store.actionOutcomes).toHaveLength(0)
+    store.stop()
+  })
+
   it('removeProgram() posts to the standalone removal endpoint and drops the row', async () => {
     const { store, ws } = openStore()
     ws.serverFrame(

@@ -14,6 +14,7 @@ import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store
 import type { PendingDoc } from '../lib/types.js'
 import { formatBytes, formatPercent, formatUptime } from '../lib/format.js'
 import { REFRESH_CHOICES_MS, loadRefreshMs, saveRefreshMs, type RefreshMs } from '../lib/prefs.js'
+import { scrollbarStyles } from '../styles/shared.js'
 
 @customElement('ak-overview-bar')
 export class AkOverviewBar extends LitElement {
@@ -32,6 +33,8 @@ export class AkOverviewBar extends LitElement {
   @state() private applyError: string | null = null
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       display: flex;
       flex-direction: column;
@@ -45,10 +48,13 @@ export class AkOverviewBar extends LitElement {
       flex-wrap: wrap;
       gap: var(--ak-space-2) var(--ak-space-3);
       padding: var(--ak-space-2) var(--ak-space-3);
-      background: color-mix(in srgb, var(--ak-accent-strong, #6366f1) 12%, var(--ak-surface));
-      border: 1px solid color-mix(in srgb, var(--ak-accent-strong, #6366f1) 35%, var(--ak-border));
+      /* Low-saturation strip: tone lives in the border, the text stays on the
+         regular text token so the contrast holds in both themes
+         (webui-visual-system: App 概况汇总提示条降噪). */
+      background: var(--ak-surface);
+      border: 1px solid color-mix(in srgb, var(--ak-accent-strong, #6366f1) 45%, var(--ak-border));
       border-radius: var(--ak-radius-lg, 10px);
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
       color: var(--ak-text);
     }
     .pending .badge {
@@ -67,7 +73,7 @@ export class AkOverviewBar extends LitElement {
       border-radius: var(--ak-radius-full);
       background: var(--ak-accent-strong, #6366f1);
       color: var(--ak-accent-ink, #fff);
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-xs, 12px);
       font-weight: 700;
     }
     .pending .detail {
@@ -88,17 +94,17 @@ export class AkOverviewBar extends LitElement {
       align-items: center;
       gap: var(--ak-space-1);
       color: var(--ak-text-dim);
-      font-size: var(--ak-fs-xs, 0.72rem);
+      font-size: var(--ak-fs-xs, 12px);
       cursor: pointer;
     }
     .pending button {
-      height: var(--ak-control-h, 28px);
+      height: var(--ak-control-h, 32px);
       padding: 0 var(--ak-space-3);
       border: 1px solid var(--ak-border);
       background: var(--ak-surface-2);
       color: var(--ak-text);
       font: inherit;
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
       border-radius: var(--ak-radius-sm, 6px);
       cursor: pointer;
       box-sizing: border-box;
@@ -115,7 +121,7 @@ export class AkOverviewBar extends LitElement {
     }
     .apply-result {
       padding: var(--ak-space-2) var(--ak-space-3);
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
       white-space: pre-wrap;
       background: var(--ak-surface);
       border: 1px solid var(--ak-border);
@@ -129,39 +135,53 @@ export class AkOverviewBar extends LitElement {
       color: var(--ak-text);
     }
 
-    /* Daemon overview: an explicit grid, never flex-wrap. Fixed breakpoints:
+    /* Daemon overview: an explicit grid, never flex-wrap. Fixed breakpoints
      *   ≥1120px — one row of six columns;
      *   720–1119px — two rows (config/uptime/monitor, then CPU/mem/refresh);
      *   ≤720px — two columns so nothing is pushed off-screen.
-     * No version cell: the daemon version lives only in the sidebar brand
-     * slot (webui-ui: 品牌位版本号与关于对话框). No margin-left:auto anywhere:
-     * a lone control cannot jump to a row's right edge (webui-visual-system:
-     * 断点行为). */
+     * Metric values never truncate: at a narrow width the bar folds into the
+     * next row instead of ellipsising a number
+     * (webui-visual-system: 顶栏指标完整显示). Only the config path is allowed
+     * to truncate — a path is not a metric. No version cell: the daemon
+     * version lives only in the sidebar brand slot (webui-ui: 品牌位版本号与
+     * 关于对话框). No margin-left:auto anywhere: a lone control cannot jump to
+     * a row's right edge (webui-visual-system: 断点行为). */
     .bar {
       display: grid;
       grid-template-areas: 'config uptime monitor cpu mem refresh';
+      /* The CPU/memory tracks are floors big enough for label + value + a
+         decorative meter, so no value is squeezed below its content width. */
       grid-template-columns:
         minmax(0, 1fr) max-content max-content
-        minmax(160px, 0.9fr) minmax(180px, 1fr) max-content;
+        minmax(150px, 0.85fr) minmax(210px, 1fr) max-content;
       align-items: center;
       gap: var(--ak-space-2);
       padding: var(--ak-space-2) var(--ak-space-3);
       background: var(--ak-surface);
       border: 1px solid var(--ak-border);
       border-radius: var(--ak-radius-lg, 10px);
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
       color: var(--ak-text-dim);
     }
     @media (max-width: 1119.98px) {
       .bar {
         grid-template-areas:
-          'config uptime monitor refresh'
-          'cpu cpu mem mem refresh';
-        /* Only the config path stretches; every metric track stays at its
-           natural width and the refresh control spans both rows. This keeps
-           row 1 free of a wide empty hole while the CPU/memory meters get the
-           width they need on row 2. */
-        grid-template-columns: minmax(0, 1fr) max-content max-content max-content;
+          'config uptime monitor'
+          'cpu mem refresh';
+        /* Row 1 keeps the config path as the only flexible track (a path may
+           ellipsise). Row 2 gives CPU the stretchy track — its meter absorbs
+           the slack — while memory and the refresh control size to content,
+           so neither a value nor the refresh selector is ever squeezed out. */
+        grid-template-columns: minmax(0, 1fr) max-content max-content;
+      }
+    }
+    /* Below 900px the two meter bars give way to their numbers: they are
+       decoration (role=presentation), and dropping them is what keeps every
+       metric value and the refresh control inside the row at 820px without
+       an ellipsis. The values themselves never shrink. */
+    @media (max-width: 899.98px) {
+      .bar .meter {
+        display: none;
       }
     }
     @media (max-width: 719.98px) {
@@ -198,29 +218,34 @@ export class AkOverviewBar extends LitElement {
       grid-area: mem;
     }
     .item .k {
-      font-size: var(--ak-fs-xs, 0.72rem);
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ak-text-faint);
+      /* Metric labels are explanatory text: sm step, secondary colour, no
+         upper-casing (webui-visual-system: 文字对比度与标签语言). */
+      font-size: var(--ak-fs-sm, 13px);
+      color: var(--ak-text-dim);
       flex: 0 0 auto;
     }
+    /* A metric value never shrinks: if the track is too tight the label or
+       the decorative meter gives way, not the number
+       (webui-visual-system: 顶栏指标完整显示). */
     .item .v {
-      min-width: 0;
+      flex: 0 0 auto;
       color: var(--ak-text);
       font-variant-numeric: tabular-nums;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     /* A long config path truncates instead of widening the row; the title
-       attribute on the item keeps the full path reachable. */
+       attribute on the item keeps the full path reachable. A path is a
+       location, not a metric — it is the only value allowed to ellipsise. */
     .config .v {
       flex: 0 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .meter {
       position: relative;
       flex: 1 1 48px;
       height: 4px;
-      min-width: 32px;
+      min-width: 0;
       align-self: center;
       border-radius: var(--ak-radius-full);
       background: var(--ak-surface-3);
@@ -244,21 +269,19 @@ export class AkOverviewBar extends LitElement {
       gap: var(--ak-space-2);
     }
     .refresh select {
-      height: var(--ak-control-h, 28px);
+      height: var(--ak-control-h, 32px);
       padding: 0 var(--ak-space-2);
       background: var(--ak-surface-2);
       color: var(--ak-text);
       border: 1px solid var(--ak-border);
       border-radius: var(--ak-radius-sm, 6px);
       font: inherit;
-      font-size: var(--ak-fs-sm, 0.8rem);
+      font-size: var(--ak-fs-sm, 13px);
       box-sizing: border-box;
     }
     .refresh label {
-      font-size: var(--ak-fs-xs, 0.72rem);
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ak-text-faint);
+      font-size: var(--ak-fs-sm, 13px);
+      color: var(--ak-text-dim);
     }
   `
 
@@ -387,7 +410,8 @@ export class AkOverviewBar extends LitElement {
           <span class="v">${daemon?.config_source ?? '—'}</span>
         </span>
         <span class="item uptime"
-          ><span class="k">运行</span><span class="v">${formatUptime(daemon?.uptime_secs)}</span></span
+          ><span class="k">运行时长</span
+          ><span class="v">${formatUptime(daemon?.uptime_secs)}</span></span
         >
         <span class="item monitor"
           ><span class="k">巡检</span

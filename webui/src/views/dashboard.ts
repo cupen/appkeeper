@@ -62,20 +62,22 @@ export class AkDashboard extends LitElement {
       .page-head {
         margin-bottom: 0;
       }
+      /* Transport banners: tone in the border, explanatory text on the
+         regular token so it clears 4.5:1 in both themes
+         (webui-visual-system: 文字对比度与标签语言). */
       .banner {
         padding: var(--ak-space-2) var(--ak-space-3);
         border-radius: var(--ak-radius-sm);
         font-size: var(--ak-fs-sm);
+        background: var(--ak-surface);
+        color: var(--ak-text);
+        border: 1px solid var(--ak-border);
       }
       .banner[data-mode='poll'] {
-        background: color-mix(in srgb, var(--ak-status-working) 12%, transparent);
-        color: var(--ak-status-working);
-        border: 1px solid var(--ak-status-working-border, transparent);
+        border-color: var(--ak-status-working-border, var(--ak-border));
       }
       .banner[data-mode='offline'] {
-        background: var(--ak-status-failed-bg);
-        color: var(--ak-status-failed);
-        border: 1px solid var(--ak-status-failed-border);
+        border-color: var(--ak-status-failed-border);
       }
       ak-program-table {
         display: block;

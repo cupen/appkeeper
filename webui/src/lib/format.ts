@@ -56,6 +56,59 @@ export function formatWindow(secs: number): string {
   return `${secs / 3600}h`
 }
 
+/** Action duration: milliseconds below one second, seconds above. */
+export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+/** Common POSIX signal names for the readable last-exit text. */
+const SIGNAL_NAMES: Record<number, string> = {
+  1: 'SIGHUP',
+  2: 'SIGINT',
+  3: 'SIGQUIT',
+  6: 'SIGABRT',
+  9: 'SIGKILL',
+  13: 'SIGPIPE',
+  15: 'SIGTERM',
+}
+
+/**
+ * Readable "last exit" sentence (webui-ui: 上次退出以可读文案呈现). Uses only
+ * the structured `last_exit_*` fields — the raw `last_exit` status string is
+ * locale-dependent and never parsed (design D5). A failed start reports the
+ * daemon-authored reason verbatim; otherwise the sentence names the exit code
+ * or terminating signal plus how long that run lasted.
+ *
+ * Returns `null` when none of the four fields carries anything.
+ */
+export function formatLastExit(p: {
+  last_exit_code?: number | null
+  last_exit_signal?: number | null
+  last_exit_duration_secs?: number | null
+  last_exit_error?: string | null
+}): string | null {
+  const error = p.last_exit_error?.trim()
+  if (error) return error
+  const suffix = formatRunDuration(p.last_exit_duration_secs)
+  if (p.last_exit_code !== null && p.last_exit_code !== undefined) {
+    return `退出码 ${p.last_exit_code}${suffix}`
+  }
+  if (p.last_exit_signal !== null && p.last_exit_signal !== undefined) {
+    const name = SIGNAL_NAMES[p.last_exit_signal]
+    return `终止信号 ${p.last_exit_signal}${name ? `（${name}）` : ''}${suffix}`
+  }
+  return null
+}
+
+/** "（运行 4.5s）" below ten seconds, whole seconds above; empty when absent. */
+function formatRunDuration(secs: number | null | undefined): string {
+  if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) return ''
+  const shown = secs < 10 ? secs.toFixed(1) : String(Math.round(secs))
+  return `（运行 ${shown}s）`
+}
+
 /** A label for the backend lifecycle states (glyph + word, a11y). */
 export function stateGlyph(state: string): string {
   switch (state) {

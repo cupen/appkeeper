@@ -7,7 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import './program-table.js'
-import type { AkProgramTable, ProgramSelectDetail } from './program-table.js'
+import { AkProgramTable, type ProgramSelectDetail } from './program-table.js'
 import type { AkActionMenu } from './action-menu.js'
 import type { ConsoleStore } from '../lib/store.js'
 import type { ProgramInfo } from '../lib/types.js'
@@ -123,11 +123,11 @@ describe('program-table', () => {
       '程序',
       '状态',
       '重启',
-      'uptime',
+      '运行时长',
       'CPU',
       '内存',
-      'stdout/s',
-      'stderr/s',
+      '输出/秒',
+      '错误/秒',
       '',
     ])
     plain.remove()
@@ -138,11 +138,11 @@ describe('program-table', () => {
       '应用',
       '状态',
       '重启',
-      'uptime',
+      '运行时长',
       'CPU',
       '内存',
-      'stdout/s',
-      'stderr/s',
+      '输出/秒',
+      '错误/秒',
       '',
     ])
     withApp.remove()
@@ -469,5 +469,97 @@ describe('program-table', () => {
       '该应用没有声明任何程序',
     )
     empty.remove()
+  })
+
+  // -- refine-webui-visual-actions 4.5 / 4.1: row tail + custom actions -----
+
+  it('keeps the ⋯ visible but weak by default and strengthens on hover/focus', () => {
+    const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
+    // Not zero opacity anymore: the trigger is resident.
+    expect(cssText).toMatch(/\.row-actions\s*\{[^}]*opacity:\s*0\.45/)
+    expect(cssText).toMatch(/tbody tr:hover \.row-actions,[\s\S]{0,80}opacity:\s*1/)
+    expect(cssText).toMatch(/tbody tr:focus-within \.row-actions[\s\S]{0,80}opacity:\s*1/)
+    // The action column width is reserved in both states → no column shift.
+    expect(cssText).toMatch(/th\.ops,[\s\S]{0,40}td\.ops\s*\{[^}]*width:\s*56px/)
+  })
+
+  it('keeps the ⋯ menu for a stopping program that declares custom actions', async () => {
+    const { store } = stubStore()
+    const el = await mount({
+      store,
+      programs: [
+        program('web', {
+          state: 'stopping',
+          actions: [
+            { name: 'migrate', command: 'db migrate', timeout: 30 },
+            { name: 'rebuild', command: 'make', timeout: 5 },
+          ],
+        }),
+      ],
+    })
+    const trigger = el.shadowRoot!.querySelector<HTMLButtonElement>('td.ops .op-trigger')!
+    expect(trigger).not.toBeNull()
+    trigger.click()
+    await el.updateComplete
+    expect(menuItems(el).map((b) => b.dataset.kind)).toEqual(['action', 'action'])
+    expect(menuItems(el).map((b) => b.dataset.action)).toEqual(['migrate', 'rebuild'])
+    el.remove()
+  })
+
+  it('right-clicking a stopping row with custom actions opens the menu', async () => {
+    const { store } = stubStore()
+    const el = await mount({
+      store,
+      programs: [
+        program('web', {
+          state: 'stopping',
+          actions: [{ name: 'rebuild', command: 'make', timeout: 5 }],
+        }),
+      ],
+    })
+    const { prevented } = await openMenuByRowClick(el)
+    expect(prevented).toBe(true)
+    expect(menuEl(el).isOpen).toBe(true)
+    el.remove()
+  })
+
+  // -- refine-webui-visual-actions 5.3: no per-state row tinting ------------
+
+  it('never tags a row with a status background class (badge + fatal marker only)', async () => {
+    const el = await mount({
+      programs: [
+        program('sick', { state: 'fatal', fatal_reason: 'restart budget exhausted' }),
+        program('waiting', { state: 'backoff', restart_backoff: 5 }),
+        program('busy', { state: 'running' }),
+        program('done', { state: 'exited' }),
+      ],
+    })
+    const rows = [...el.shadowRoot!.querySelectorAll('tbody tr[data-program]')]
+    expect(rows).toHaveLength(4)
+    for (const row of rows) {
+      // Rows carry identity/data hooks only — no state-derived class names.
+      expect(row.getAttribute('class')).toBeNull()
+      expect([...row.classList]).toEqual([])
+    }
+    // State stays a data attribute (CSS/test hook), never a background class.
+    expect(rows.map((r) => r.getAttribute('data-status'))).toEqual([
+      'fatal',
+      'backoff',
+      'running',
+      'exited',
+    ])
+    el.remove()
+  })
+
+  it('paints no state background on any row, and keeps every row the same height', () => {
+    const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
+    // No row-background rule keyed on status or on the fatal flag.
+    expect(cssText).not.toMatch(/tr\[data-status=[^\]]*\]\s*\{[^}]*background/)
+    expect(cssText).not.toMatch(/tr\[data-fatal[^\]]*\]\s*\{[^}]*background/)
+    // The fatal marker is a leading inset shadow on the first cell only.
+    expect(cssText).toMatch(/tr\[data-fatal='true'\] td:first-child\s*\{[^}]*inset 3px 0 0/)
+    // A reason rides the badge's line instead of stacking a second row line.
+    expect(cssText).toMatch(/\.status \.note\s*\{[^}]*display:\s*inline-block/)
+    expect(cssText).not.toMatch(/\.status \.note\s*\{[^}]*display:\s*block/)
   })
 })

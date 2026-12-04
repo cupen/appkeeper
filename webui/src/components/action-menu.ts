@@ -6,9 +6,11 @@
  * state machine, confirmation step and action colours cannot drift between
  * surfaces (design D1):
  *
- * - `closed → open → confirming(stop|restart) → busy`; `start` is loss-free
- *   and runs straight from `open`, `stop`/`restart` morph the same overlay
- *   into an inline confirm step (program name + action-coloured button).
+ * - `closed → open → confirming(stop|restart|action) → busy`; `start` is
+ *   loss-free and runs straight from `open`, `stop`/`restart` morph the same
+ *   overlay into an inline confirm step (program name + action-coloured
+ *   button), and a declared custom action morphs it into a confirm step that
+ *   names the action and shows the command it will run (design D2).
  * - Esc walks back one level at a time (confirming → open → closed) and the
  *   final close hands focus back to the trigger.
  * - The overlay is `position: fixed`; scroll (captured), resize and a
@@ -16,20 +18,27 @@
  * - Actions run through the injected store (`/api/programs/<name>/<action>`);
  *   the outcome is re-raised as `program-action-result` (ok/text) for the
  *   owning surface's existing feedback channel — this component stays silent
- *   about success/failure itself.
+ *   about success/failure itself. Custom actions go through
+ *   `store.runAction` instead: the global result panel owns their feedback
+ *   (design D4), while this menu only shows the busy state.
  * - Action colours reuse the status token families (design D3): start green
  *   (`--ak-status-done*`), restart amber (`--ak-status-working*`), stop red
- *   (`--ak-status-failed*`). Colour is never the only channel — every item
- *   keeps its action word and a shape-distinct glyph (▶/⟳/■).
+ *   (`--ak-status-failed*`). Custom actions are neutral — they never borrow a
+ *   lifecycle action colour. Colour is never the only channel — every item
+ *   keeps its action word and a shape-distinct glyph (▶/⟳/■/⚙).
  */
 
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 import { consoleStore, type ConsoleStore } from '../lib/store.js'
 import type { ProgramInfo } from '../lib/types.js'
+import { scrollbarStyles } from '../styles/shared.js'
 
 export type ProgramAction = 'start' | 'stop' | 'restart'
 export type MenuPhase = 'closed' | 'open' | 'confirming' | 'busy'
+
+/** The confirm step stops/restarts a lifecycle verb or runs a custom action. */
+export type MenuConfirmKind = 'stop' | 'restart' | 'action'
 
 export const ACTION_LABEL: Record<ProgramAction, string> = {
   start: '启动',
@@ -57,6 +66,21 @@ export function actionsFor(state: string): ProgramAction[] {
   return ['start']
 }
 
+/**
+ * Whether a program has any menu at all (design D3): either a lifecycle
+ * verb matches its state, or it declares custom actions — which every state
+ * offers, including the transitional ones. Surfaces use this (not
+ * {@link actionsFor}) to decide whether the ⋯ trigger exists.
+ */
+export function hasMenuActions(
+  p: Pick<ProgramInfo, 'state' | 'actions'>,
+): boolean {
+  return actionsFor(p.state).length > 0 || (p.actions?.length ?? 0) > 0
+}
+
+/** Custom action glyph: neutral, distinct from the three lifecycle shapes. */
+export const CUSTOM_ACTION_ICON = '⚙'
+
 export interface ProgramActionResultDetail {
   ok: boolean
   text: string
@@ -77,7 +101,11 @@ export class AkActionMenu extends LitElement {
   @state() private phase: MenuPhase = 'closed'
   @state() private program: ProgramInfo | null = null
   /** Meaningful only while `phase === 'confirming'`. */
-  @state() private confirmKind: 'stop' | 'restart' = 'stop'
+  @state() private confirmKind: MenuConfirmKind = 'stop'
+  /** Custom action being confirmed (only while `confirmKind === 'action'`). */
+  @state() private confirmAction: string | null = null
+  /** Custom action currently running (busy label on its item). */
+  @state() private busyAction: string | null = null
   @state() private posX = 0
   @state() private posY = 0
 
@@ -88,6 +116,8 @@ export class AkActionMenu extends LitElement {
   private closedAt = -Infinity
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       display: contents;
     }
@@ -111,7 +141,8 @@ export class AkActionMenu extends LitElement {
       width: 100%;
       box-sizing: border-box;
       padding: 0 var(--ak-space-3);
-      height: 32px;
+      height: var(--ak-control-h);
+      box-sizing: border-box;
       border: 1px solid transparent;
       border-radius: var(--ak-radius-sm, 6px);
       background: transparent;
@@ -155,6 +186,25 @@ export class AkActionMenu extends LitElement {
       background: color-mix(in srgb, var(--ak-status-failed) 24%, transparent);
       border-color: var(--ak-status-failed-border);
     }
+    /* Declared custom actions are neutral words: no lifecycle action hue
+       (design D3). The separator marks the boundary after the built-ins. */
+    .menu-item[data-kind='action'] {
+      color: var(--ak-text);
+      background: transparent;
+      font-weight: 500;
+    }
+    /* The separator is a quiet rule, not a status or action colour. */
+    .menu-sep {
+      height: 1px;
+      margin: var(--ak-space-1) var(--ak-space-2);
+      background: var(--ak-border);
+    }
+    .menu-item[data-kind='action']:hover:not(:disabled),
+    .menu-item[data-kind='action']:focus-visible {
+      background: var(--ak-surface-2);
+      border-color: var(--ak-border-strong);
+      color: var(--ak-text-bright);
+    }
     .menu-item:disabled {
       opacity: 0.55;
       cursor: default;
@@ -179,13 +229,29 @@ export class AkActionMenu extends LitElement {
       color: var(--ak-text-bright);
       font-weight: 600;
     }
+    /* The command a custom action will run, verbatim (design D2). */
+    .confirm-command {
+      display: block;
+      padding: var(--ak-space-1) var(--ak-space-2);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-sm, 6px);
+      background: var(--ak-well);
+      color: var(--ak-text);
+      font-family: var(--ak-font-mono);
+      font-size: var(--ak-fs-sm);
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 8em;
+      overflow-y: auto;
+    }
     .confirm-buttons {
       display: flex;
       gap: var(--ak-space-2);
     }
     .confirm-action {
       flex: 1;
-      height: 30px;
+      height: var(--ak-control-h);
+      box-sizing: border-box;
       border: none;
       border-radius: var(--ak-radius-sm, 6px);
       font: inherit;
@@ -199,6 +265,11 @@ export class AkActionMenu extends LitElement {
     .confirm-action[data-kind='restart'] {
       background: var(--ak-status-working);
     }
+    /* Custom action: neutral accent, never a lifecycle action colour. */
+    .confirm-action[data-kind='action'] {
+      background: var(--ak-accent-strong);
+      color: var(--ak-accent-ink, #fff);
+    }
     .confirm-action:hover:not(:disabled) {
       filter: brightness(1.08);
     }
@@ -207,7 +278,8 @@ export class AkActionMenu extends LitElement {
       cursor: default;
     }
     .confirm-cancel {
-      height: 30px;
+      height: var(--ak-control-h);
+      box-sizing: border-box;
       padding: 0 var(--ak-space-3);
       border: 1px solid var(--ak-border);
       border-radius: var(--ak-radius-sm, 6px);
@@ -255,6 +327,40 @@ export class AkActionMenu extends LitElement {
    * simply retargets the same overlay.
    */
   openFor(program: ProgramInfo, x: number, y: number, trigger: HTMLElement | null = null): void {
+    this.attach(program, x, y, trigger)
+    this.phase = 'open'
+    // Focus enters the first enabled item (design D1: 打开时焦点入首个可用项).
+    this.focusFirstItem()
+  }
+
+  /**
+   * Open the shared overlay directly on the confirm step for one custom
+   * action (design D1: 详情页按钮直接把浮层置为确认步骤并锚定在按钮上).
+   * Both entry points therefore share one state machine and one confirm
+   * surface — the detail page never assembles its own.
+   */
+  openForAction(
+    program: ProgramInfo,
+    action: string,
+    x: number,
+    y: number,
+    trigger: HTMLElement | null = null,
+  ): void {
+    this.attach(program, x, y, trigger)
+    this.confirmKind = 'action'
+    this.confirmAction = action
+    this.phase = 'confirming'
+    this.updateComplete.then(() => {
+      this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus()
+    })
+  }
+
+  private attach(
+    program: ProgramInfo,
+    x: number,
+    y: number,
+    trigger: HTMLElement | null,
+  ): void {
     this.program = program
     this.posX = x
     this.posY = y
@@ -262,9 +368,6 @@ export class AkActionMenu extends LitElement {
       this.trigger = trigger ?? (document.activeElement as HTMLElement | null)
       this.attachCloseListeners()
     }
-    this.phase = 'open'
-    // Focus enters the first enabled item (design D1: 打开时焦点入首个可用项).
-    this.focusFirstItem()
     this.dispatchEvent(
       new CustomEvent<MenuToggleDetail>('menu-toggle', {
         detail: { open: true, program: program.name },
@@ -417,6 +520,22 @@ export class AkActionMenu extends LitElement {
       return
     }
     this.confirmKind = action
+    this.confirmAction = null
+    this.phase = 'confirming'
+    this.updateComplete.then(() => {
+      this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus()
+    })
+  }
+
+  /**
+   * Custom actions are always confirmed (design D2): the same overlay morphs
+   * into a step naming the action and showing its command. Nothing is sent
+   * before the confirm button.
+   */
+  private chooseCustom(name: string): void {
+    if (this.phase === 'busy') return
+    this.confirmKind = 'action'
+    this.confirmAction = name
     this.phase = 'confirming'
     this.updateComplete.then(() => {
       this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus()
@@ -463,12 +582,34 @@ export class AkActionMenu extends LitElement {
     )
   }
 
+  /**
+   * Run one custom action through the store. The overlay stays in the busy
+   * phase — the triggering item reads "执行中…" and nothing can fire twice —
+   * while the page itself remains interactive. The store owns the result
+   * (global panel) and the 409 one-liner, so the menu only closes.
+   */
+  private async runCustom(name: string): Promise<void> {
+    const program = this.program
+    if (!program || this.phase === 'busy') return
+    this.busyAction = name
+    this.phase = 'busy'
+    try {
+      await this.store.runAction(program.name, name)
+    } finally {
+      this.busyAction = null
+      this.close()
+    }
+  }
+
   render() {
     if (this.phase === 'closed' || !this.program) return nothing
     const p = this.program
     const busy = this.phase === 'busy'
     if (this.phase === 'confirming') {
-      const label = ACTION_LABEL[this.confirmKind]
+      if (this.confirmKind === 'action') return this.renderActionConfirm(p, busy)
+      const kind: 'stop' | 'restart' =
+        this.confirmKind === 'restart' ? 'restart' : 'stop'
+      const label = ACTION_LABEL[kind]
       return html`<div
         class="overlay"
         role="alertdialog"
@@ -482,9 +623,9 @@ export class AkActionMenu extends LitElement {
           <div class="confirm-buttons">
             <button
               class="confirm-action"
-              data-kind=${this.confirmKind}
+              data-kind=${kind}
               ?disabled=${busy}
-              @click=${() => void this.run(this.confirmKind)}
+              @click=${() => void this.run(kind)}
             >
               ${label}
             </button>
@@ -496,6 +637,10 @@ export class AkActionMenu extends LitElement {
       </div>`
     }
     const items = actionsFor(p.state)
+    // Declared custom actions always exist (design D3), including in the
+    // transient stopping phase; rendered in projection order — the daemon
+    // sorts them by name, so the UI never re-sorts.
+    const customs = p.actions ?? []
     return html`<div
       class="overlay"
       role="menu"
@@ -518,6 +663,59 @@ export class AkActionMenu extends LitElement {
           <span>${ACTION_LABEL[action]}</span>
         </button>`,
       )}
+      ${items.length > 0 && customs.length > 0
+        ? html`<div class="menu-sep" role="separator"></div>`
+        : nothing}
+      ${customs.map(
+        (a) => html`<button
+          class="menu-item"
+          role="menuitem"
+          data-kind="action"
+          data-action=${a.name}
+          data-program=${p.name}
+          aria-label=${`执行动作 ${p.name}.${a.name}`}
+          title=${`${a.name}：${a.command}`}
+          ?disabled=${busy}
+          @click=${() => this.chooseCustom(a.name)}
+        >
+          <span class="icon" aria-hidden="true">${CUSTOM_ACTION_ICON}</span>
+          <span>${busy && this.busyAction === a.name ? '执行中…' : a.name}</span>
+        </button>`,
+      )}
+    </div>`
+  }
+
+  /** Confirm step for one custom action: name + the exact command (D2). */
+  private renderActionConfirm(p: ProgramInfo, busy: boolean) {
+    const name = this.confirmAction ?? ''
+    const action = (p.actions ?? []).find((a) => a.name === name)
+    return html`<div
+      class="overlay"
+      role="alertdialog"
+      aria-label=${`确认执行 ${p.name}.${name}`}
+      style=${`left:${this.posX}px;top:${this.posY}px`}
+    >
+      <div class="confirm">
+        <span class="confirm-text">
+          确认执行 <strong>${p.name}.${name}</strong>？
+        </span>
+        ${action
+          ? html`<code class="confirm-command" title=${action.command}>${action.command}</code>`
+          : nothing}
+        <div class="confirm-buttons">
+          <button
+            class="confirm-action"
+            data-kind="action"
+            ?disabled=${busy}
+            @click=${() => void this.runCustom(name)}
+          >
+            执行
+          </button>
+          <button class="confirm-cancel" ?disabled=${busy} @click=${this.cancelConfirm}>
+            取消
+          </button>
+        </div>
+      </div>
     </div>`
   }
 }

@@ -24,11 +24,13 @@
   --ak-border: #212a3a;
   --ak-border-strong: #313d52;
 
-  /* Text hierarchy */
+  /* Text hierarchy. Every level clears 4.5:1 against all five surfaces
+   * (bg / surface / surface-2 / surface-3 / well) — enforced by
+   * src/styles/contrast.test.ts. faint is the weakest, never below that bar. */
   --ak-text-bright: #f3f6fb;
   --ak-text: #dde3ee;
   --ak-text-dim: #939db1;
-  --ak-text-faint: #5f6a80;
+  --ak-text-faint: #8791a4;
 
   /* Accent (indigo) */
   --ak-accent: #8b93ff;
@@ -82,17 +84,20 @@
   --ak-space-10: 40px;
 
   /* Type scale (theme-invariant; the light re-map below only changes colours
-   * and shadows). Four semantic levels: xs = auxiliary/labels, sm = badges and
-   * table headers, md = body, lg = section, xl = page title. */
-  --ak-fs-xs: 0.72rem;
-  --ak-fs-sm: 0.8rem;
-  --ak-fs-md: 0.875rem;
-  --ak-fs-lg: 1rem;
-  --ak-fs-xl: 1.25rem;
+   * and shadows). Six absolute px steps — |px| so the root font size can never
+   * drift the computed values: xs = minimum auxiliary/labels, sm = table
+   * headers and explanatory text, md = body, lg = section, xl = sub-page
+   * heading, 2xl = page title. */
+  --ak-fs-xs: 12px;
+  --ak-fs-sm: 13px;
+  --ak-fs-md: 14px;
+  --ak-fs-lg: 16px;
+  --ak-fs-xl: 18px;
+  --ak-fs-2xl: 24px;
 
   /* One control height for selects, buttons and checkboxes: toolbar rows and
-   * table action bars share a baseline instead of drifting (28px). */
-  --ak-control-h: 28px;
+   * table action bars share a baseline instead of drifting (32px). */
+  --ak-control-h: 32px;
 
   /* The single page gutter. `ak-app`'s main applies it once; the overview bar
    * and routed views carry zero horizontal padding of their own so their left
@@ -147,8 +152,8 @@
 
   --ak-text-bright: #0f131c;
   --ak-text: #1e2532;
-  --ak-text-dim: #5c6880;
-  --ak-text-faint: #9aa3b7;
+  --ak-text-dim: #4a5468;
+  --ak-text-faint: #5a6578;
 
   --ak-accent: #4750d8;
   --ak-accent-strong: #4750d8;

@@ -37,6 +37,17 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 
 static FOLLOWS: AtomicUsize = AtomicUsize::new(0);
 
+/// One declared custom action as it appears in the projection
+/// (control-plane spec: 程序投影的动作清单). `command` is the template as
+/// declared (variables are substituted only at spawn time), `timeout` the
+/// effective seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ProgramActionInfo {
+    pub name: String,
+    pub command: String,
+    pub timeout: u64,
+}
+
 /// Shared status projection: served as JSON by the control plane and
 /// re-used verbatim by the web console (`/api/*` + WS, MessagePack).
 ///
@@ -64,6 +75,24 @@ pub(crate) struct ProgramInfo {
     pub total_exits: u64,
     pub restart_backoff: f64,
     pub last_exit: Option<String>,
+    /// Structured exit information (control-plane spec: 退出信息结构化):
+    /// `last_exit_code` or `last_exit_signal` is set after an observed exit,
+    /// all three are `null` before the first one and after a run attempt that
+    /// produced no child (`last_exit_error` is set instead).
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
+    #[serde(default)]
+    pub last_exit_signal: Option<i32>,
+    #[serde(default)]
+    pub last_exit_duration_secs: Option<f64>,
+    /// Daemon-authored failure reason when the last run attempt produced no
+    /// child (sandbox preparation or spawn failure).
+    #[serde(default)]
+    pub last_exit_error: Option<String>,
+    /// Declared custom actions, sorted by name (control-plane spec:
+    /// 程序投影的动作清单); empty when none are declared.
+    #[serde(default)]
+    pub actions: Vec<ProgramActionInfo>,
     pub fatal_reason: Option<String>,
     pub wait_reason: Option<String>,
     /// CPU% normalized to the whole machine (0..=100).
@@ -178,17 +207,26 @@ fn daemon_info(st: &crate::supervisor::SupervisorState, sup: &Arc<Supervisor>) -
 /// One status snapshot for any consumer (control plane + web console).
 pub(crate) fn status_doc(sup: &Arc<Supervisor>) -> StatusDoc {
     let st = sup.state.lock().unwrap();
+    StatusDoc {
+        daemon: daemon_info(&st, sup),
+        programs: programs_snapshot(&st, sup),
+        pending: st.pending.clone(),
+    }
+}
+
+/// The program projection list shared by `/v1/status`, `/v1/programs` and
+/// [`status_doc`], sorted by (app, name).
+pub(crate) fn programs_snapshot(
+    st: &crate::supervisor::SupervisorState,
+    sup: &Arc<Supervisor>,
+) -> Vec<ProgramInfo> {
     let mut programs: Vec<ProgramInfo> = st
         .programs
         .values()
-        .map(|p| program_info_state(&st, p, Some(&sup.metrics)))
+        .map(|p| program_info_state(st, p, Some(&sup.metrics)))
         .collect();
     programs.sort_by(|a, b| (&a.app, &a.name).cmp(&(&b.app, &b.name)));
-    StatusDoc {
-        daemon: daemon_info(&st, sup),
-        programs,
-        pending: st.pending.clone(),
-    }
+    programs
 }
 
 /// `GET /v1/webui` (add-webui-launch-command D2/D10): the console's runtime
@@ -286,6 +324,20 @@ pub(crate) fn program_info(
         total_exits: p.total_exits(),
         restart_backoff: p.def.restart_backoff,
         last_exit: p.last_exit().map(String::from),
+        last_exit_code: p.last_exit_code(),
+        last_exit_signal: p.last_exit_signal(),
+        last_exit_duration_secs: p.last_exit_duration_secs(),
+        last_exit_error: p.last_exit_error().map(String::from),
+        actions: p
+            .def
+            .actions
+            .iter()
+            .map(|(name, a)| ProgramActionInfo {
+                name: name.clone(),
+                command: a.command.clone(),
+                timeout: a.timeout,
+            })
+            .collect(),
         fatal_reason: p.fatal_reason().map(String::from),
         wait_reason: p.wait_reason(),
         cpu_percent: m.cpu_percent,
@@ -574,17 +626,11 @@ fn handle_connection(sup: &Arc<Supervisor>, stream: Box<dyn Conn>) {
         ("GET", ["v1", "health"]) => json_bytes(200, serde_json::json!({"status": "ok"})),
         ("GET", ["v1", "status"]) => {
             let st = sup.state.lock().unwrap();
-            let mut programs: Vec<ProgramInfo> = st
-                .programs
-                .values()
-                .map(|p| program_info_state(&st, p, Some(&sup.metrics)))
-                .collect();
-            programs.sort_by(|a, b| (&a.app, &a.name).cmp(&(&b.app, &b.name)));
             json_bytes(
                 200,
                 StatusDoc {
                     daemon: daemon_info(&st, sup),
-                    programs,
+                    programs: programs_snapshot(&st, sup),
                     pending: st.pending.clone(),
                 },
             )
@@ -595,13 +641,10 @@ fn handle_connection(sup: &Arc<Supervisor>, stream: Box<dyn Conn>) {
         ("GET", ["v1", "webui"]) => json_bytes(200, webui_status_json(sup)),
         ("GET", ["v1", "programs"]) => {
             let st = sup.state.lock().unwrap();
-            let mut programs: Vec<ProgramInfo> = st
-                .programs
-                .values()
-                .map(|p| program_info_state(&st, p, Some(&sup.metrics)))
-                .collect();
-            programs.sort_by(|a, b| (&a.app, &a.name).cmp(&(&b.app, &b.name)));
-            json_bytes(200, serde_json::json!({ "programs": programs }))
+            json_bytes(
+                200,
+                serde_json::json!({ "programs": programs_snapshot(&st, sup) }),
+            )
         }
         ("GET", ["v1", "programs", name]) => {
             let st = sup.state.lock().unwrap();
@@ -883,32 +926,80 @@ fn post_signal(sup: &Arc<Supervisor>, name: &str, body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Failure to start or carry out a custom action. The status mapping lives
+/// here so `/v1` and `/api` cannot drift (webui-api spec: 同构的错误语义).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ActionError {
+    UnknownProgram(String),
+    UnknownAction { program: String, action: String },
+    AlreadyRunning { program: String, action: String },
+    Worker(String),
+}
+
+impl ActionError {
+    pub(crate) fn http_status(&self) -> u16 {
+        match self {
+            ActionError::UnknownProgram(_) | ActionError::UnknownAction { .. } => 404,
+            ActionError::AlreadyRunning { .. } => 409,
+            ActionError::Worker(_) => 500,
+        }
+    }
+}
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ActionError::UnknownProgram(program) => write!(f, "unknown program {program:?}"),
+            ActionError::UnknownAction { program, action } => {
+                write!(f, "program {program:?} declares no action {action:?}")
+            }
+            ActionError::AlreadyRunning { program, action } => write!(
+                f,
+                "action {program}.{action} is already running (mutual exclusion, no queueing)"
+            ),
+            ActionError::Worker(message) => f.write_str(message),
+        }
+    }
+}
+
 /// `POST /v1/programs/{name}/actions/{action}` — run a declared custom
 /// action on a worker thread and wait synchronously until it finishes or
 /// times out. Errors map: unknown program/action → 404, same action already
 /// running → 409. A timed-out action is reported in the result body
 /// (`timed_out: true`) — the tree was killed, the daemon stayed responsive.
-fn run_custom_action(sup: &Arc<Supervisor>, program: &str, action: &str) -> Vec<u8> {
+pub(crate) fn run_custom_action(sup: &Arc<Supervisor>, program: &str, action: &str) -> Vec<u8> {
+    match execute_custom_action(sup, program, action) {
+        Ok(result) => json_bytes(200, result),
+        Err(e) => err_bytes(e.http_status(), &e.to_string()),
+    }
+}
+
+/// The one custom-action execution path shared by `/v1` and `/api`: worker
+/// thread, synchronous wait, per-(program, action) mutual exclusion without
+/// queueing. Callers only map [`ActionError`] to their transport.
+pub(crate) fn execute_custom_action(
+    sup: &Arc<Supervisor>,
+    program: &str,
+    action: &str,
+) -> Result<crate::action::ActionResult, ActionError> {
     let (spec, ctx) = {
         let st = sup.state.lock().unwrap();
         let Some(p) = st.programs.get(program) else {
-            return err_bytes(404, &format!("unknown program {program:?}"));
+            return Err(ActionError::UnknownProgram(program.to_string()));
         };
         let Some(spec) = p.def.actions.get(action) else {
-            return err_bytes(
-                404,
-                &format!("program {program:?} declares no action {action:?}"),
-            );
+            return Err(ActionError::UnknownAction {
+                program: program.to_string(),
+                action: action.to_string(),
+            });
         };
         (spec.clone(), crate::supervisor::run_context(&st))
     };
     let Ok(guard) = sup.actions.try_begin(program, action) else {
-        return err_bytes(
-            409,
-            &format!(
-                "action {program}.{action} is already running (mutual exclusion, no queueing)"
-            ),
-        );
+        return Err(ActionError::AlreadyRunning {
+            program: program.to_string(),
+            action: action.to_string(),
+        });
     };
     let (tx, rx) = mpsc::channel();
     let (prog, act) = (program.to_string(), action.to_string());
@@ -930,14 +1021,16 @@ fn run_custom_action(sup: &Arc<Supervisor>, program: &str, action: &str) -> Vec<
         })
         .is_ok();
     if !spawned {
-        return err_bytes(500, "failed to spawn action worker");
+        return Err(ActionError::Worker("failed to spawn action worker".into()));
     }
     let wait = Duration::from_secs(timeout_secs.max(1))
         .saturating_add(Duration::from_secs(15))
         .min(Duration::from_secs(3600));
     match rx.recv_timeout(wait) {
-        Ok(result) => json_bytes(200, result),
-        Err(_) => err_bytes(500, "action worker did not answer in time"),
+        Ok(result) => Ok(result),
+        Err(_) => Err(ActionError::Worker(
+            "action worker did not answer in time".into(),
+        )),
     }
 }
 
@@ -1926,6 +2019,15 @@ mod tests {
             total_exits: 0,
             restart_backoff: 1.0,
             last_exit: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_exit_duration_secs: None,
+            last_exit_error: None,
+            actions: vec![ProgramActionInfo {
+                name: "rebuild".into(),
+                command: "cargo build".into(),
+                timeout: 120,
+            }],
             fatal_reason: None,
             wait_reason: None,
             cpu_percent: Some(42.1),
@@ -4225,5 +4327,163 @@ mod tests {
         drop(sup.state.lock().unwrap());
         sup.request_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon state carrying one program that declares two custom actions,
+    /// used by the projection-shape tests below.
+    fn sup_with_actions(tag: &str) -> (Arc<Supervisor>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("ak-test-actions-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let raw: AppRaw = toml::from_str(
+            "[program.act]\ncommand = \"true\"\n\n\
+             [program.act.action.rebuild]\ncommand = \"cargo build --release\"\ntimeout = 120\n\n\
+             [program.act.action.lint]\ncommand = \"cargo clippy\"\ntimeout = 60\n",
+        )
+        .unwrap();
+        let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
+        let def = app.programs.into_iter().next().unwrap();
+        let sup = Supervisor::new(crate::config::DaemonConfig::default(), &dir).unwrap();
+        let program = ManagedProgram::new(def, dir.join("logs"), 100);
+        sup.state
+            .lock()
+            .unwrap()
+            .programs
+            .insert("act".into(), program);
+        (sup, dir)
+    }
+
+    /// control-plane spec: the projection carries `actions` (sorted by name,
+    /// original command template) and the structured exit fields, and both
+    /// `/v1/status` and `/v1/programs` derive from the same list.
+    #[test]
+    fn projection_carries_actions_and_structured_exit_info() {
+        let (sup, dir) = sup_with_actions("shape");
+        let doc = serde_json::to_value(status_doc(&sup)).unwrap();
+        let entry = &doc["programs"][0];
+        assert_eq!(entry["actions"][0]["name"], "lint");
+        assert_eq!(entry["actions"][0]["command"], "cargo clippy");
+        assert_eq!(entry["actions"][0]["timeout"], 60);
+        assert_eq!(entry["actions"][1]["name"], "rebuild");
+        assert_eq!(entry["actions"][1]["command"], "cargo build --release");
+        assert_eq!(entry["actions"][1]["timeout"], 120);
+        assert!(entry["last_exit_code"].is_null(), "{entry}");
+        assert!(entry["last_exit_signal"].is_null(), "{entry}");
+        assert!(entry["last_exit_duration_secs"].is_null(), "{entry}");
+        assert!(entry["last_exit_error"].is_null(), "{entry}");
+
+        let st = sup.state.lock().unwrap();
+        let listed = serde_json::to_value(serde_json::json!({
+            "programs": programs_snapshot(&st, &sup),
+        }))
+        .unwrap();
+        assert_eq!(listed["programs"][0]["actions"], entry["actions"]);
+        assert_eq!(
+            listed["programs"][0]["last_exit_code"],
+            entry["last_exit_code"]
+        );
+        assert_eq!(
+            listed["programs"][0]["last_exit_signal"],
+            entry["last_exit_signal"]
+        );
+        assert_eq!(
+            listed["programs"][0]["last_exit_duration_secs"],
+            entry["last_exit_duration_secs"]
+        );
+        assert_eq!(
+            listed["programs"][0]["last_exit_error"],
+            entry["last_exit_error"]
+        );
+        drop(st);
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// control-plane spec: the projection is exercised through the real
+    /// request handler, not just `status_doc`/`programs_snapshot`. Both
+    /// `GET /v1/status` and `GET /v1/programs` must carry `actions` and the
+    /// four structured exit fields for the same program.
+    #[test]
+    fn http_projection_carries_actions_and_structured_exit_info() {
+        let (sup, dir, endpoint) = serve_harness("projection-http");
+        let raw: AppRaw = toml::from_str(
+            "[program.act]\ncommand = \"true\"\n\n\
+             [program.act.action.rebuild]\ncommand = \"cargo build --release\"\ntimeout = 120\n\n\
+             [program.act.action.lint]\ncommand = \"cargo clippy\"\ntimeout = 60\n",
+        )
+        .unwrap();
+        let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
+        let def = app.programs.into_iter().next().unwrap();
+        sup.state.lock().unwrap().programs.insert(
+            "act".into(),
+            ManagedProgram::new(def, dir.join("logs"), 100),
+        );
+
+        let body = |resp: &str| -> serde_json::Value {
+            let (_, body) = resp
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("response has headers and a body: {resp}"));
+            serde_json::from_str(body).expect("the response body is JSON")
+        };
+
+        let status = endpoint.get("/v1/status");
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let entry = &body(&status)["programs"][0];
+        assert_eq!(entry["actions"][0]["name"], "lint");
+        assert_eq!(entry["actions"][0]["command"], "cargo clippy");
+        assert_eq!(entry["actions"][0]["timeout"], 60);
+        assert_eq!(entry["actions"][1]["name"], "rebuild");
+        for field in [
+            "last_exit_code",
+            "last_exit_signal",
+            "last_exit_duration_secs",
+            "last_exit_error",
+        ] {
+            assert!(
+                entry.get(field).is_some() && entry[field].is_null(),
+                "{field} must be present and null before a run: {entry}"
+            );
+        }
+
+        let listed = endpoint.get("/v1/programs");
+        assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+        let listed = &body(&listed)["programs"][0];
+        assert_eq!(listed["actions"], entry["actions"]);
+        for field in [
+            "last_exit_code",
+            "last_exit_signal",
+            "last_exit_duration_secs",
+            "last_exit_error",
+        ] {
+            assert_eq!(listed[field], serde_json::Value::Null, "{field}: {listed}");
+        }
+
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// webui-api spec: `/v1` and `/api` share the execution path, so the
+    /// error statuses come from one mapping (404 unknown program/action,
+    /// 409 already running).
+    #[test]
+    fn action_errors_map_to_one_http_status_table() {
+        assert_eq!(ActionError::UnknownProgram("p".into()).http_status(), 404);
+        assert_eq!(
+            ActionError::UnknownAction {
+                program: "p".into(),
+                action: "a".into()
+            }
+            .http_status(),
+            404
+        );
+        assert_eq!(
+            ActionError::AlreadyRunning {
+                program: "p".into(),
+                action: "a".into()
+            }
+            .http_status(),
+            409
+        );
     }
 }

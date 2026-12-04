@@ -83,7 +83,9 @@ stdout/stderr 落盘、Ctrl+C / SIGTERM 优雅停机、Windows Job Object 清理
   MessagePack 二进制帧）；`GET /v1/webui` 是 token 唯一出口（受控制面准入），
   `src/webui_open.rs` 是 `ak webui` 与 shell `open` 共用的 URL 构造/探活/浏览器启动；
   `POST /api/apps/<app>/remove` 与 `/v1` 同构（同一 `Command::Remove` 与结果类型，
-  `/ws` 增量帧新增 `removed`（程序名）与 `apps_gone`（app 名）让前端收敛）。
+  `/ws` 增量帧新增 `removed`（程序名）与 `apps_gone`（app 名）让前端收敛）；
+  `POST /api/programs/<name>/actions/<action>` 同样调 `/v1` 用的同一动作执行函数
+  （三段路由，与两段的 `/api/programs/<name>/<action>` 不冲突）。
 - `src/assets.rs` — `rust-embed` 内嵌 webui `dist/`。
 - `webui/` — Web 控制台前端（pnpm + Vite + TypeScript + Lit），release 构建
   后 `dist/` 经 rust-embed 嵌入二进制；dist 不提交。build.rs 在 release（或
@@ -94,7 +96,13 @@ stdout/stderr 落盘、Ctrl+C / SIGTERM 优雅停机、Windows Job Object 清理
   `localStorage['ak.webui.token']`）+ `components/credential-gate.ts`
   构成 token 会话的前端配合；App 概况页的「移除应用」走 `lib/api.ts` 的
   `removeApp`，确认框说明删除边界且不自动 stop，成功后 `store` 记录
-  `removedApps`/`flash` 并由 app-shell 收敛导航。
+  `removedApps`/`flash` 并由 app-shell 收敛导航。自定义动作入口两处共用
+  `components/action-menu.ts`（行尾 `⋯`/右键菜单在内置动词后分隔列出自定义动作，
+  详情页 `views/program-detail.ts` 的动作区点击直接把浮层置为确认步骤），结果由
+  外壳层的 `components/action-results.ts` 全局面板呈现（跨路由保留、逐项关闭）；
+  投影字段 `actions`（name/command/timeout，按名排序）与 `last_exit_*` 结构化退出
+  信息在 `lib/types.ts` 消费，视觉取值统一在 `styles/tokens.css`（字号 12/13/14/
+  16/18/24px、控件高 32px，`styles/contrast.test.ts` 锁对比度）。
 
 ## Build & Run
 

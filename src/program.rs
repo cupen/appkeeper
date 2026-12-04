@@ -99,6 +99,15 @@ pub struct ManagedProgram {
     /// The Display string is locale/toolchain-dependent ("exit code" vs
     /// "exit status"), so restart decisions must not parse it.
     last_code: Option<i32>,
+    /// Signal number when the last child was killed instead of exiting
+    /// (unix only; always `None` on Windows).
+    last_signal: Option<i32>,
+    /// How long the last observed child ran, in seconds (control-plane spec:
+    /// 退出信息结构化).
+    last_duration_secs: Option<f64>,
+    /// Why the last run attempt produced no child (sandbox preparation or
+    /// spawn failure); cleared by the next observed exit.
+    last_error: Option<String>,
     fatal_reason: Option<String>,
     pumps: Option<PumpSet>,
     /// The restrictions prepared for the current child. Held for the whole
@@ -164,6 +173,21 @@ fn spawn_identity(
     })
 }
 
+/// The terminating signal of an exited child, if any (control-plane spec:
+/// 退出信息结构化). `ExitStatus::code()` is `None` in exactly that case.
+fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
 impl ManagedProgram {
     pub fn new(def: ResolvedProgram, log_dir: PathBuf, ring_cap: usize) -> Self {
         Self {
@@ -185,6 +209,9 @@ impl ManagedProgram {
             user_stopped: false,
             last_exit: None,
             last_code: None,
+            last_signal: None,
+            last_duration_secs: None,
+            last_error: None,
             fatal_reason: None,
             pumps: None,
             #[cfg(target_os = "linux")]
@@ -232,6 +259,41 @@ impl ManagedProgram {
 
     pub fn last_exit(&self) -> Option<&str> {
         self.last_exit.as_deref()
+    }
+
+    /// Structured exit information (control-plane spec: 退出信息结构化):
+    /// exactly one of code/signal is `Some` after an observed exit; all three
+    /// are `None` before the first exit and after a run attempt that produced
+    /// no child (`last_exit_error` is set instead). `last_code` itself keeps
+    /// its meaning for restart decisions.
+    pub fn last_exit_code(&self) -> Option<i32> {
+        if self.last_error.is_some() {
+            None
+        } else {
+            self.last_code
+        }
+    }
+
+    pub fn last_exit_signal(&self) -> Option<i32> {
+        if self.last_error.is_some() {
+            None
+        } else {
+            self.last_signal
+        }
+    }
+
+    /// Duration of the last observed run in seconds (never for a failed start).
+    pub fn last_exit_duration_secs(&self) -> Option<f64> {
+        if self.last_error.is_some() {
+            None
+        } else {
+            self.last_duration_secs
+        }
+    }
+
+    /// Why the last run attempt produced no child, if that is the case.
+    pub fn last_exit_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     pub fn fatal_reason(&self) -> Option<&str> {
@@ -310,7 +372,9 @@ impl ManagedProgram {
             Ok(prepared) => prepared,
             Err(e) => {
                 error!("program[{name}] failed to prepare sandbox: {e:#}");
-                self.last_exit = Some(format!("sandbox error: {e:#}"));
+                let message = format!("sandbox error: {e:#}");
+                self.last_exit = Some(message.clone());
+                self.last_error = Some(message);
                 self.total_exits += 1;
                 self.handle_failed_start(Instant::now());
                 return;
@@ -438,7 +502,8 @@ impl ManagedProgram {
                 };
                 #[cfg(not(target_os = "linux"))]
                 let message = format!("spawn error: {e}");
-                self.last_exit = Some(message);
+                self.last_exit = Some(message.clone());
+                self.last_error = Some(message);
                 self.total_exits += 1;
                 self.handle_failed_start(Instant::now());
             }
@@ -466,6 +531,9 @@ impl ManagedProgram {
                     self.finish_child(status);
                     self.total_exits += 1;
                     self.last_code = status.code();
+                    self.last_signal = exit_signal(status);
+                    self.last_duration_secs = Some(uptime.as_secs_f64());
+                    self.last_error = None;
                     self.last_exit = Some(format!("{status} after {:.1}s", uptime.as_secs_f64()));
                     self.handle_failed_start(now);
                 } else if self
@@ -499,7 +567,10 @@ impl ManagedProgram {
                     self.finish_child(status);
                     self.total_exits += 1;
                     self.last_code = status.code();
+                    self.last_signal = exit_signal(status);
                     let uptime = self.start_time.map(|t| t.elapsed()).unwrap_or_default();
+                    self.last_duration_secs = Some(uptime.as_secs_f64());
+                    self.last_error = None;
                     self.last_exit = Some(format!("{status} after {:.1}s", uptime.as_secs_f64()));
                     info!(
                         "program[{}] exited: {} (exit #{})",
@@ -1196,6 +1267,106 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(p.state(), ProgramState::Exited, "must stay exited");
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// control-plane spec: before the first observed exit every structured
+    /// field is `None` (the raw `last_exit` string may still be absent).
+    #[test]
+    fn structured_exit_info_is_empty_before_the_first_exit() {
+        let p = make(&slow_exit("restart = \"no\"\n"), "no-exit-yet");
+        assert_eq!(p.last_exit_code(), None);
+        assert_eq!(p.last_exit_signal(), None);
+        assert_eq!(p.last_exit_duration_secs(), None);
+        assert_eq!(p.last_exit_error(), None);
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// control-plane spec: an exit code ends up in `last_exit_code`, with the
+    /// run's duration, and leaves `last_exit_signal` / `last_exit_error` null.
+    #[test]
+    fn structured_exit_info_records_the_exit_code() {
+        let mut p = make(&fast_exit("startretries = 0\n"), "exit-code");
+        p.spawn();
+        drive(&mut p, |p| p.last_exit_code().is_some());
+        assert_eq!(p.last_exit_code(), Some(3));
+        assert_eq!(p.last_exit_signal(), None);
+        assert!(
+            p.last_exit_duration_secs().is_some_and(|s| s > 0.0),
+            "{:?}",
+            p.last_exit_duration_secs()
+        );
+        assert_eq!(p.last_exit_error(), None);
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// control-plane spec: a signal death fills `last_exit_signal` and leaves
+    /// `last_exit_code` null.
+    #[cfg(unix)]
+    #[test]
+    fn structured_exit_info_records_the_signal() {
+        let mut p = make(&slow_exit("restart = \"no\"\n"), "exit-signal");
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Running);
+        assert_eq!(p.state(), ProgramState::Running);
+        crate::platform::send_signal(p.pid().unwrap(), crate::platform::Signal::Term)
+            .expect("SIGTERM delivered");
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert_eq!(p.last_exit_code(), None);
+        assert_eq!(p.last_exit_signal(), Some(libc::SIGTERM));
+        assert!(
+            p.last_exit_duration_secs().is_some_and(|s| s > 0.0),
+            "{:?}",
+            p.last_exit_duration_secs()
+        );
+        assert_eq!(p.last_exit_error(), None);
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// control-plane spec: a run attempt that produces no child records the
+    /// failure reason and no exit status.
+    #[test]
+    fn structured_exit_info_records_a_failed_start() {
+        let mut p = make(
+            "[program.t]\ncommand = \"/nonexistent/ak-test-binary\"\nstartsecs = 0.05\nstartretries = 0\n",
+            "start-fail",
+        );
+        p.spawn();
+        assert_eq!(p.state(), ProgramState::Fatal);
+        let reason = p.last_exit_error().expect("failure reason recorded");
+        assert!(reason.starts_with("spawn error: "), "{reason}");
+        assert_eq!(p.last_exit_code(), None);
+        assert_eq!(p.last_exit_signal(), None);
+        assert_eq!(p.last_exit_duration_secs(), None);
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// control-plane spec: the next normal exit clears the failure reason.
+    #[test]
+    fn structured_exit_info_clears_the_failure_reason_on_the_next_exit() {
+        let mut p = make(
+            "[program.t]\ncommand = \"/nonexistent/ak-test-binary\"\nstartsecs = 0.05\nstartretries = 0\n",
+            "start-fail-then-exit",
+        );
+        p.spawn();
+        assert!(p.last_exit_error().is_some());
+        // Same program, now able to spawn: the next observed exit wins.
+        p.def.command = if cfg!(windows) {
+            "cmd".into()
+        } else {
+            "sh".into()
+        };
+        p.def.args = if cfg!(windows) {
+            vec!["/c".into(), "exit 3".into()]
+        } else {
+            vec!["-c".into(), "exit 3".into()]
+        };
+        p.spawn();
+        drive(&mut p, |p| p.last_exit_code().is_some());
+        assert_eq!(p.last_exit_code(), Some(3));
+        assert_eq!(p.last_exit_error(), None);
+        assert!(p.last_exit_duration_secs().is_some_and(|s| s > 0.0));
         let _ = std::fs::remove_dir_all(p.log_dir.clone());
     }
 

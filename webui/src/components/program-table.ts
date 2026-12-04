@@ -39,12 +39,13 @@ import {
 import { consoleStore, type ConsoleStore } from '../lib/store.js'
 import {
   AkActionMenu,
-  actionsFor,
+  hasMenuActions,
   type MenuToggleDetail,
   type ProgramActionResultDetail,
 } from './action-menu.js'
 import './action-menu.js'
 import './status-badge.js'
+import { scrollbarStyles } from '../styles/shared.js'
 
 export interface ProgramSelectDetail {
   app: string
@@ -92,6 +93,8 @@ export class AkProgramTable extends LitElement {
   }
 
   static styles = css`
+    /* Inner scrollers share the page's scrollbar look (控件同源). */
+    ${scrollbarStyles}
     :host {
       display: block;
       min-width: 0;
@@ -133,12 +136,12 @@ export class AkProgramTable extends LitElement {
       margin-left: var(--ak-space-2);
       font-size: var(--ak-fs-sm);
       font-weight: 500;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
     }
     .caption {
       flex: 0 0 auto;
-      color: var(--ak-text-faint);
-      font-size: var(--ak-fs-xs);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm);
       font-variant-numeric: tabular-nums;
     }
     .tools {
@@ -152,7 +155,7 @@ export class AkProgramTable extends LitElement {
       display: inline-flex;
       align-items: center;
       gap: var(--ak-space-2);
-      font-size: var(--ak-fs-xs);
+      font-size: var(--ak-fs-sm);
       color: var(--ak-text-dim);
       white-space: nowrap;
     }
@@ -190,7 +193,8 @@ export class AkProgramTable extends LitElement {
       width: 100%;
       min-width: 680px;
       border-collapse: collapse;
-      font-size: var(--ak-fs-sm);
+      /* Cell text is body copy: the md step, never below it. */
+      font-size: var(--ak-fs-md);
     }
     th,
     td {
@@ -200,16 +204,19 @@ export class AkProgramTable extends LitElement {
       white-space: nowrap;
       vertical-align: middle;
     }
+    /* Table headers are explanatory text: the sm step, secondary colour, no
+       upper-casing or letter-spacing (webui-visual-system: 文字对比度与标签语言). */
     th {
-      font-size: var(--ak-fs-xs);
+      font-size: var(--ak-fs-sm);
       font-weight: 600;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
       background: var(--ak-surface-2);
     }
+    /* Every row keeps its divider, including the last one: the panel clips
+       the bottom edge anyway, and equal dividers are what keeps all rows the
+       same height (webui-visual-system: 行高统一). */
     tbody tr:last-child td {
-      border-bottom: none;
+      border-bottom: 1px solid var(--ak-border);
     }
     tbody tr {
       cursor: pointer;
@@ -221,12 +228,11 @@ export class AkProgramTable extends LitElement {
     tbody tr:focus-within {
       background: var(--ak-surface-2);
     }
-    tr[data-fatal='true'] {
-      background: var(--ak-status-failed-bg);
+    /* Fatal keeps a leading marker + badge; every other state is told by its
+       badge alone and all row backgrounds stay identical
+       (webui-visual-system: 状态的颜色与形状分工). */
+    tr[data-fatal='true'] td:first-child {
       box-shadow: inset 3px 0 0 var(--ak-status-failed);
-    }
-    tr[data-fatal='true']:hover {
-      background: color-mix(in srgb, var(--ak-status-failed-bg) 60%, var(--ak-surface-2));
     }
     td.num,
     th.num {
@@ -257,20 +263,27 @@ export class AkProgramTable extends LitElement {
       text-overflow: ellipsis;
       color: var(--ak-text-dim);
     }
-    /* Status column: fixed floor so a word swap never re-flows the table. */
+    /* Status column: fixed floor so a word swap never re-flows the table.
+       Badge and reason share one line, so a row with a reason and a row
+       without it have the same height (webui-visual-system: 状态的颜色与形状分工
+       / 行高统一). */
     .status {
       min-width: 168px;
-      white-space: normal;
+      white-space: nowrap;
     }
+    /* The reason is ordinary secondary text — never the weakest level, never
+       a smaller step than the row's own type
+       (webui-visual-system: 文字对比度与标签语言 / 状态原因可读). */
     .status .note {
-      display: block;
-      margin-top: var(--ak-space-1);
-      color: var(--ak-text-faint);
-      font-size: var(--ak-fs-xs);
+      display: inline-block;
+      margin-left: var(--ak-space-2);
+      vertical-align: middle;
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 32ch;
+      max-width: 24ch;
     }
     .changed-mark {
       flex: 0 0 auto;
@@ -290,11 +303,14 @@ export class AkProgramTable extends LitElement {
       padding-left: 0;
       text-align: right;
     }
+    /* The trigger is always visible, weakened by default and strengthened on
+       hover / keyboard focus (design D6). The column width is reserved, so
+       neither state moves the other columns. */
     .row-actions {
       display: inline-flex;
       align-items: center;
       gap: var(--ak-space-1);
-      opacity: 0;
+      opacity: 0.45;
       transition: opacity var(--ak-dur) var(--ak-ease);
     }
     tbody tr:hover .row-actions,
@@ -334,7 +350,7 @@ export class AkProgramTable extends LitElement {
     .empty-cell {
       padding: var(--ak-space-8) var(--ak-space-4);
       text-align: center;
-      color: var(--ak-text-faint);
+      color: var(--ak-text-dim);
       white-space: normal;
     }
   `
@@ -431,7 +447,7 @@ export class AkProgramTable extends LitElement {
   private onRowContextmenu(e: MouseEvent, p: ProgramInfo): void {
     if (!this.actions) return
     e.preventDefault()
-    if (actionsFor(p.state).length === 0) return
+    if (!hasMenuActions(p)) return
     this.menu?.openFor(p, e.clientX, e.clientY)
   }
 
@@ -480,8 +496,9 @@ export class AkProgramTable extends LitElement {
 
   private renderActions(p: ProgramInfo) {
     if (!this.actions) return nothing
-    // No actions for this state (stopping): no trigger, no menu to open.
-    if (actionsFor(p.state).length === 0) return nothing
+    // No menu for this program at all (stopping with no declared actions):
+    // no trigger to open an empty menu with.
+    if (!hasMenuActions(p)) return nothing
     return html`<span class="row-actions">
       <button
         class="op-trigger"
@@ -545,11 +562,11 @@ export class AkProgramTable extends LitElement {
               ${this.showApp ? html`<th>应用</th>` : nothing}
               <th>状态</th>
               <th class="num">重启</th>
-              <th class="num">uptime</th>
+              <th class="num">运行时长</th>
               <th class="num">CPU</th>
               <th class="num">内存</th>
-              <th class="num">stdout/s</th>
-              <th class="num">stderr/s</th>
+              <th class="num">输出/秒</th>
+              <th class="num">错误/秒</th>
               <th class="ops" aria-label="快捷操作"></th>
             </tr>
           </thead>
