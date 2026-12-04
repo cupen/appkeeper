@@ -11922,8 +11922,10 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
 /// - `file-suite <ro> <rw> <rw2> <outside> <outside-probe>` runs the r/rw
 ///   whitelist matrix and exits non-zero on a mismatch,
 /// - `marker <path>` writes after exec (used by the `file = []` case),
-/// - `cgroup-tree <marker> <secs>` writes the marker, forks, and prints both
-///   pids so the harness can compare their cgroups from outside the sandbox,
+/// - `cgroup-tree <marker> <pids> <secs>` writes the marker, forks, and writes
+///   both pids to a file. The file (not stdout) is the signal: the log pump
+///   holds a lone silent burst until the next line, so a polled file is prompt
+///   and reliable,
 /// - `hold <secs>` keeps the program alive for apply/stop scenarios.
 #[cfg(target_os = "linux")]
 const SANDBOX_PROBE_C: &str = r#"#define _GNU_SOURCE
@@ -11933,6 +11935,7 @@ const SANDBOX_PROBE_C: &str = r#"#define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -12042,24 +12045,45 @@ static void write_marker(const char *path) {
     write(fd, "executed", 8);
     close(fd);
 }
-static void cgroup_tree(const char *marker, const char *secs) {
+static void cgroup_tree(const char *marker, const char *pids, const char *secs) {
     write_marker(marker);
-    printf("self-pid %ld\n", (long)getpid());
-    fflush(stdout);
     pid_t pid = fork();
+    if (pid < 0) {
+        exit(71);
+    }
     if (pid == 0) {
-        printf("child-pid %ld\n", (long)getpid());
-        fflush(stdout);
         sleep((unsigned)strtoul(secs, NULL, 10));
         _exit(0);
     }
-    if (pid < 0) {
-        printf("child-pid -1\n");
-        fflush(stdout);
-        exit(71);
+    /* The parent writes both pids after the fork: the harness can compare the
+       two /proc/<pid>/cgroup records from outside the sandbox. */
+    char text[128];
+    snprintf(text, sizeof text, "self-pid %ld\nchild-pid %ld\n",
+             (long)getpid(), (long)pid);
+    int fd = open(pids, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write(fd, text, strlen(text));
+        close(fd);
     }
     int status = 0;
     waitpid(pid, &status, 0);
+}
+/// Touch more memory than the leaf allows, so the cgroup OOM killer takes the
+/// process before it can finish. Prints a start marker (before any fault) and
+/// a done marker that must never appear when the limit works.
+static void memhog(const char *mb) {
+    size_t bytes = (size_t)strtoull(mb, NULL, 10) * 1024u * 1024u;
+    char *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        perror("mmap");
+        exit(72);
+    }
+    printf("memhog start %zu\n", bytes);
+    fflush(stdout);
+    for (size_t i = 0; i < bytes; i += 4096) p[i] = (char)(i >> 12);
+    printf("memhog done\n");
+    fflush(stdout);
+    sleep(5);
 }
 int main(int argc, char **argv) {
     if (argc < 2) return 64;
@@ -12084,8 +12108,12 @@ int main(int argc, char **argv) {
         write_marker(argv[2]);
         return 0;
     }
-    if (strcmp(argv[1], "cgroup-tree") == 0 && argc >= 4) {
-        cgroup_tree(argv[2], argv[3]);
+    if (strcmp(argv[1], "cgroup-tree") == 0 && argc >= 5) {
+        cgroup_tree(argv[2], argv[3], argv[4]);
+        return 0;
+    }
+    if (strcmp(argv[1], "memhog") == 0 && argc >= 3) {
+        memhog(argv[2]);
         return 0;
     }
     return 64;
@@ -12145,6 +12173,8 @@ struct SandboxPaths {
     outside_probe: PathBuf,
     marker_empty: PathBuf,
     marker_cg: PathBuf,
+    /// `cgroup-tree` writes both pids here once the process tree exists.
+    pids_cg: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -12171,6 +12201,7 @@ fn sandbox_make_paths(ws: &Workspace) -> Result<SandboxPaths> {
         outside,
         marker_empty: root.join("sandbox-marker-empty"),
         marker_cg: root.join("sandbox-marker-cg"),
+        pids_cg: root.join("sandbox-pids-cg"),
     })
 }
 
@@ -12221,11 +12252,21 @@ sandbox = {{ file = [] }}
 
 [program.sb-cg]
 command = "{probe}"
-args = ["cgroup-tree", "{marker_cg}", "30"]
+args = ["cgroup-tree", "{marker_cg}", "{pids_cg}", "30"]
 startsecs = 0.1
 startretries = 0
 restart = "no"
 sandbox = {{ cpu = 1, mem = "64MB" }}
+
+[program.sb-cg-oom]
+command = "{probe}"
+args = ["memhog", "256"]
+startsecs = 0.0
+startretries = 5
+restart = "always"
+restart_backoff = 0.1
+max_restart_backoff = 0.3
+sandbox = {{ mem = "32MB" }}
 
 [program.sb-apply]
 command = "{probe}"
@@ -12244,6 +12285,7 @@ sandbox = {{ file = ["{tools}:r"] }}  # apply-v1
         tools = p.tools.display(),
         marker_empty = p.marker_empty.display(),
         marker_cg = p.marker_cg.display(),
+        pids_cg = p.pids_cg.display(),
     )
 }
 
@@ -12323,6 +12365,119 @@ fn sandbox_last_exit(ws: &Workspace, program: &str) -> Result<String> {
         .to_string())
 }
 
+/// Evaluate the branch rule (D4/6.1) from this harness's own cgroup — the
+/// daemon inherits it, so this predicts the landing point. Returns the branch
+/// path, or the nearest-first per-level reasons when nothing qualifies.
+/// Deliberately read-only: the daemon performs the actual creation.
+#[cfg(target_os = "linux")]
+fn sandbox_branch_probe() -> std::result::Result<PathBuf, String> {
+    let proc = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| format!("read /proc/self/cgroup: {e}"))?;
+    let relative = proc
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| "no unified cgroup record".to_string())?;
+    let root = Path::new("/sys/fs/cgroup");
+    let daemon = root.join(relative.trim_start_matches('/'));
+    let mut levels = Vec::new();
+    let mut current = daemon.parent();
+    while let Some(dir) = current {
+        if !dir.starts_with(root) {
+            break;
+        }
+        let procs = std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+        let subtree =
+            std::fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap_or_default();
+        let enabled: Vec<String> = subtree
+            .split_whitespace()
+            .filter(|token| !token.starts_with('-'))
+            .map(|token| token.trim_start_matches('+').to_string())
+            .collect();
+        let mut reasons = Vec::new();
+        if !procs.trim().is_empty() {
+            reasons.push("has member processes".to_string());
+        }
+        let missing: Vec<String> = ["cpu", "memory"]
+            .iter()
+            .filter(|required| !enabled.iter().any(|present| present == *required))
+            .map(|required| format!("+{required}"))
+            .collect();
+        if !missing.is_empty() {
+            let listing = if enabled.is_empty() {
+                "empty".to_string()
+            } else {
+                enabled.join(" ")
+            };
+            reasons.push(format!(
+                "missing {} (cgroup.subtree_control lists: {listing})",
+                missing.join(" ")
+            ));
+        }
+        if !sandbox_dir_writable_by_self(dir) {
+            reasons.push("not writable by this process".to_string());
+        }
+        if reasons.is_empty() {
+            return Ok(dir.join("ak-sandbox"));
+        }
+        levels.push(format!("{}: {}", dir.display(), reasons.join(" / ")));
+        if dir == root {
+            break;
+        }
+        current = dir.parent();
+    }
+    Err(format!(
+        "no ancestor can host the \"ak-sandbox\" branch (nearest first): {}",
+        levels.join("; ")
+    ))
+}
+
+/// Mirror of the sandbox's read-only writability check: directory mode against
+/// our effective uid and groups. Root bypasses the bits.
+#[cfg(target_os = "linux")]
+fn sandbox_dir_writable_by_self(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    let mut euid = 0u32;
+    let mut egid = 0u32;
+    let mut groups = Vec::new();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            euid = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            egid = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            groups = rest
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+        }
+    }
+    if euid == 0 {
+        return true;
+    }
+    let shift = if euid == meta.uid() {
+        6
+    } else if meta.gid() == egid || groups.contains(&meta.gid()) {
+        3
+    } else {
+        0
+    };
+    (meta.mode() >> shift) & 0o3 == 0o3
+}
+
 #[cfg(target_os = "linux")]
 fn sandbox_linux_pass(bin: &Path) -> Result<()> {
     let ws = setup_pass_workspace("sandbox", "sb", "[app]\n")?;
@@ -12346,16 +12501,47 @@ fn sandbox_linux_body(bin: &Path, ws: &Workspace) -> Result<()> {
         None => std::fs::write(&app, sandbox_fallback_toml())?,
     }
     let mut daemon = spawn_daemon(bin, ws)?;
+    // Probe the same rule the daemon uses (D4/6.1). The daemon inherits our
+    // cgroup, so this is the landing point it will pick; the actual lifecycle
+    // below is still the authority.
+    let branch = sandbox_branch_probe();
+    match &branch {
+        Ok(path) => println!("    cgroup branch candidate: {}", path.display()),
+        Err(reasons) => println!("    cgroup branch unavailable: {reasons}"),
+    }
+    let mut lifecycle_ran = false;
     let result = (|| -> Result<()> {
         match &probe {
-            Some(probe) => sandbox_kernel_scenarios(bin, ws, probe, &paths),
+            Some(probe) => {
+                lifecycle_ran = sandbox_kernel_scenarios(bin, ws, probe, &paths)?;
+            }
             None => {
                 step("SB2. file/exec scenarios: NOT RUN (no static C probe available)");
-                sandbox_cgroup_capability_only(bin, ws)
+                sandbox_cgroup_capability_only(bin, ws)?;
             }
         }
+        Ok(())
     })();
+    let stopped = result.is_ok();
     shutdown_daemon(ws, &mut daemon);
+    // The branch is released after the daemon stopped every program and reaped
+    // its leaves; a failed run may legitimately leave it for diagnosis.
+    if stopped
+        && lifecycle_ran
+        && let Ok(branch) = &branch
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while branch.exists() {
+            if Instant::now() > deadline {
+                bail!(
+                    "the ak-sandbox branch {} survived daemon shutdown",
+                    branch.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("    branch cleaned: {}", branch.display());
+    }
     let _ = std::fs::remove_dir_all(&paths.outside);
     result
 }
@@ -12468,7 +12654,7 @@ fn sandbox_kernel_scenarios(
     ws: &Workspace,
     probe: &Path,
     paths: &SandboxPaths,
-) -> Result<()> {
+) -> Result<bool> {
     match sandbox_landlock_abi(probe) {
         Some(abi) if abi >= 3 => {
             step(&format!(
@@ -12511,7 +12697,7 @@ fn sandbox_kernel_scenarios(
             )?;
 
             sandbox_apply_scenario(bin, ws, paths)?;
-            sandbox_cgroup_scenario(bin, ws, paths)?;
+            sandbox_cgroup_scenario(bin, ws, paths)
         }
         Some(abi) => {
             step(&format!(
@@ -12524,7 +12710,7 @@ fn sandbox_kernel_scenarios(
                 last.contains("sandbox") || out.contains("sandbox"),
                 &format!("a file limit without ABI 3 refuses to start: {last:?} {out:?}"),
             )?;
-            sandbox_cgroup_scenario(bin, ws, paths)?;
+            sandbox_cgroup_scenario(bin, ws, paths)
         }
         None => {
             step("SB2. Landlock unavailable: file scenarios NOT RUN; refusal path checked");
@@ -12537,10 +12723,9 @@ fn sandbox_kernel_scenarios(
                     || out.to_lowercase().contains("landlock"),
                 &format!("a file limit without Landlock refuses to start: {last:?} {out:?}"),
             )?;
-            sandbox_cgroup_scenario(bin, ws, paths)?;
+            sandbox_cgroup_scenario(bin, ws, paths)
         }
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -12583,7 +12768,7 @@ fn sandbox_apply_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> R
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox_cgroup_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> Result<()> {
+fn sandbox_cgroup_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> Result<bool> {
     step("SB4. cgroup v2: join before exec, tree inheritance, limits read-back, stop cleanup");
     let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-cg"])?;
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -12611,20 +12796,31 @@ fn sandbox_cgroup_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> 
             &format!("the cgroup refusal names the capability: {last:?} (start said {out:?})"),
         )?;
         println!(
-            "    NOT RUN: cgroup lifecycle/inheritance (this host has no cpu/memory delegation)"
+            "    NOT RUN: cgroup lifecycle/inheritance (no eligible branch ancestor); reasons above"
         );
-        return Ok(());
+        return Ok(false);
     }
     let pid = wait_running(ws, "sb-cg")?;
-    let text = sandbox_wait_log(
-        &ws.root.join("logs/sb-cg.out.log"),
-        "child-pid",
-        Duration::from_secs(5),
-    )?;
+    let pids_deadline = Instant::now() + Duration::from_secs(5);
+    let text = loop {
+        let text = std::fs::read_to_string(&paths.pids_cg).unwrap_or_default();
+        if sandbox_pid_from_log(&text, "self-pid").is_some()
+            && sandbox_pid_from_log(&text, "child-pid").is_some()
+        {
+            break text;
+        }
+        if Instant::now() > pids_deadline {
+            bail!(
+                "the probe never reported its pids in {}: {text:?}",
+                paths.pids_cg.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let self_pid = sandbox_pid_from_log(&text, "self-pid")
-        .ok_or_else(|| anyhow!("self-pid missing from the probe log: {text:?}"))?;
+        .ok_or_else(|| anyhow!("self-pid missing from the probe output: {text:?}"))?;
     let child_pid = sandbox_pid_from_log(&text, "child-pid")
-        .ok_or_else(|| anyhow!("child-pid missing from the probe log: {text:?}"))?;
+        .ok_or_else(|| anyhow!("child-pid missing from the probe output: {text:?}"))?;
     let self_cg = sandbox_cgroup_of_pid(self_pid)?;
     let child_cg = sandbox_cgroup_of_pid(child_pid)?;
     expect(
@@ -12635,9 +12831,13 @@ fn sandbox_cgroup_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> 
         self_cg == child_cg,
         &format!("a derived child inherits the leaf cgroup: {self_cg:?} vs {child_cg:?}"),
     )?;
+    // D4: the leaf is a child of the ak-sandbox branch, never of the daemon's
+    // own cgroup. The marker before exec proves it joined before user code.
     expect(
-        self_cg.contains("ak-sb-cg-"),
-        &format!("the leaf is ak-<program>-<daemonpid>-<nanos>: {self_cg:?}"),
+        self_cg.contains("/ak-sandbox/ak-sb-cg-"),
+        &format!(
+            "the leaf is ak-<program>-<daemonpid>-<nanos> under the ak-sandbox branch: {self_cg:?}"
+        ),
     )?;
     let leaf = Path::new("/sys/fs/cgroup").join(self_cg.trim_start_matches('/'));
     expect(
@@ -12664,9 +12864,55 @@ fn sandbox_cgroup_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> 
         std::thread::sleep(Duration::from_millis(100));
     }
     expect(!leaf.exists(), "the leaf is removed after stop")?;
-    println!(
-        "    NOT RUN: memory over-limit OOM for a process tree (needs a deliberate exhausting workload)"
-    );
+    sandbox_cgroup_oom_scenario(bin, ws)?;
+    Ok(true)
+}
+
+/// SB5: a process tree exceeding `memory.max` is killed by the cgroup OOM
+/// killer and restarted by the existing policy. The probe never prints its
+/// done marker; two start markers prove the restart.
+#[cfg(target_os = "linux")]
+fn sandbox_cgroup_oom_scenario(bin: &Path, ws: &Workspace) -> Result<()> {
+    step("SB5. cgroup memory limit: OOM kill and restart");
+    let (_ok, _code, out) = cli_try(bin, ws, &["start", "sb", "sb-cg-oom"])?;
+    let log = ws.root.join("logs/sb-cg-oom.out.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let text = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.matches("memhog start").count() >= 2 {
+            break text;
+        }
+        if Instant::now() > deadline {
+            let state = state_of(ws, "sb-cg-oom")?;
+            let last = sandbox_last_exit(ws, "sb-cg-oom")?;
+            bail!(
+                "the memory-limited program was not restarted after its OOM kill: \
+                 {:?}, state {state}, last exit {last:?} (start said {out:?})",
+                text
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    expect(
+        !text.contains("memhog done"),
+        &format!("the limit stopped the allocation before it finished: {text:?}"),
+    )?;
+    let (code, body) = socket_get(&ws.control_socket, "/v1/programs/sb-cg-oom")?;
+    expect(
+        code == 200,
+        &format!("the program detail is readable: {code}"),
+    )?;
+    let detail: serde_json::Value = serde_json::from_str(&body)?;
+    let signal = detail
+        .get("last_exit_signal")
+        .and_then(|value| value.as_i64());
+    expect(
+        signal == Some(9),
+        &format!("the cgroup OOM killer sent SIGKILL: {signal:?} in {detail}"),
+    )?;
+    cli(bin, ws, &["stop", "sb", "sb-cg-oom"])?;
+    wait_state_in(ws, "sb-cg-oom", &["stopped"])?;
+    println!("    ok: memory limit OOM-killed the tree and the policy restarted it");
     Ok(())
 }
 
