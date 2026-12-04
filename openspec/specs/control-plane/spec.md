@@ -40,7 +40,7 @@
 MUST NOT 把散装程序当作 app 展开；散装程序只经程序面端点（`/v1/programs/{name}/*`）
 寻址。
 
-程序投影 SHALL 新增可空字段 `app_name`：app 内程序取所属 app 的显示名（`[app] name`），未声明或散装程序为 `null`。既有键 `app`（app id）与 `description`（所属记录的 `desc`）键名与语义不变。该字段为增量扩展，随程序投影同源导出到 `/v1/status`、`/v1/programs`、`/api/*` 与 WS 帧，不得只在其中一处出现。
+程序投影 SHALL 以 `app`（所属应用名，散装程序为空字符串）与 `name`（程序名）为标识，MUST NOT 含独立的显示名字段 `app_name`。`description` 键名与语义不变（所属记录的 `desc`；散装程序没有所属记录，为 `null`）。新增可空字段 `program_desc`：程序自己声明的 `desc`（`[program.<name>] desc`；旧版写在散装记录 `[app]` 表里的 `desc` 视同声明），未声明为 `null`。程序说明的展示 SHALL 取 `program_desc`，未声明时取 `description`。上述字段随程序投影同源导出到 `/v1/status`、`/v1/programs`、`/api/*` 与 WS 帧，不得只在其中一处出现。
 
 CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客户端解析后
 映射到既有端点：程序目标（含 `<app>/<program>`）走 `/v1/programs/<program>/*`；
@@ -126,16 +126,18 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 
 #### Scenario: 投影携带所属 app 的显示名
 
-- **WHEN** app `shop-web` 声明 `[app] name = "商城前台"` 与 `desc = "面向顾客的 Web 前端"`，请求 `GET /v1/status`
-- **THEN** 其每个程序行的 `app` 为 `"shop-web"`、`app_name` 为 `"商城前台"`、`description` 为该 desc；散装程序与未声明 `name` 的 app 的 `app_name` 为 `null`
+> 标题为既有场景锚点；独立的显示名已移除，投影只携带标识与说明。
+
+- **WHEN** app `shop-web` 声明 `[app] desc = "面向顾客的 Web 前端"`，其程序 `api` 另写 `[program.api] desc = "订单接口"`，另有程序表写 `desc = "本机采集代理"` 的散装程序 `agent`，请求 `GET /v1/status`
+- **THEN** `api` 行的 `program_desc` 为「订单接口」，`shop-web` 其余程序行的 `program_desc` 为 `null`，它们的 `description` 均为「面向顾客的 Web 前端」；`agent` 行的 `program_desc` 为「本机采集代理」；各程序行均不含 `app_name` 键
 
 ### Requirement: CLI 控制命令
 
 单二进制 SHALL 同时承担守护进程与客户端两种角色。守护进程 SHALL 由显式子命令族 `ak daemon`（`start` / `install` / `uninstall` / `shutdown`）运行；客户端动词分工：`ak start` 启动已注册的程序/app（与 `stop` 对偶），`ak run` 仅承载 ad-hoc 注册（注册并跑一个新的命令行），SHALL NOT 承载任何守护入口语义：
 
 - `daemon start` 为唯一守护运行入口：缺省后台拉起、就绪即返回；`daemon start --foreground` 前台运行（Ctrl+C / SIGTERM 优雅停机）；裸 `ak daemon` 以退出码 2 报 usage 错误并列出子命令。后台形态与拉起协议见 `background-daemon` 能力规范；
-- `start <target>` 为启动形态（与 `stop`/`restart`/`apply` 同构的统一目标文法）：`<program>` 启动该程序（app 内程序或散装程序），`<app>/<program>` 启动指定 app 下的该程序，`<app>/all` 按既定顺序扇出启动整个 app。单 token MUST NOT 隐式按 app 解析——若该名字只是 app 名而无同名程序，返回未知程序并提示改用 `<app>/all`。`<app>` 仅指 **compose 建立并管理的进程组**（`compose up`/compose 注册的产物），散装程序不能作为 `<app>/all` 的目标。语义与控制面动作一致（经本地 API 操作守护进程；对已 `running` 程序启动返回 409，未知 app/程序返回 404）。第二位置 `<app> <program>` MAY 作为 `<app>/<program>` 的等价旧形式；
-- run 的 ad-hoc 形态（`-- <命令行>` 或 `--cmd "<字符串>"`，二选一）：命令行由守护进程注册并立即生效，注册落盘顺序为「先启动成功、后落盘」（语义见 `app-registry` 能力规范）；ad-hoc 的命名参数为 `--id <程序名>`（原 `--name` 已改名、不再合法），只创建**散装程序**（不属于任何 app，app 名在投影中为空），未给时按命令 stem 自动命名并排重（语法、冲突与 `--force` 语义见 `app-registry`）；`--app` 不再是合法参数，`app/program` 复合名同样不被接受；
+- `start <target>` 为启动形态（与 `stop`/`restart`/`apply` 同构的统一目标文法）：`<program>` 启动该程序（app 内程序或散装程序），`<app>/<program>` 启动指定 app 下的该程序，`<app>/all` 按既定顺序扇出启动整个 app。单 token MUST NOT 隐式按 app 解析——若该名字只是应用名而无同名程序，返回未知程序并提示改用 `<app>/all`。`<app>` 仅指 **compose 建立并管理的进程组**（`compose up`/compose 注册的产物），散装程序不能作为 `<app>/all` 的目标。语义与控制面动作一致（经本地 API 操作守护进程；对已 `running` 程序启动返回 409，未知 app/程序返回 404）。第二位置 `<app> <program>` MAY 作为 `<app>/<program>` 的等价旧形式；
+- run 的 ad-hoc 形态（`-- <命令行>` 或 `--cmd "<字符串>"`，二选一）：命令行由守护进程注册并立即生效，注册落盘顺序为「先启动成功、后落盘」（语义见 `app-registry` 能力规范）；ad-hoc 的命名参数为 `--name <程序名>`（`--id` 不是合法参数），`--desc <说明>` 写入该程序表的 `desc`，只创建**散装程序**（不属于任何 app，应用名在投影中为空），未给时按命令 stem 自动命名并排重（语法、冲突与 `--force` 语义见 `app-registry`）；`--app` 不再是合法参数，`app/program` 复合名同样不被接受；
 - 守护形态的 `run`（裸 `run`、`run --detach`、仅带 `--config` 的 `run`）SHALL 被移除并在参数解析前拦截：以退出码 2 失败，错误提示按形态分流——`--detach` 形态提示改用 `ak daemon start`；仅带 `--config` 的形态（systemd 旧 ExecStart 特征）SHALL 额外提示用 `ak daemon install --force --now` 重新生成 unit（见 `service-registration`）。
 
 `run` 的 ad-hoc 形态与 `start` 的全部形态 SHALL 统一为 daemon-first：CLI SHALL NOT 自行读写注册目录或自行拉起/操作进程，而是把意图交给守护进程，由守护进程完成启动与（ad-hoc 形态的）落盘，并把结果回传 CLI。`start` 与 ad-hoc `run` SHALL 阻塞等待守护进程返回最终结果为止，MUST NOT 提前退出。守护进程离线时两者的全部形态 SHALL 输出不可达提示并以退出码 3 退出，MUST NOT 隐式后台拉起守护进程。
@@ -146,11 +148,11 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 
 裸 `ak`（无子命令）SHALL 输出与 `ak --help` 等价的完整 help 到 stdout 并以退出码 0 退出，MUST NOT 启动守护进程。帮助信息 SHALL 简洁明了（动词一句话说明，不堆细节）；顶层 help 末尾 SHALL 有 `Examples:` 小节，示例总数 MUST 少于 5 行，覆盖最快上手路径：启动 daemon、`ak run -- <cmd>` 注册散装程序、单程序目标 `<program>`、整组目标 `<app>/all`；示例注释 SHALL 提示指定 app 内程序写 `<app>/<program>`。示例 SHALL 可直接复制执行（仅允许用户需替换的名字占位），MUST NOT 堆叠与上手无关的高级用法。裸 `ak run`（无 `--`/`--cmd`）SHALL 报用法错误并列出 ad-hoc 的两种形态（`run -- <cmd...>` / `run --cmd "<字符串>"`），以退出码 2 退出。
 
-`ak ps|start|stop|restart|apply|log|pid` 为其余控制子命令（通过本地 API 操作守护进程）；`ak daemon shutdown` SHALL 停止全部程序并退出守护进程；`ak compose|remove` 为应用注册子命令（离线直接读写 daemon 配置，在线时经控制 API 同步，见 `app-registry`）。`ak apply` SHALL 支持范围参数（缺省全部 pending / `<program>` / `<app>/<program>` / `<app>/all`）与 `--restart` 开关，输出逐程序的变更与动作结果。`ak remove` SHALL 接受同一目标文法：`remove <program>` 移除散装程序记录，`remove <app>/all` 移除整个 app；app 内程序不支持单独 remove（须改 compose 声明后应用），且 MUST NOT 因单 token 命中 app 名而隐式移除 app。顶层 `reload` 动词 SHALL 移除，重载入口迁至 `ak config --reload`（daemon 配置面动作：经既有 `/v1/reload` 端点触发守护进程重读配置并立即重扫，组合规则与退出码见 `configuration`「config 子命令」；控制面 API 零变化）；`ak reload` 调用 SHALL 得到未知子命令错误。
+`ak ps|start|stop|restart|apply|log|pid` 为其余控制子命令（通过本地 API 操作守护进程）；`ak daemon shutdown` SHALL 停止全部程序并退出守护进程；`ak compose|remove` 为应用注册子命令（离线直接读写 daemon 配置，在线时经控制 API 同步，见 `app-registry`）。`ak apply` SHALL 支持范围参数（缺省全部 pending / `<program>` / `<app>/<program>` / `<app>/all`）与 `--restart` 开关，输出逐程序的变更与动作结果。`ak remove` SHALL 接受同一目标文法：`remove <program>` 移除散装程序记录，`remove <app>/all` 移除整个 app；app 内程序不支持单独 remove（须改 compose 声明后应用），且 MUST NOT 因单 token 命中应用名而隐式移除 app。顶层 `reload` 动词 SHALL 移除，重载入口迁至 `ak config --reload`（daemon 配置面动作：经既有 `/v1/reload` 端点触发守护进程重读配置并立即重扫，组合规则与退出码见 `configuration`「config 子命令」；控制面 API 零变化）；`ak reload` 调用 SHALL 得到未知子命令错误。
 
 `ak log` SHALL 支持一次查看多个程序：`log <p1> [p2...] [-f] [--tail N] [--stream out|err|both]`。多程序时 SHALL 按 `[name] ` 前缀标识每行归属；单程序时输出 MUST NOT 添加前缀。`--stream both` SHALL 合并双流输出。`-f/--follow` 跟随输出与 `--tail N` 语义保持不变。
 
-`ak ps` SHALL 默认输出人读表格：每程序一行，列与 shell 的 `ps` 表格一致（共享渲染器：NAME、APP、STATE、PID、RESTARTS、UNHEALTHY）并增列配置本体路径与描述，以及 **PENDING** 列——磁盘配置与运行定义存在待应用差异的程序 SHALL 带变更标记（如 changed/new），无差异为空；app 级注册增删（apps_added/apps_removed）、daemon 级 hints 与检出错误 SHALL 以表格尾部的摘要行呈现；unhealthy 程序 SHALL 带标记；散装程序的 APP 列 SHALL 显示 `-`；app 内程序的 APP 列 SHALL 主显所属 app 的显示名并以括号附 app id（`显示名 (id)`），app 未声明显示名时只显示 app id（输出与引入显示名前逐字节一致）；描述列取所属记录 `desc` 的首行，超过 60 个显示列 SHALL 截断并以 `…` 结尾，未声明为 `-`；列宽 SHALL 按显示宽度对齐（东亚宽字符计 2 列），表格 MUST NOT 因显示名或描述含非 ASCII 字符而错位；`--out json` SHALL 输出与 `GET /v1/status` 等价的 pretty JSON（`--out table` 为缺省；pending 信息投影已含于其中，`--out json` 形态零新增字段）。`--all` SHALL 展示全量视图：除守护进程已加载的程序外，还包含已注册但未运行/未 apply 的 app（由 CLI 本地读注册表与 `/v1` 投影在客户端合并），其程序行同样带 PENDING 标记。守护进程离线时：不带 `--all` 的 `ps` SHALL 输出不可达提示并以退出码 3 退出；`ps --all` SHALL 降级为本地注册表清单（名称——app 行按上述 APP 列规则显示、散装程序行显示程序名，配置本体路径、描述）并注明 daemon offline，以退出码 0 退出。
+`ak ps` SHALL 默认输出人读表格：每程序一行，列与 shell 的 `ps` 表格一致（共享渲染器：NAME、APP、STATE、PID、RESTARTS、UNHEALTHY）并增列配置本体路径与描述，以及 **PENDING** 列——磁盘配置与运行定义存在待应用差异的程序 SHALL 带变更标记（如 changed/new），无差异为空；app 级注册增删（apps_added/apps_removed）、daemon 级 hints 与检出错误 SHALL 以表格尾部的摘要行呈现；unhealthy 程序 SHALL 带标记；散装程序的 APP 列 SHALL 显示 `-`；app 内程序的 APP 列 SHALL 显示所属应用名；描述列取程序说明（`program_desc`，未声明时取 `description`）的首行，超过 60 个显示列 SHALL 截断并以 `…` 结尾，未声明为 `-`；列宽 SHALL 按显示宽度对齐（东亚宽字符计 2 列），表格 MUST NOT 因名称或描述含非 ASCII 字符而错位；`--out json` SHALL 输出与 `GET /v1/status` 等价的 pretty JSON（`--out table` 为缺省；pending 信息投影已含于其中，`--out json` 形态零新增字段）。`--all` SHALL 展示全量视图：除守护进程已加载的程序外，还包含已注册但未运行/未 apply 的 app（由 CLI 本地读注册表与 `/v1` 投影在客户端合并），其程序行同样带 PENDING 标记。守护进程离线时：不带 `--all` 的 `ps` SHALL 输出不可达提示并以退出码 3 退出；`ps --all` SHALL 降级为本地注册表清单（名称——app 行按上述 APP 列规则显示、散装程序行显示程序名，配置本体路径、描述）并注明 daemon offline，以退出码 0 退出。
 
 `appkeeper action <program> <action>` SHALL 执行自定义动作并输出退出码与输出尾部，CLI 退出码 SHALL 透传动作自身的退出码（调用失败为 1，守护不可达为 3）；`appkeeper signal <program> <SIGNAL>` SHALL 投递白名单信号；`pid`/`log`/`action`/`signal` 为进程面动词，SHALL 以全局唯一的程序名无前缀寻址（散装程序的程序名即记录名，分组 app 的程序名独立；帮助文案 SHALL 注明）。`start|stop|restart` SHALL 采用统一目标文法 `<program>` / `<app>/<program>` / `<app>/all`：`<program>` 为单程序，`<app>/<program>` 为指定 app 内的程序，`<app>/all` 为整 app 扇出（服务端按序展开/逆序停止）；第二位置 `<app> <program>` MAY 作为等价旧形式。原 `--app` 旗标 SHALL 移除，`ak start --app x` 类调用得到 clap 未知参数错误。
 
@@ -231,17 +233,17 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 
 #### Scenario: run 阻塞至守护进程返回
 
-- **WHEN** 执行 `ak start web`（或 `ak run --id web -- ./server`）且程序需要数秒才判定启动成功
+- **WHEN** 执行 `ak start web`（或 `ak run --name web -- ./server`）且程序需要数秒才判定启动成功
 - **THEN** 命令持续等待，直到收到守护进程的最终结果才打印并退出，MUST NOT 在结果返回前退出
 
 #### Scenario: run 离线退出 3 且不拉起
 
-- **WHEN** 守护进程未运行时执行 `ak start web` 或 `ak run --id web -- ./server`
+- **WHEN** 守护进程未运行时执行 `ak start web` 或 `ak run --name web -- ./server`
 - **THEN** 输出守护进程不可达提示，退出码 3，MUST NOT 后台拉起守护进程，`app_dir` 不变
 
 #### Scenario: run 失败不污染注册目录
 
-- **WHEN** 执行 `ak run --id bad -- /nonexistent/binary` 且守护进程在线
+- **WHEN** 执行 `ak run --name bad -- /nonexistent/binary` 且守护进程在线
 - **THEN** stderr 明确展示启动失败原因，以非零码退出，`app_dir` 中不出现 `bad.toml` 或任何占位残留
 
 #### Scenario: start 动词已移除
@@ -259,7 +261,7 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 #### Scenario: help 示例覆盖目标文法
 
 - **WHEN** 执行 `ak --help`
-- **THEN** 示例行数少于 5，`<program>`、`<app>/<program>`、`<app>/all` 三种写法均被展示；示例不含已移除的 `--app`，也不把裸 app 名示例为整组操作
+- **THEN** 示例行数少于 5，`<program>`、`<app>/<program>`、`<app>/all` 三种写法均被展示；示例不含已移除的 `--app`，也不把裸应用名示例为整组操作
 
 #### Scenario: daemon 前台守护
 
@@ -285,17 +287,17 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 
 #### Scenario: run 的 ad-hoc 命名参数为 --app
 
-> 标题为既有场景锚点；现行命名参数为 `--id`（原 `--name` 已改名），且只创建散装程序，`--app` 已移除。
+> 标题为既有场景锚点；现行命名参数为 `--name`（`--app` 与 `--id` 均已移除），且只创建散装程序。
 
-- **WHEN** 执行 `ak run --id web -- python -m http.server 8000`
+- **WHEN** 执行 `ak run --name web -- python -m http.server 8000`
 - **THEN** 注册为散装程序 `web`（投影中 `standalone: true`、`app` 为空）；`--app` 不再是合法参数（clap 报未知参数，退出码 2）
 
 #### Scenario: run 的 ad-hoc 复合名指定 app 与程序
 
 > 标题为既有场景锚点；`run` 不再支持 `app/program` 复合名。
 
-- **WHEN** 执行 `ak run --id gateway/api -- ./api`
-- **THEN** 以退出码 2 拒绝（非法程序名），提示 `--id` 只接受单个程序名；不写盘、不启动进程
+- **WHEN** 执行 `ak run --name gateway/api -- ./api`
+- **THEN** 以退出码 2 拒绝（非法程序名），提示 `--name` 只接受单个程序名；不写盘、不启动进程
 
 #### Scenario: status 默认输出人读表格
 
@@ -359,18 +361,22 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 
 #### Scenario: ps 的 APP 列显示显示名与 id
 
-- **WHEN** app `shop-web` 声明 `[app] name = "商城前台"` 与多行 `desc`，另有未声明 `name` 的 app `pay-api`，执行 `ak ps`
-- **THEN** `shop-web` 各程序行的 APP 列为 `商城前台 (shop-web)`、描述列为 desc 首行（超宽截断），`pay-api` 的 APP 列仍为 `pay-api`；含中文的行与相邻行列边界对齐
+> 标题为既有场景锚点；APP 列现行只显示应用名。
+
+- **WHEN** app `shop-web` 声明 `[app] desc = "面向顾客的 Web 前端"`，其程序 `api` 另写 `[program.api] desc = "订单接口"`，另有程序表写 `desc = "本机采集代理"` 的散装程序 `agent`，执行 `ak ps`
+- **THEN** APP 列只显示应用名（`shop-web`，散装程序为 `-`）；`api` 行的描述列为「订单接口」，`shop-web` 其余程序行为 desc 首行（超宽截断），`agent` 行为其 `desc`；含中文的行与相邻行列边界对齐
 
 #### Scenario: shell 的 ps 与离线清单同一规则
 
 - **WHEN** 在 shell 中输入 `ps`，或在守护进程离线时执行 `ak ps --all`
-- **THEN** APP 列 / 名称列按同一规则显示 `显示名 (id)`，描述同样取首行并截断
+- **THEN** APP 列 / 名称列只显示应用名与程序名，描述同样取首行并截断
 
 #### Scenario: run 的 --name 已改名为 --id
 
-- **WHEN** 执行 `ak run --name web -- python -m http.server 8000`
-- **THEN** 以退出码 2 报未知参数，不写盘、不启动进程
+> 标题为既有场景锚点；`--id` 已移除，现行命名参数为 `--name`。
+
+- **WHEN** 执行 `ak run --id web -- python -m http.server 8000`
+- **THEN** 以退出码 2 报未知参数并提示 `--name`，不写盘、不启动进程
 
 ### Requirement: shell 子命令
 
@@ -387,7 +393,7 @@ daemon 配置驱动，见 webui-api 能力规范。）
 
 ### Requirement: 注册并启动端点
 
-守护进程 SHALL 提供「注册并启动」端点（ad-hoc `run` 的服务端实现），接受一个临时程序定义（命令、参数、环境变量、工作目录、可选 `--id`、`force`、restart/backoff 等微调 flag）。名称 SHALL 为单个可选**程序名**，语法与解析规则见 `app-registry` 的「run ad-hoc 散装程序注册与命名」；端点 SHALL **只创建散装程序记录**，MUST NOT 接受 app 归属或 `app/program` 复合名。端点 SHALL 按以下顺序处理：
+守护进程 SHALL 提供「注册并启动」端点（ad-hoc `run` 的服务端实现），接受一个临时程序定义（命令、参数、环境变量、工作目录、可选 `--name`、`force`、restart/backoff 等微调 flag，以及可选的说明——来自 `--desc`，写入该程序表的 `desc`）。名称 SHALL 为单个可选**程序名**，语法与解析规则见 `app-registry` 的「run ad-hoc 散装程序注册与命名」；端点 SHALL **只创建散装程序记录**，MUST NOT 接受 app 归属或 `app/program` 复合名。端点 SHALL 按以下顺序处理：
 
 1. 解析名称：显式 `name` 直接作为程序名；未提交名称时按命令 stem 解析出唯一名字（基名占用时顺延 `<stem>-<N>`）；把最终程序名回传客户端。语法错误（空值、含 `/`、非法字符、保留字 `all`）SHALL 以校验错误回传；
 2. 校验定义：命令可解析为绝对路径；显式名称对应的记录已存在（任一分区）、内存中已有同名 app 或程序、或该名字已被任何 app 占用时，SHALL 回传 409 冲突；缺省名解析已避开占用，不因重名回传冲突；程序名全局唯一仍是硬校验；
@@ -419,7 +425,7 @@ daemon 配置驱动，见 webui-api 能力规范。）
 
 #### Scenario: 显式名称同名仍回传冲突
 
-- **WHEN** 客户端显式提交已注册的 app 名（或已被任何应用占用的程序名）且未带 `force`
+- **WHEN** 客户端显式提交已注册的应用名（或已被任何应用占用的程序名）且未带 `force`
 - **THEN** 守护进程以 409 状态冲突错误回传，不写盘、不启动新进程、不停止或重启既有进程，MUST NOT 自动改名为 `<name>-N`
 
 #### Scenario: 启动失败不留残留
@@ -645,14 +651,14 @@ daemon 配置驱动，见 webui-api 能力规范。）
 
 守护进程 SHALL 为 `ak compose up` 提供两段式端点（声明文件语义与撞名分支见 `app-registry` 的「声明式编排（compose up）」）：
 
-- `POST /v1/compose/up/preview`：**无副作用**预览。请求 SHALL 携带声明文件内容与渲染基准目录（基准目录用于把相对路径绝对化），MUST NOT 只传文件路径——TCP 形态下 CLI 与守护进程可不在同一台机器；另携带请求的 app id，以及 `-e/--env` 传入的变量名值对（缺省为空对象）。渲染前 SHALL 按 `app-registry` 的替换规则把变量值代入声明文本（替换发生在解析之前，所有字段同源生效）。守护进程 SHALL 解析、校验并渲染，与现有注册记录比对后回传**分类**与详情：
+- `POST /v1/compose/up/preview`：**无副作用**预览。请求 SHALL 携带声明文件内容与渲染基准目录（基准目录用于把相对路径绝对化），MUST NOT 只传文件路径——TCP 形态下 CLI 与守护进程可不在同一台机器；另携带请求的应用名，以及 `-e/--env` 传入的变量名值对（缺省为空对象）。渲染前 SHALL 按 `app-registry` 的替换规则把变量值代入声明文本（替换发生在解析之前，所有字段同源生效）。守护进程 SHALL 解析、校验并渲染，与现有注册记录比对后回传**分类**与详情：
   - `fresh`：无同名记录，可直接提交；
   - `identical`：渲染结果与注册记录逐字节相同，附各程序当前运行态（供 CLI 呈现 ensure-running 结果）；
   - `needs-update`：同名 compose 记录（顶层）与渲染结果有差异，附差异摘要与既有程序运行态；
   - `adhoc-takeover`：同名记录位于 `app_dir/adhoc/`（run 产物），附其运行态；
   - `external-refused`：同名记录为外部部署链接，附 `ak remove` 指引。
-  校验失败（非法名/保留字、声明的 `[app] id` 与请求的 app id 不一致、解析失败、程序名跨 app 冲突、依赖成环）SHALL 以校验类错误回传，零副作用。程序运行身份解析失败（账号或组不存在、非法 `umask`、Windows 声明 `user`/`group`/`umask`）或身份不可行（守护进程非 root 却要求切换用户或主组）SHALL 同样以校验类错误回传，零副作用，MUST NOT 先落盘或先启动再失败。预览响应 SHALL 携带非致命警告列表（可为空），至少覆盖「程序以 root 身份运行」这一情形；CLI SHALL 将其输出到 stderr，且警告不影响退出码。
-- `POST /v1/compose/up`：执行。请求携带同样的声明内容、app id、`-e/--env` 变量值对与 `force` 布尔。同名判定 SHALL 在守护进程命令处理路径完成，MUST NOT 仅由客户端预检决定（与「注册并启动端点」同源要求，防与巡检/apply 竞态）。分类为 `needs-update` 或 `adhoc-takeover` 而未带 `force` 时 SHALL 以状态冲突类错误回传并附预览详情（供非交互客户端呈现指引），MUST NOT 写盘、MUST NOT 启停任何进程；`external-refused` 无论 `force` 一律以校验/冲突类错误拒绝回传。
+  校验失败（非法名/保留字、声明的 `[app] name` 与请求的应用名不一致、解析失败、程序名跨 app 冲突、依赖成环）SHALL 以校验类错误回传，零副作用。程序运行身份解析失败（账号或组不存在、非法 `umask`、Windows 声明 `user`/`group`/`umask`）或身份不可行（守护进程非 root 却要求切换用户或主组）SHALL 同样以校验类错误回传，零副作用，MUST NOT 先落盘或先启动再失败。预览响应 SHALL 携带非致命警告列表（可为空），至少覆盖「程序以 root 身份运行」这一情形；CLI SHALL 将其输出到 stderr，且警告不影响退出码。
+- `POST /v1/compose/up`：执行。请求携带同样的声明内容、应用名、`-e/--env` 变量值对与 `force` 布尔。同名判定 SHALL 在守护进程命令处理路径完成，MUST NOT 仅由客户端预检决定（与「注册并启动端点」同源要求，防与巡检/apply 竞态）。分类为 `needs-update` 或 `adhoc-takeover` 而未带 `force` 时 SHALL 以状态冲突类错误回传并附预览详情（供非交互客户端呈现指引），MUST NOT 写盘、MUST NOT 启停任何进程；`external-refused` 无论 `force` 一律以校验/冲突类错误拒绝回传。
 
 执行 SHALL 复用「注册并启动端点」的 staged 契约并扩展到多程序：按 priority 与 depends_on 拓扑拉起、逐个等待启动判定、**全部通过才落盘**；任一失败 SHALL 由服务端自行中止——停止本轮已拉起的程序、清理全部占位残留——并以结构化错误（失败阶段、程序名、原因）回传。进度 SHALL 按「启动进度流式反馈」语义流式回传（逐程序事件帧）。
 
@@ -725,8 +731,14 @@ daemon 配置驱动，见 webui-api 能力规范。）
 
 #### Scenario: 声明 id 与请求名不一致
 
-- **WHEN** 声明写 `[app] id = "shop-web"`，客户端以 app id `shop` 提交声明内容至 `/v1/compose/up/preview`
+> 标题为既有场景锚点；现行声明的键为 `name`。
+- **WHEN** 声明写 `[app] name = "shop-web"`，客户端以应用名 `shop` 提交声明内容至 `/v1/compose/up/preview`
 - **THEN** 以校验类错误回传并指明声明值 `shop-web` 与请求值 `shop`；不写盘、不停启任何进程
+
+#### Scenario: compose up 的 --id 已移除
+
+- **WHEN** 执行 `ak compose up --id shop`
+- **THEN** CLI 以退出码 2 报未知参数并提示 `--name`，不向守护进程发送请求
 
 ### Requirement: 服务托管时的停机命令语义
 

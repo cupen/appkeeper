@@ -31,7 +31,7 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 #### Scenario: app_dir 缺省名为 app.d
 
-- **WHEN** daemon 配置未声明 `app_dir`，执行 `ak compose ./proc --id abc` 完成注册
+- **WHEN** daemon 配置未声明 `app_dir`，执行 `ak compose ./proc --name abc` 完成注册
 - **THEN** 注册记录写入 daemon 配置文件同级的 `app.d/abc.toml`（Linux 生产默认 `/etc/appkeeper/app.d/abc.toml`）
 
 #### Scenario: 显式 app_dir 覆盖默认名
@@ -91,9 +91,13 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 ### Requirement: app 配置
 
-每个应用的配置本体 SHALL 存放在其部署目录，默认文件名 `appkeeper.toml`，注册时可指定任意路径。app 配置 SHALL 由可选的 `[app]` 表（应用级默认值、app 身份三段元数据与注册微调 flag 的落点）与一或多个 `[program.<name>]` 映射表组成：映射键即程序名，程序表 MUST NOT 再写 `name` 字段（`name` 专指 app 的显示名，程序没有显示名）。程序字段 SHALL 采用简化写法：`work_dir`（工作目录）、`env`（环境变量表）、`user`（Unix 运行身份：用户名或数字 uid；缺省不写表示继承守护进程的有效用户，MUST NOT 把用户名写入配置文件）、`group`（Unix 主组：组名或数字 gid；缺省取目标用户的 passwd 主组，可单独使用而不声明 `user`）、`umask`（Unix 文件创建掩码：八进制字符串，如 `"0027"`；缺省继承守护进程 umask）、`log`（日志轮转表，下详）、`health_check`（单字符串，按协议前缀分发：`http(s)://` 为 HTTP 探测、`tcp://` 为 TCP 连通、其余视为探测命令行）；`health_interval`/`health_timeout`/`health_retries`/`health_start_period` 为可选节奏字段。`command` SHALL 支持单行带参写法（如 `"python -m http.server 8000"`，按 shell 词法规则拆分为 argv、不经过 shell），与显式 `args` 数组互斥。`user` SHALL 在配置解析期解析为 uid/gid/附加组/HOME 等身份信息：值既非系统账号也非可解析的数字 uid 时 SHALL 被校验拒绝。`group` SHALL 同样在解析期解析为 gid：组名不存在或数字 gid 不可解析 SHALL 被校验拒绝。`umask` SHALL 在解析期按八进制校验：非八进制字符、超过 4 位或大于 `0o777` 的值 SHALL 被校验拒绝。三个字段在 Windows 平台出现 SHALL 被校验拒绝（明确说明仅 Unix 支持）。
+每个应用的配置本体 SHALL 存放在其部署目录，默认文件名 `appkeeper.toml`，注册时可指定任意路径。app 配置 SHALL 由可选的 `[app]` 表（应用级默认值、应用名、说明与注册微调 flag 的落点）与一或多个 `[program.<name>]` 映射表组成：映射键即程序名，程序表 MUST NOT 再写 `name` 字段（程序名只由映射键承载）。程序字段 SHALL 采用简化写法：`work_dir`（工作目录）、`env`（环境变量表）、`user`（Unix 运行身份：用户名或数字 uid；缺省不写表示继承守护进程的有效用户，MUST NOT 把用户名写入配置文件）、`group`（Unix 主组：组名或数字 gid；缺省取目标用户的 passwd 主组，可单独使用而不声明 `user`）、`umask`（Unix 文件创建掩码：八进制字符串，如 `"0027"`；缺省继承守护进程 umask）、`log`（日志轮转表，下详）、`health_check`（单字符串，按协议前缀分发：`http(s)://` 为 HTTP 探测、`tcp://` 为 TCP 连通、其余视为探测命令行）；`health_interval`/`health_timeout`/`health_retries`/`health_start_period` 为可选节奏字段。`command` SHALL 支持单行带参写法（如 `"python -m http.server 8000"`，按 shell 词法规则拆分为 argv、不经过 shell），与显式 `args` 数组互斥。`user` SHALL 在配置解析期解析为 uid/gid/附加组/HOME 等身份信息：值既非系统账号也非可解析的数字 uid 时 SHALL 被校验拒绝。`group` SHALL 同样在解析期解析为 gid：组名不存在或数字 gid 不可解析 SHALL 被校验拒绝。`umask` SHALL 在解析期按八进制校验：非八进制字符、超过 4 位或大于 `0o777` 的值 SHALL 被校验拒绝。三个字段在 Windows 平台出现 SHALL 被校验拒绝（明确说明仅 Unix 支持）。
 `log` SHALL 是仅含可选字段 `max_size`（大小字符串，如 `"10MB"`；`"0"` 显式禁用轮转）与 `keep`（非负整数，保留归档份数）的表，缺省分别为 `50MB` 与 `2`。内联表写法（`log = { max_size = "10MB", keep = 2 }`）与 section 写法（`[program.<name>.log]`）SHALL 等价；两种写法都不得在同一程序上重复声明。`keep` 与 `max_size` 在 `[program.*]`、`[app]`、daemon `[app-default]` 三层均可用作默认值，按字段分别合并。旧扁平键 `log_max_size` / `log_rotate_keep` SHALL 被校验拒绝（破坏性变更），错误信息 MUST 给出改写后的 `log` 表片段。
-`[app]` 表 SHALL 接受三个身份元数据字段。`id`（可选）：出现时 MUST 等于该 app 注册记录的文件名（不含 `.toml`），不一致 SHALL 被校验拒绝并指明声明的 id 与记录文件名两者。`name`（可选显示名）：给人看的标签，去除首尾空白后 MUST 非空、单行且不超过 128 字符，不得含控制字符，除此之外任意 Unicode 均可；SHALL NOT 参与寻址，不要求跨 app 唯一；未声明时显示层回落到 app id。`desc`（可选描述）：MUST NOT 超过 2048 字符，允许换行，不得含其他控制字符。三者均为纯元数据，不构成程序定义差异。旧键 `description` SHALL 被校验拒绝（破坏性变更），错误信息 MUST 给出 `desc = "…"` 形式的改写片段。散装程序记录（`app_dir/adhoc/`）不是 app：其 `[app]` 表仅作元数据与默认值来源，只接受 `desc`，出现 `id` 或 `name` SHALL 被校验拒绝并说明该记录不是 app。
+`[app]` 表 SHALL 接受两个元数据字段。`name`（可选，应用名）：出现时 MUST 通过标识符字符集校验，且等于该 app 注册记录的文件名（不含 `.toml`），不一致 SHALL 被校验拒绝并指明声明的 name 与记录文件名两者。`desc`（可选说明）：给人看的文字，MUST NOT 超过 2048 字符，允许换行，不得含其他控制字符，除此之外任意 Unicode 均可；SHALL NOT 参与寻址或任何唯一性判定。两者均为纯元数据，不构成程序定义差异。app MUST NOT 另设独立的显示名字段：应用名即标识，展示文字一律写 `desc`。
+
+`[program.<name>]` 表 SHALL 接受可选的 `desc` 字段，作为该程序自己的说明，约束与 `[app] desc` 相同；未声明时该程序的说明取所属 app 的 `desc`。`desc` MUST NOT 出现在 daemon 的 `[app-default]` 表中（说明不是可设默认值的运行字段）。
+
+旧键 `description` 与 `id` SHALL 被校验拒绝（破坏性变更）：前者 MUST 给出 `desc = "…"` 形式的改写片段，后者 MUST 说明应用名即注册记录文件名、可删除该键或改写为 `name = "<记录文件名>"`。散装程序记录（`app_dir/adhoc/`）不是 app：其 `[app]` 表仅作元数据与默认值来源，只接受 `desc`（旧版 `ak run --desc` 的落点，继续作为该程序的说明被读取），出现 `name` SHALL 被校验拒绝并说明该记录不是 app；`ak run` 生成的新记录 MUST NOT 写 `[app]` 表，说明写进程序表的 `desc`。
 
 #### Scenario: 最小 app 配置可用
 
@@ -177,13 +181,17 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 #### Scenario: id 与记录文件名一致
 
-- **WHEN** app 配置声明 `[app] id = "shop-web"`，注册记录为 `app_dir/shop-web.toml`
-- **THEN** `ak validate` 通过，寻址与状态投影均以 `shop-web` 为 app id
+> 标题为既有场景锚点；现行声明的键为 `name`。
+
+- **WHEN** app 配置声明 `[app] name = "shop-web"`，注册记录为 `app_dir/shop-web.toml`
+- **THEN** `ak validate` 通过，寻址与状态投影均以 `shop-web` 为应用名
 
 #### Scenario: id 与记录文件名不一致被拒绝
 
-- **WHEN** app 配置声明 `[app] id = "shop"`，而注册记录为 `app_dir/shop-web.toml`
-- **THEN** `ak validate` 失败并指明声明的 id 与记录文件名；守护进程检测期隔离该 app（上报错误并保持旧定义，未加载者不拉起）
+> 标题为既有场景锚点；现行声明的键为 `name`。
+
+- **WHEN** app 配置声明 `[app] name = "shop"`，而注册记录为 `app_dir/shop-web.toml`
+- **THEN** `ak validate` 失败并指明声明的 name 与记录文件名；守护进程检测期隔离该 app（上报错误并保持旧定义，未加载者不拉起）
 
 #### Scenario: 旧键 description 被拒绝并给出迁移片段
 
@@ -192,18 +200,40 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 #### Scenario: 显示名约束被校验
 
-- **WHEN** app 配置写 `name = "   "`，或 `name` 含换行，或 `name` 超过 128 字符
-- **THEN** 校验失败，错误信息指明显示名须为非空单行且不超过 128 字符
+> 标题为既有场景锚点；独立的显示名已移除，`name` 一律按应用名规则校验。
+
+- **WHEN** 注册记录为 `app_dir/shop-web.toml` 的 app 配置写 `[app] name = "商城前台"`
+- **THEN** 校验失败，错误指明声明的 name 与记录文件名不一致，并提示说明文字应写入 `desc`
 
 #### Scenario: 散装记录不是 app
 
-- **WHEN** `app_dir/adhoc/agent.toml` 的 `[app]` 表写 `name = "采集代理"` 或 `id = "agent"`
+- **WHEN** `app_dir/adhoc/agent.toml` 的 `[app]` 表写 `name = "agent"`
 - **THEN** 校验失败，错误信息说明散装记录不是 app、其元数据表只接受 `desc`
 
 #### Scenario: 散装记录的描述
 
-- **WHEN** `app_dir/adhoc/agent.toml` 写 `[app] desc = "本机采集代理"`
+- **WHEN** `app_dir/adhoc/agent.toml` 的程序表写 `[program.agent] desc = "本机采集代理"`，或旧版记录把 `desc = "本机采集代理"` 写在 `[app]` 表
 - **THEN** 校验通过，`ak ps` 中该程序行的 DESCRIPTION 列显示「本机采集代理」
+
+#### Scenario: 旧键 id 被拒绝并说明去向
+
+- **WHEN** app 配置仍写 `[app] id = "shop-web"`
+- **THEN** 校验失败，错误信息说明应用名即注册记录文件名，可删除 `id` 或改写为 `name = "shop-web"`
+
+#### Scenario: 程序级 desc
+
+- **WHEN** app `shop` 的程序 `web` 写 `[program.web] desc = "前台页面"`，另一程序 `api` 未写 `desc`，而 `[app] desc = "商城"`
+- **THEN** 校验通过；状态投影中 `web` 的 `program_desc` 为「前台页面」，`api` 的 `program_desc` 为 `null` 而 `description` 为「商城」
+
+#### Scenario: desc 约束被校验
+
+- **WHEN** `[app] desc` 或某程序的 `desc` 超过 2048 字符，或含换行以外的控制字符
+- **THEN** 校验失败，错误信息指明 `desc` 的长度与控制字符约束
+
+#### Scenario: app-default 不接受 desc
+
+- **WHEN** daemon 配置的 `[app-default]` 写 `desc = "统一说明"`
+- **THEN** 校验失败，错误信息指出 `desc` 不是可设默认值的字段
 
 ### Requirement: 字段优先级
 
@@ -231,11 +261,11 @@ daemon 配置全局唯一，SHALL 只包含全局内容：`[daemon]`（控制端
 
 ### Requirement: app_dir 注册目录
 
-daemon 配置指定的 `app_dir` SHALL 集中存放全部已注册应用的链接，且链接 SHALL 作为注册记录本体：守护进程与 `ak ps --all` 通过扫描 `app_dir` 发现应用。注册成功时自动以 app id 创建 `<name>.toml` 链接指向 app 配置本体（优先符号链接，平台不允许时回退硬链接）。链接 MUST 因任何原因（权限不足、平台限制等）无法建立时，注册 SHALL 视为失败：错误信息 MUST 指明 `app_dir` 路径与修复方式（如 sudo、目录归属）并以非零码退出，MUST NOT 输出注册成功。app 配置本体 MUST 始终以部署目录中的原件为准，链接仅为集中查看的投影；compose/remove SHALL 同步维护链接，发现链接缺失或悬空时 SHALL 告警。
+daemon 配置指定的 `app_dir` SHALL 集中存放全部已注册应用的链接，且链接 SHALL 作为注册记录本体：守护进程与 `ak ps --all` 通过扫描 `app_dir` 发现应用。注册成功时自动以应用名创建 `<name>.toml` 链接指向 app 配置本体（优先符号链接，平台不允许时回退硬链接）。链接 MUST 因任何原因（权限不足、平台限制等）无法建立时，注册 SHALL 视为失败：错误信息 MUST 指明 `app_dir` 路径与修复方式（如 sudo、目录归属）并以非零码退出，MUST NOT 输出注册成功。app 配置本体 MUST 始终以部署目录中的原件为准，链接仅为集中查看的投影；compose/remove SHALL 同步维护链接，发现链接缺失或悬空时 SHALL 告警。
 
 #### Scenario: 注册后自动链接
 
-- **WHEN** 在部署目录执行 `ak compose . --id web` 成功且平台支持符号链接
+- **WHEN** 在部署目录执行 `ak compose . --name web` 成功且平台支持符号链接
 - **THEN** `app_dir/web.toml` 出现并指向部署目录中的配置本体，本体内容变化即时可见
 
 #### Scenario: 链接创建被拒绝
@@ -245,7 +275,7 @@ daemon 配置指定的 `app_dir` SHALL 集中存放全部已注册应用的链�
 
 ### Requirement: 校验规则
 
-配置校验 SHALL 拒绝未知字段（拼写错误报错而非忽略）、空的应用（无任何 `[program.*]`）、超出合法范围的数值字段。app id（即注册记录文件名；`[app] id` 声明时须与之一致，不一致 SHALL 被校验拒绝并指明两者）、程序名与自定义动作名 SHALL 仅由英文字母、数字、下划线与连字符组成（`[A-Za-z0-9_-]+`），含其它字符的名字（含点号、空格、非 ASCII 字符）SHALL 被校验拒绝（破坏性收紧：此前合法的含点号等名字在升级后校验失败，需改名）。`command` 非空且单行拆分与显式 `args` 不得同时出现；`health_check` 字符串 SHALL 在加载期按协议解析并校验。`daemon.log_dir` SHALL 为绝对路径：相对路径或空值 SHALL 被校验拒绝，守护进程 MUST 拒绝启动并在错误信息中指明字段与修复方式。`daemon.socket` SHALL 为非空字符串，空值 SHALL 被校验拒绝；`tcp://` 形态值 SHALL 可解析（host 非空、端口 1–65535），无法解析 SHALL 被校验拒绝。端点形态与凭据 SHALL 满足组合约束（与 `command`/`args` 互斥同类）：`socket` 为 `tcp://` 且 `auth_token` 为空 SHALL 被校验拒绝；`socket` 为路径形态且设置了 `auth_token` SHALL 被校验拒绝。`webui.listen` SHALL 为非空且可解析的 `host:port`（端口 1–65535），非法值 SHALL 被校验拒绝。程序名 SHALL 在全部已注册应用之间全局唯一：注册与 reload 时检测到跨应用重名 SHALL 拒绝并指明冲突双方。`depends_on` 引用 SHALL 允许跨应用，成环在注册/校验期被拒绝。自定义动作定义 SHALL 随配置解析一并校验：`command` 非空、`timeout` 大于 0、引用的变量名全部已知、动作名不与内置动作保留字（start、stop、restart、signal、reload、shutdown）冲突。`[app]` 的身份元数据 SHALL 按「app 配置」所列约束校验（`id` 与记录文件名一致、`name` / `desc` 的空白与长度约束、散装记录只接受 `desc`）；旧键 `description` MUST 被校验拒绝并给出 `desc` 改写片段，MUST NOT 静默忽略。
+配置校验 SHALL 拒绝未知字段（拼写错误报错而非忽略）、空的应用（无任何 `[program.*]`）、超出合法范围的数值字段。应用名（即注册记录文件名；`[app] name` 声明时须与之一致，不一致 SHALL 被校验拒绝并指明两者）、程序名与自定义动作名 SHALL 仅由英文字母、数字、下划线与连字符组成（`[A-Za-z0-9_-]+`），含其它字符的名字（含点号、空格、非 ASCII 字符）SHALL 被校验拒绝（破坏性收紧：此前合法的含点号等名字在升级后校验失败，需改名）。`command` 非空且单行拆分与显式 `args` 不得同时出现；`health_check` 字符串 SHALL 在加载期按协议解析并校验。`daemon.log_dir` SHALL 为绝对路径：相对路径或空值 SHALL 被校验拒绝，守护进程 MUST 拒绝启动并在错误信息中指明字段与修复方式。`daemon.socket` SHALL 为非空字符串，空值 SHALL 被校验拒绝；`tcp://` 形态值 SHALL 可解析（host 非空、端口 1–65535），无法解析 SHALL 被校验拒绝。端点形态与凭据 SHALL 满足组合约束（与 `command`/`args` 互斥同类）：`socket` 为 `tcp://` 且 `auth_token` 为空 SHALL 被校验拒绝；`socket` 为路径形态且设置了 `auth_token` SHALL 被校验拒绝。`webui.listen` SHALL 为非空且可解析的 `host:port`（端口 1–65535），非法值 SHALL 被校验拒绝。程序名 SHALL 在全部已注册应用之间全局唯一：注册与 reload 时检测到跨应用重名 SHALL 拒绝并指明冲突双方。`depends_on` 引用 SHALL 允许跨应用，成环在注册/校验期被拒绝。自定义动作定义 SHALL 随配置解析一并校验：`command` 非空、`timeout` 大于 0、引用的变量名全部已知、动作名不与内置动作保留字（start、stop、restart、signal、reload、shutdown）冲突。`[app]` 的身份元数据 SHALL 按「app 配置」所列约束校验（`name` 与记录文件名一致、`desc` 的长度与控制字符约束、散装记录只接受 `desc`）；旧键 `description` 与 `id` MUST 被校验拒绝，并分别给出 `desc` 改写片段与应用名去向说明，MUST NOT 静默忽略。
 
 #### Scenario: 跨应用程序名冲突被拒绝
 
@@ -299,13 +329,17 @@ daemon 配置指定的 `app_dir` SHALL 集中存放全部已注册应用的链�
 
 #### Scenario: 声明 id 与记录文件名不一致
 
-- **WHEN** 注册记录为 `app.d/shop-web.toml` 的 app 配置声明 `[app] id = "shop"`
-- **THEN** 校验失败，错误指明声明值为 `shop`、记录文件名为 `shop-web`，并给出改 `id` 或改记录文件名两种修复方式
+> 标题为既有场景锚点；现行声明的键为 `name`。
+
+- **WHEN** 注册记录为 `app.d/shop-web.toml` 的 app 配置声明 `[app] name = "shop"`
+- **THEN** 校验失败，错误指明声明值为 `shop`、记录文件名为 `shop-web`，并给出改 `name` 或改记录文件名两种修复方式
 
 #### Scenario: 声明 id 字符非法
 
-- **WHEN** app 配置声明 `[app] id = "shop.web"`
-- **THEN** 校验失败，错误指明 app id 仅允许英文字母、数字、下划线与连字符
+> 标题为既有场景锚点；现行声明的键为 `name`。
+
+- **WHEN** app 配置声明 `[app] name = "shop.web"`
+- **THEN** 校验失败，错误指明应用名仅允许英文字母、数字、下划线与连字符
 
 #### Scenario: 已移除的 description 键被拒绝
 
@@ -323,7 +357,7 @@ v0.1 的单文件配置（`[daemon]` + `[[program]]` 数组）SHALL 可通过 `a
 
 ### Requirement: 按应用粒度的热更新
 
-reload SHALL 重扫 `app_dir` 注册并重读全部 app 配置本体与 daemon 配置，但仅将差异记为**待应用（pending）**变更并输出预览，MUST NOT 停止、重启或拉起任何程序（应用由 apply 触发，见 apply-workflow 能力）。**唯一例外**：`[webui]` 段的启用/关闭/`listen` 变更 SHALL 由 reload 立即热应用（见 webui-api「配置驱动的控制台生命周期」），MUST NOT 进入 pending。**另一例外**：仅 `[app]` 的 `name` / `desc` 变化的 app 文件 SHALL 视为纯元数据变化——不进入 pending、不需要 apply；重扫时运行态元数据 SHALL 立即刷新，MUST NOT 停止或重启任何程序，状态投影自下一个巡检周期起反映新值。守护进程 SHALL 周期性自动执行该重扫，`ak config --reload`（见「config 子命令」）触发一次立即重扫。单个 app 文件非法时 SHALL 隔离失败——该 app 不进入 pending、保持旧定义继续运行并上报错误，其余 app 照常检出。跨应用校验失败时本轮 SHALL 整体不形成 pending。daemon 配置中守护进程自身字段变更（`[webui]` 段之外）SHALL 尽量热应用（如日志级别），无法热更的字段（如控制端点 `socket`）SHALL 在 pending 预览中明确提示需要重启守护进程。
+reload SHALL 重扫 `app_dir` 注册并重读全部 app 配置本体与 daemon 配置，但仅将差异记为**待应用（pending）**变更并输出预览，MUST NOT 停止、重启或拉起任何程序（应用由 apply 触发，见 apply-workflow 能力）。**唯一例外**：`[webui]` 段的启用/关闭/`listen` 变更 SHALL 由 reload 立即热应用（见 webui-api「配置驱动的控制台生命周期」），MUST NOT 进入 pending。**另一例外**：仅 `desc` 变化（`[app] desc` 或任一 `[program.*] desc`）的 app 文件 SHALL 视为纯元数据变化——不进入 pending、不需要 apply；重扫时运行态元数据 SHALL 立即刷新，MUST NOT 停止或重启任何程序，状态投影自下一个巡检周期起反映新值。守护进程 SHALL 周期性自动执行该重扫，`ak config --reload`（见「config 子命令」）触发一次立即重扫。单个 app 文件非法时 SHALL 隔离失败——该 app 不进入 pending、保持旧定义继续运行并上报错误，其余 app 照常检出。跨应用校验失败时本轮 SHALL 整体不形成 pending。daemon 配置中守护进程自身字段变更（`[webui]` 段之外）SHALL 尽量热应用（如日志级别），无法热更的字段（如控制端点 `socket`）SHALL 在 pending 预览中明确提示需要重启守护进程。
 
 #### Scenario: 单个 app 文件损坏不影响其他
 
@@ -352,8 +386,15 @@ reload SHALL 重扫 `app_dir` 注册并重读全部 app 配置本体与 daemon �
 
 #### Scenario: 仅改显示名不产生 pending
 
-- **WHEN** app `shop-web` 的 `[app] name` 由「商城」改为「商城前台」，程序定义未变
-- **THEN** 重扫后 pending 为空、全部程序 pid 不变，`ak ps` 与 webui 自下一个巡检周期起显示「商城前台 (shop-web)」
+> 标题为既有场景锚点；独立的显示名已移除，说明即 `desc`。
+
+- **WHEN** app `shop-web` 的 `[app] desc` 由「演示」改为「商城前台演示」，程序定义未变
+- **THEN** 重扫后 pending 为空、全部程序 pid 不变，`ak ps` 的 DESCRIPTION 列与 webui 自下一个巡检周期起显示新说明
+
+#### Scenario: 程序级 desc 热生效
+
+- **WHEN** 散装程序 `agent` 的记录中 `[program.agent] desc` 被修改，程序定义未变
+- **THEN** 重扫后 pending 为空、pid 不变，状态投影中该程序的 `program_desc` 为新值
 
 ### Requirement: validate 子命令
 
@@ -533,7 +574,7 @@ reload SHALL 重扫 `app_dir` 注册并重读全部 app 配置本体与 daemon �
 
 ### Requirement: config --init 初始化
 
-`ak config --init` SHALL 在解析后的 daemon 配置路径生成全新配置文件（父目录不存在时先创建）：渲染 `[daemon]` 表全部已知键（log_level、log_dir、monitor_interval、log_buffer_lines、app_dir、socket）并赋内置默认值，逐键附说明注释；已移除的 `host`、`port` MUST NOT 出现在模板中；`auth_token` SHALL 以注释形式出现在模板中并注明「仅 `socket = "tcp://..."` 形态生效，路径形态下设置将被校验拒绝」；另 SHALL 渲染一段全部注释掉的 `[app-default]` 模板段作为提示；`app_dir` SHALL 渲染相对值 `app.d`（注释说明其相对配置文件所在目录解析）。目标位置已存在任何配置文件时 MUST 拒绝（非零码退出），MUST NOT 覆盖或修改既有文件。init SHALL 连带初始化 app 配置目录：按渲染的 `app_dir` 创建目录，并在其中生成 `example.toml.sample`——内容为全部注释掉的 app 配置模板（`[app]` 表——依次给出 `id` / `name` / `desc` 三段注释样例——与 `[program.*]` 样例），MUST NOT 含旧键 `description`，已存在时 SHALL 跳过且不报错。成功 SHALL 打印生成的配置文件路径、app 配置目录与后续步骤提示（如 `ak config --edit`、`ak compose`）。
+`ak config --init` SHALL 在解析后的 daemon 配置路径生成全新配置文件（父目录不存在时先创建）：渲染 `[daemon]` 表全部已知键（log_level、log_dir、monitor_interval、log_buffer_lines、app_dir、socket）并赋内置默认值，逐键附说明注释；已移除的 `host`、`port` MUST NOT 出现在模板中；`auth_token` SHALL 以注释形式出现在模板中并注明「仅 `socket = "tcp://..."` 形态生效，路径形态下设置将被校验拒绝」；另 SHALL 渲染一段全部注释掉的 `[app-default]` 模板段作为提示；`app_dir` SHALL 渲染相对值 `app.d`（注释说明其相对配置文件所在目录解析）。目标位置已存在任何配置文件时 MUST 拒绝（非零码退出），MUST NOT 覆盖或修改既有文件。init SHALL 连带初始化 app 配置目录：按渲染的 `app_dir` 创建目录，并在其中生成 `example.toml.sample`——内容为全部注释掉的 app 配置模板（`[app]` 表——依次给出 `name` / `desc` 两段注释样例——与含 `desc` 的 `[program.*]` 样例），MUST NOT 含旧键 `description`，已存在时 SHALL 跳过且不报错。成功 SHALL 打印生成的配置文件路径、app 配置目录与后续步骤提示（如 `ak config --edit`、`ak compose`）。
 
 #### Scenario: 全新机器初始化
 
@@ -557,8 +598,10 @@ reload SHALL 重扫 `app_dir` 注册并重读全部 app 配置本体与 daemon �
 
 #### Scenario: 样例展示身份三段
 
+> 标题为既有场景锚点；现行只有 `name` 与 `desc` 两段。
+
 - **WHEN** init 生成 `example.toml.sample`
-- **THEN** 注释掉的 `[app]` 段依次给出 `id`、`name`、`desc` 三个样例，并说明 `id` 须等于注册记录文件名；不含 `description`
+- **THEN** 注释掉的 `[app]` 段依次给出 `name`、`desc` 两个样例，并说明 `name` 须等于注册记录文件名；不含 `description` 与 `id`
 
 ### Requirement: restart 字段域与旧字段兼容
 

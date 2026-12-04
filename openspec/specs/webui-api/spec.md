@@ -25,7 +25,7 @@
 程序投影 SHALL 含 `standalone` 布尔字段：散装程序为 `true` 且 `app` 为空字符串，
 compose 产物为 `false`。`/api/overview` 与 `/api/programs*` MUST 与控制面逐字段
 同源，不得为散装程序另造 app 归属或额外分组字段。
-程序投影 SHALL 含可空字段 `app_name`（所属 app 的显示名，未声明或散装程序为 `null`，定义见 `control-plane`「本地 HTTP API」）：`/api/overview` 与 `/api/programs*` MUST 与控制面逐字段同源地携带该字段。
+程序投影 MUST NOT 携带独立的显示名字段：`app` 与 `name` 是标识，`description` 语义不变，另有可空的程序说明 `program_desc`（定义见 `control-plane`「本地 HTTP API」）。`/api/overview` 与 `/api/programs*` MUST 与控制面逐字段同源地携带程序投影。
 
 未知程序 MUST 返回 404 与错误对象；非法状态迁移 MUST 返回 409 与原因。
 
@@ -56,8 +56,10 @@ compose 产物为 `false`。`/api/overview` 与 `/api/programs*` MUST 与控制�
 
 #### Scenario: 投影携带 app 显示名
 
-- **WHEN** app `shop-web` 声明 `[app] name = "商城前台"`，同一时刻请求 `/v1/status` 与 `/api/overview`
-- **THEN** 两者中 `shop-web` 各程序条目的 `app_name` 均为 `"商城前台"`，散装程序条目的 `app_name` 为 `null`
+> 标题为既有场景锚点；独立的显示名已移除，投影携带的是程序说明。
+
+- **WHEN** app `shop-web` 声明 `[app] desc`，其程序 `api` 另写 `[program.api] desc`，同一时刻请求 `/v1/status` 与 `/api/overview`
+- **THEN** 两者中 `api` 条目的 `program_desc` 均为其程序说明、`description` 均为 app 的说明，且均不含 `app_name` 键
 
 ### Requirement: WebSocket 推送通道
 控制台 SHALL 在 `/ws` 提供 WebSocket 推送通道：
@@ -73,7 +75,7 @@ compose 产物为 `false`。`/api/overview` 与 `/api/programs*` MUST 与控制�
 
 快照与增量帧中的程序条目 SHALL 携带 `standalone` 字段（与控制面同一投影），
 散装程序的 `app` 为空字符串；前端 MUST 能仅凭该字段把散装程序渲染为顶层程序。
-快照与增量帧中的程序条目 SHALL 同源携带 `app_name`。某 app 仅 `[app]` 的 `name` / `desc` 变化时，其全部程序条目 SHALL 作为变化条目进入增量事件——无需 apply、不伴随 pending 事件与进程重启。
+快照与增量帧中的程序条目 SHALL 同源携带 `description` 与 `program_desc`（程序说明，取值规则见 `control-plane`）。某 app 仅 `desc` 变化（`[app] desc` 或任一 `[program.*] desc`）时，其受影响的程序条目 SHALL 作为变化条目进入增量事件——无需 apply、不伴随 pending 事件与进程重启。
 
 #### Scenario: 连接即快照
 - **WHEN** 客户端建立 WebSocket 连接
@@ -98,8 +100,10 @@ compose 产物为 `false`。`/api/overview` 与 `/api/programs*` MUST 与控制�
 
 #### Scenario: 仅改显示名的增量推送
 
-- **WHEN** app `shop-web` 的 `[app] name` 被修改并经巡检检出
-- **THEN** 已连接客户端在一个重扫周期量级内收到其全部程序条目的增量（`app_name` 为新值），期间无 pending 事件，进程 pid 不变
+> 标题为既有场景锚点；独立的显示名已移除，增量以 `desc` 的变化为准。
+
+- **WHEN** app `shop-web` 的 `[app] desc` 被修改并经巡检检出
+- **THEN** 已连接客户端在一个重扫周期量级内收到其全部程序条目的增量（`description` 为新值），期间无 pending 事件，进程 pid 不变
 
 ### Requirement: 数据格式
 - REST 端点 SHALL 返回 JSON（`application/json`）。

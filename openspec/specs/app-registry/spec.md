@@ -10,10 +10,10 @@
 
 `ak compose [path] [flags]` SHALL 注册一个应用，按 `path` 形态分派（原 `add` 动词的改名，行为等价；帮助文案与生成的脚手架注释 SHALL 按 compose 编排隐喻组织，为将来的声明式编排能力铺垫）：
 
-- `path` 为部署目录（取其中默认名 `appkeeper.toml`，如 `ak compose .`）或直接指向 `.toml` 配置文件时，走既有注册流程：校验（文件存在、格式合法、程序名全局唯一、依赖不成环）；先确定 app id：`--id` 显式给出时以其为准，否则取配置 `[app] id` 的声明值，两者皆无时取部署目录的目录名。配置声明了 `id` 而与最终 app id 不一致时（含 `--id` 给了别的值）SHALL 在写入任何文件或链接之前报错退出、零副作用，错误信息指明声明值与最终值。随后在 `app_dir` 创建以 app id 命名的 `<name>.toml` 链接指向配置本体（链接即注册记录）；将微调 flag 幂等写入该 app 配置的 `[app]` 表（`--restart`、`--restart-backoff`、`--priority` 等作为应用级默认，`--name` 写显示名 `name`、`--desc` 写 `desc`；显式给出 `--id` 而配置未声明 `id` 时一并写入 `id`；flag 写入失败 SHALL 回滚整个注册）。
-- `path` 为其他存在的普通文件（可执行程序）时，走脚手架生成流程：SHALL 在 `app_dir` 下生成真实配置文件 `<name>.toml`（非链接，注册记录即文件本身），内容为单程序 app：program 名 = 应用名，`[app]` 表与 `[program.<name>]` 表按给定 flag 渲染。`command` SHALL 写绝对路径（canonicalize 解析后）；`work_dir` SHALL 缺省取执行 compose 命令时的当前工作目录（以绝对路径写入），可用 `--workdir <路径>` 覆盖。启动参数 SHALL 以 `--args "<字符串>"` 传入（按 shell 词法切分为 argv），环境变量 SHALL 以 `--env K=V` 传入（可重复）。app id SHALL 取 `--id`，缺省取可执行文件名（去扩展名的 stem）。生成的 `[app]` 表 SHALL 恒写 `id`（等于 app id），`--name` / `--desc` 给出时写入 `name` / `desc`。脚手架 SHALL 至少同样支持：`--id`、`--name`、`--desc`、`--restart`、`--restart-backoff`、`--priority`。
+- `path` 为部署目录（取其中默认名 `appkeeper.toml`，如 `ak compose .`）或直接指向 `.toml` 配置文件时，走既有注册流程：校验（文件存在、格式合法、程序名全局唯一、依赖不成环）；先确定应用名：`--name` 显式给出时以其为准，否则取配置 `[app] name` 的声明值，两者皆无时取部署目录的目录名。配置声明了 `name` 而与最终应用名不一致时（含 `--name` 给了别的值）SHALL 在写入任何文件或链接之前报错退出、零副作用，错误信息指明声明值与最终值。随后在 `app_dir` 创建以应用名命名的 `<name>.toml` 链接指向配置本体（链接即注册记录）；将微调 flag 幂等写入该 app 配置的 `[app]` 表（`--restart`、`--restart-backoff`、`--priority` 等作为应用级默认，`--desc` 写 `desc`；显式给出 `--name` 而配置未声明 `name` 时一并写入 `name`；flag 写入失败 SHALL 回滚整个注册）。
+- `path` 为其他存在的普通文件（可执行程序）时，走脚手架生成流程：SHALL 在 `app_dir` 下生成真实配置文件 `<name>.toml`（非链接，注册记录即文件本身），内容为单程序 app：program 名 = 应用名，`[app]` 表与 `[program.<name>]` 表按给定 flag 渲染。`command` SHALL 写绝对路径（canonicalize 解析后）；`work_dir` SHALL 缺省取执行 compose 命令时的当前工作目录（以绝对路径写入），可用 `--workdir <路径>` 覆盖。启动参数 SHALL 以 `--args "<字符串>"` 传入（按 shell 词法切分为 argv），环境变量 SHALL 以 `--env K=V` 传入（可重复）。应用名 SHALL 取 `--name`，缺省取可执行文件名（去扩展名的 stem）。生成的 `[app]` 表 SHALL 恒写 `name`（等于应用名），`--desc` 给出时写入 `desc`。脚手架 SHALL 至少同样支持：`--name`、`--desc`、`--restart`、`--restart-backoff`、`--priority`。
 
-命令行注册 SHALL 经由 `ak run` 的 ad-hoc 形态进入（动词面见 `control-plane`，注册落地仍在本能力域），命令行有两种等价入口、MUST 二选一：`--` 之后的整段 trailing 内容，或 `--cmd "<命令行字符串>"`（按 shell 词法切分，适合不便使用 `--` 的调用场景）。命令首 token SHALL 解析为绝对路径后写入 `command`——含路径分隔符时按 canonicalize 解析，裸命令名按调用方 `PATH` 解析（Windows 含 `PATHEXT` 扩展）；解析失败 SHALL 以退出码 2 报错且不产生任何注册产物。其余 token 按 shell 词法作为 `args` 写入。应用名 SHALL 取 `--id`，缺省取命令首 token 的文件名 stem。
+命令行注册 SHALL 经由 `ak run` 的 ad-hoc 形态进入（动词面见 `control-plane`，注册落地仍在本能力域），命令行有两种等价入口、MUST 二选一：`--` 之后的整段 trailing 内容，或 `--cmd "<命令行字符串>"`（按 shell 词法切分，适合不便使用 `--` 的调用场景）。命令首 token SHALL 解析为绝对路径后写入 `command`——含路径分隔符时按 canonicalize 解析，裸命令名按调用方 `PATH` 解析（Windows 含 `PATHEXT` 扩展）；解析失败 SHALL 以退出码 2 报错且不产生任何注册产物。其余 token 按 shell 词法作为 `args` 写入。应用名 SHALL 取 `--name`，缺省取命令首 token 的文件名 stem。
 
 命令行注册的**执行主体** SHALL 是守护进程（daemon-first，见 `control-plane`）：CLI SHALL 把命令行与微调 flag 交给守护进程，由守护进程完成「先启动、确认成功、后落盘」；CLI MUST NOT 自行写注册文件。因此命令解析失败、启动失败、健康探测未通过、落盘失败等任一情形下，`app_dir` MUST NOT 出现该注册文件或任何占位残留。
 
@@ -21,24 +21,22 @@
 
 注册成功后 SHALL 立即以该 app 范围 apply 生效；`--restart=no` 时注册落地但程序不被拉起（覆盖「只注册命令行、暂不运行」的需求）。
 
-应用名 `all` 为保留字（见 apply-workflow），compose 与 run ad-hoc MUST 拒绝以 `all` 注册（含 `--id all`、`[app] id = "all"` 与文件名/命令名 stem 推导出的 `all`）。
+应用名 `all` 为保留字（见 apply-workflow），compose 与 run ad-hoc MUST 拒绝以 `all` 注册（含 `--name all`、`[app] name = "all"` 与文件名/命令名 stem 推导出的 `all`）。
 
 重复执行：目录/`.toml` 来源的同名 compose 保持既有 upsert 语义（更新链接与 flag，不产生重复）；可执行程序来源的同名 compose SHALL **全量再生**——以本次给定参数重写整个生成文件（未给 flag 的字段回到缺省，文件上手工编辑的内容会被覆盖），再生前 MUST 校验通过才落盘。再生后 SHALL 将新内容与磁盘旧内容比对：有差异时打印变更提示并明确指出需执行 `ak apply <app>`（或全量 `ak apply`）方可生效；无差异时打印「无变更」类提示。run ad-hoc 命令行的同名重复提交**不**走隐式再生：未带 `--force` 时 MUST 按「run ad-hoc 同名应用拦截」要求拒绝，带 `--force` 时 MUST 按「run ad-hoc --force 强制覆盖」要求处理。
 
 `compose --apply` SHALL 在注册/再生成功后立即对该 app 执行一次 apply（仅本 app 范围，MUST NOT 波及其他 app 的 pending）。守护进程离线时，`compose --apply` SHALL 自动后台拉起守护进程后继续应用（拉起协议、竞态容忍与超时语义详见 `background-daemon` 能力规范），MUST NOT 以「守护进程离线」报错退出；run 的 ad-hoc 形态**不再**享有该隐式拉起（见 `background-daemon`）。
 
-注册与再生成功后 SHALL 以非交互纯文本完整打印：生成的配置文件路径、app id（声明了显示名时一并列出）、程序名、command、args、env、work_dir，以及下一步提示（在线时提示 pending 与 apply 命令）。
+注册与再生成功后 SHALL 以非交互纯文本完整打印：生成的配置文件路径、应用名、程序名、command、args、env、work_dir，以及下一步提示（在线时提示 pending 与 apply 命令）。
 
 #### Scenario: 从部署目录注册并指定名字
 
-- **WHEN** 在应用部署目录内执行 `ak compose . --id gateway --restart on-failure`
+- **WHEN** 在应用部署目录内执行 `ak compose . --name gateway --restart on-failure`
 - **THEN** `app_dir` 出现以 gateway 命名的链接，部署目录 app 配置的 `[app]` 表写入 `restart = "on-failure"`，命令成功
 
 #### Scenario: 未指定 --name 时取目录名
 
-> 标题为既有场景锚点；现行旗标为 `--id`。
-
-- **WHEN** 在 `/opt/myapp` 目录内执行 `ak compose .`（未给 `--id`）
+- **WHEN** 在 `/opt/myapp` 目录内执行 `ak compose .`（未给 `--name`）
 - **THEN** 应用名为 `myapp`
 
 #### Scenario: 守护进程运行中注册即时生效
@@ -48,17 +46,17 @@
 
 #### Scenario: 从可执行程序脚手架生成并注册
 
-- **WHEN** 在 `/opt/srv` 目录内执行 `ak compose ./web-server --id abc --args "--port 8080" --env LOG=debug`
+- **WHEN** 在 `/opt/srv` 目录内执行 `ak compose ./web-server --name abc --args "--port 8080" --env LOG=debug`
 - **THEN** `app_dir` 下生成真实文件 `abc.toml`，其中 program 名为 `abc`，`command` 为 `/opt/srv/web-server` 的绝对路径，`args = ["--port", "8080"]`，`env` 含 `LOG=debug`，`work_dir` 为 `/opt/srv`；命令完整打印上述生成信息并以 0 退出
 
 #### Scenario: 命令行形态注册（PATH 解析）
 
-- **WHEN** 执行 `ak run -- python -m http.server 8000 --id web`
+- **WHEN** 执行 `ak run -- python -m http.server 8000 --name web`
 - **THEN** 守护进程先启动该命令并确认成功，随后 `app_dir` 下生成真实文件 `web.toml`，`command` 为 `python` 经 `PATH` 解析出的绝对路径，`args = ["-m", "http.server", "8000"]`，注册后立即生效
 
 #### Scenario: 命令行形态缺省名取命令 stem
 
-- **WHEN** 执行 `ak run -- node server.js`（未给 `--id`）
+- **WHEN** 执行 `ak run -- node server.js`（未给 `--name`）
 - **THEN** 应用名与程序名为命令首 token 的文件名 stem（`node`）
 
 #### Scenario: 命令解析失败以配置错误退出
@@ -68,36 +66,34 @@
 
 #### Scenario: 命令行形态只注册不启动
 
-- **WHEN** 执行 `ak run --cmd "python -m http.server 8000" --id web --restart=no`
+- **WHEN** 执行 `ak run --cmd "python -m http.server 8000" --name web --restart=no`
 - **THEN** `web` 注册落地（生成配置含 `restart = "no"`）但不被拉起，后续 `ak start web` 可启动它
 
 #### Scenario: --cmd 字符串形态与 -- 等价
 
-- **WHEN** 执行 `ak run --cmd "python -m http.server 8000" --id web`
-- **THEN** 生成的注册与 `ak run -- python -m http.server 8000 --id web` 完全一致（同一 command/args/名称）
+- **WHEN** 执行 `ak run --cmd "python -m http.server 8000" --name web`
+- **THEN** 生成的注册与 `ak run -- python -m http.server 8000 --name web` 完全一致（同一 command/args/名称）
 
 #### Scenario: --restart 字面量直书进生成配置
 
-- **WHEN** 执行 `ak run -- node server.js --id worker --restart=unless-stopped`
+- **WHEN** 执行 `ak run -- node server.js --name worker --restart=unless-stopped`
 - **THEN** 生成配置含 `restart = "unless-stopped"`，程序按其字面语义运行（崩溃自动重启、守护重启无停止记录则拉起）
 
 #### Scenario: 命令行形态重复执行全量再生
 
 > 标题为既有场景锚点，现行行为以下文为准：ad-hoc 同名重复提交不再隐式再生；未带 `--force` 时拒绝，带 `--force` 时按差异覆盖或空操作。
 
-- **WHEN** 对已由命令行注册的 `web` 再次执行 `ak run -- python -m http.server 9000 --id web`
+- **WHEN** 对已由命令行注册的 `web` 再次执行 `ak run -- python -m http.server 9000 --name web`
 - **THEN** 注册被拒绝，`app_dir/web.toml` 保持原内容，既有 `web` 进程不被停止或重启
 
 #### Scenario: 同名已在运行时按差异处理
 
-- **WHEN** 对已注册且正在运行的 `web` 再次执行 `ak run -- python -m http.server 8000 --id web`（参数相同）
+- **WHEN** 对已注册且正在运行的 `web` 再次执行 `ak run -- python -m http.server 8000 --name web`（参数相同）
 - **THEN** 注册被拒绝，既有 `web` 进程 PID 保持不变；不存在「幂等成功返回现有 PID」的放行路径
 
 #### Scenario: 未指定 --name 时取可执行文件名
 
-> 标题为既有场景锚点；现行旗标为 `--id`。
-
-- **WHEN** 执行 `ak compose /opt/srv/web-server`（未给 `--id`）
+- **WHEN** 执行 `ak compose /opt/srv/web-server`（未给 `--name`）
 - **THEN** 应用名为 `web-server`
 
 #### Scenario: 生成配置使用绝对路径
@@ -117,19 +113,19 @@
 
 #### Scenario: --apply 在线一步生效
 
-- **WHEN** 守护进程运行中执行 `ak compose ./proc --id abc --apply`
+- **WHEN** 守护进程运行中执行 `ak compose ./proc --name abc --apply`
 - **THEN** 配置生成后自动以本 app 范围执行 apply，`abc` 的程序按 `restart` 启动语义处理，其他 app 的 pending 不受影响，输出含 apply 结果
 
 #### Scenario: --apply 离线自动拉起
 
 > 本变更将 run 的 ad-hoc 形态移出隐式拉起名单（标题为既有场景锚点，现行行为以下文为准）：`compose --apply` 仍自动拉起守护进程；run 的 ad-hoc 形态离线时改为退出码 3。
 
-- **WHEN** 守护进程未运行时执行 `ak compose ./proc --id abc --apply`
+- **WHEN** 守护进程未运行时执行 `ak compose ./proc --name abc --apply`
 - **THEN** 守护进程被自动后台拉起（详见 `background-daemon` 能力），随后该 app 的程序被拉起，命令成功退出；不出现「守护进程离线」报错
 
 #### Scenario: 保留字 all 不可注册
 
-- **WHEN** 执行 `ak compose ./proc --id all` 或 `ak run -- /path/to/all`
+- **WHEN** 执行 `ak compose ./proc --name all` 或 `ak run -- /path/to/all`
 - **THEN** 注册被拒绝并说明 `all` 为 apply 全量保留字
 
 #### Scenario: 注册被校验拒绝
@@ -144,28 +140,41 @@
 
 #### Scenario: 未给 --id 时以声明的 id 为默认名
 
-- **WHEN** `/srv/shop-web-v2/appkeeper.toml` 声明 `[app] id = "shop-web"`，在该目录执行 `ak compose .`（未给 `--id`）
-- **THEN** 注册链接为 `app_dir/shop-web.toml`，app id 为 `shop-web`
+> 标题为既有场景锚点；现行旗标为 `--name`，声明的键为 `name`。
+
+- **WHEN** `/srv/shop-web-v2/appkeeper.toml` 声明 `[app] name = "shop-web"`，在该目录执行 `ak compose .`（未给 `--name`）
+- **THEN** 注册链接为 `app_dir/shop-web.toml`，应用名为 `shop-web`
 
 #### Scenario: --id 与声明的 id 不一致被拒绝
 
-- **WHEN** 同上配置，执行 `ak compose . --id shop`
-- **THEN** 以非零码退出，错误指明配置声明 `shop-web` 与 `--id shop`；`app_dir` 无新链接，部署文件未被改写
+> 标题为既有场景锚点；现行旗标为 `--name`，声明的键为 `name`。
+
+- **WHEN** 同上配置，执行 `ak compose . --name shop`
+- **THEN** 以非零码退出，错误指明配置声明 `shop-web` 与 `--name shop`；`app_dir` 无新链接，部署文件未被改写
 
 #### Scenario: 身份旗标落入 [app] 表
 
-- **WHEN** 部署配置未声明 `id`，执行 `ak compose . --id shop --name "商城前台" --desc "面向顾客的 Web 前端"`
-- **THEN** 注册为 `shop`，部署文件的 `[app]` 表写入 `id = "shop"`、`name = "商城前台"`、`desc = "面向顾客的 Web 前端"`
+- **WHEN** 部署配置未声明 `name`，执行 `ak compose . --name shop --desc "面向顾客的 Web 前端"`
+- **THEN** 注册为 `shop`，部署文件的 `[app]` 表写入 `name = "shop"` 与 `desc = "面向顾客的 Web 前端"`
 
 #### Scenario: 可执行文件脚手架恒写 id
 
-- **WHEN** 执行 `ak compose /opt/srv/web-server --name "Web 服务器"`
-- **THEN** 生成 `app_dir/web-server.toml`，其 `[app]` 表含 `id = "web-server"` 与 `name = "Web 服务器"`
+> 标题为既有场景锚点；现行恒写 `name`。
+
+- **WHEN** 执行 `ak compose /opt/srv/web-server --desc "Web 服务器"`
+- **THEN** 生成 `app_dir/web-server.toml`，其 `[app]` 表含 `name = "web-server"` 与 `desc = "Web 服务器"`
 
 #### Scenario: compose 的 --name 现为显示名
 
-- **WHEN** 在未声明 `id` 的目录 `shop-web-v2` 内执行 `ak compose . --name shop`
-- **THEN** 注册为 `shop-web-v2`（目录名），显示名为 `shop`；显示名不参与任何寻址
+> 标题为既有场景锚点；独立的显示名已移除，现行 `--name` 即应用名。
+
+- **WHEN** 在目录 `shop-web-v2` 内执行 `ak compose . --name shop`
+- **THEN** 注册为 `shop`（显式应用名优先于目录名），链接指向部署目录的配置本体
+
+#### Scenario: compose 的 --id 已移除
+
+- **WHEN** 在目录 `shop-web-v2` 内执行 `ak compose . --id shop`
+- **THEN** 以退出码 2 报未知参数并提示 `--name`，`app_dir` 无新链接，部署文件未被改写
 
 ### Requirement: 移除与查看
 
@@ -289,7 +298,7 @@ ad-hoc 注册（run 的 `--`/`--cmd` 形态）的落盘 SHALL 遵循「先确认
 
 #### Scenario: 占位建立失败不启动进程
 
-- **WHEN** `app_dir` 不可写（如归属其他用户）时执行 `ak run -- ./server --id web`
+- **WHEN** `app_dir` 不可写（如归属其他用户）时执行 `ak run -- ./server --name web`
 - **THEN** 守护进程以写盘错误回传，退出非零，不启动进程，`app_dir` 无残留
 
 #### Scenario: 启动失败清理占位
@@ -318,7 +327,7 @@ ad-hoc 注册（run 的 `--`/`--cmd` 形态）的落盘 SHALL 遵循「先确认
 
 #### Scenario: 检测到残留并询问
 
-- **WHEN** 上次 ad-hoc 注册因落盘失败留下运行中的 `web`（未注册），用户再次执行相同参数的 `ak run -- ./server --id web`
+- **WHEN** 上次 ad-hoc 注册因落盘失败留下运行中的 `web`（未注册），用户再次执行相同参数的 `ak run -- ./server --name web`
 - **THEN** CLI 提示「该进程已启动但未注册」并询问是否重新落盘
 
 #### Scenario: 确认后补落盘不重启
@@ -333,15 +342,15 @@ ad-hoc 注册（run 的 `--`/`--cmd` 形态）的落盘 SHALL 遵循「先确认
 
 ### Requirement: run ad-hoc 同名应用拦截
 
-`ak run` 的 ad-hoc 两种形态（`--` trailing 与 `--cmd`）在**显式给出 `--id`**
+`ak run` 的 ad-hoc 两种形态（`--` trailing 与 `--cmd`）在**显式给出 `--name`**
 时 SHALL 把同名判定交给守护进程；当程序名对应的注册记录已存在（无论位于 `app_dir`
 顶层还是 `app_dir/adhoc/`）、内存中已有同名 app 或程序（含已注册但未运行的）、或
 该名字已被任何 app 占用，且**未指定 `--force`** 时，守护进程 SHALL 拒绝本次注册并
 回传 **409 结构化冲突错误**，MUST NOT 写盘、MUST NOT 启动新进程、MUST NOT 停止或
-重启既有进程。显式名 MUST NOT 自动追加后缀或改名。未给 `--id` 的缺省命名 SHALL
+重启既有进程。显式名 MUST NOT 自动追加后缀或改名。未给 `--name` 的缺省命名 SHALL
 NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动排重。
 
-拒绝信息 SHALL 明确指出冲突的名字并给出可操作指引（改用其他 `--id`，或显式加
+拒绝信息 SHALL 明确指出冲突的名字并给出可操作指引（改用其他 `--name`，或显式加
 `--force` 覆盖 run 自家记录）。CLI SHALL 以非零退出码退出。
 
 「已启动但未落盘」的残留态不属本要求：该场景仍按 `app-registry` 的残留确认流程处理，
@@ -349,32 +358,32 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 同名已注册且运行中被拒绝
 
-- **WHEN** 对已由 `ak run --id web` 注册且正在运行的 `web` 再次执行 `ak run --id web -- python -m http.server 9000`
+- **WHEN** 对已由 `ak run --name web` 注册且正在运行的 `web` 再次执行 `ak run --name web -- python -m http.server 9000`
 - **THEN** 守护进程回传 409 冲突错误，既有 `web` 进程的 PID 与 `app_dir/adhoc/web.toml` 内容均保持不变，CLI 以非零退出码退出
 
 #### Scenario: 同名已注册但未运行也被拒绝
 
-- **WHEN** 对已注册但当前未运行的 `web` 再次执行 `ak run --id web -- python -m http.server 9000`
+- **WHEN** 对已注册但当前未运行的 `web` 再次执行 `ak run --name web -- python -m http.server 9000`
 - **THEN** 注册被拒绝，`app_dir/adhoc/web.toml` 不被改写，不产生新进程
 
 #### Scenario: --restart=no 同样受拦截
 
-- **WHEN** 对已存在的 `web` 执行 `ak run --cmd "python -m http.server 9000" --id web --restart=no`
+- **WHEN** 对已存在的 `web` 执行 `ak run --cmd "python -m http.server 9000" --name web --restart=no`
 - **THEN** 注册被拒绝，不写盘；`--restart=no` 不构成覆盖既有应用的例外
 
 #### Scenario: 参数完全相同也不再生
 
-- **WHEN** 对已注册的 `web` 以完全相同的命令行与参数再次执行 `ak run --id web`
+- **WHEN** 对已注册的 `web` 以完全相同的命令行与参数再次执行 `ak run --name web`
 - **THEN** 仍以 409 冲突拒绝，MUST NOT 返回「幂等成功」或现有 PID
 
 #### Scenario: 残留态仍走确认流程
 
-- **WHEN** 上一次显式 `--id web` 的 run 已启动同名程序但落盘失败，且注册记录不存在
+- **WHEN** 上一次显式 `--name web` 的 run 已启动同名程序但落盘失败，且注册记录不存在
 - **THEN** 守护进程回传残留态而非冲突错误，CLI 询问用户是否仅补落盘；确认后复用已在运行的进程，MUST NOT 重启
 
 ### Requirement: run ad-hoc --force 强制覆盖
 
-`ak run --force` SHALL 允许覆盖同名已注册的散装程序。覆盖目标 SHALL 为 `--id`
+`ak run --force` SHALL 允许覆盖同名已注册的散装程序。覆盖目标 SHALL 为 `--name`
 指定的程序名（未给时取命令 stem）；`--force` MUST NOT 参与自动排重（不会改写为
 `<基名>-<N>`）。覆盖判定 SHALL 在守护进程内完成：把本次命令行渲染出的完整配置文本
 与磁盘现有散装记录逐字节比较。覆盖目标 SHALL 以记录位置判定：`--force` 仅可覆盖
@@ -391,41 +400,39 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 有差异时覆盖并重启
 
-- **WHEN** 对正在运行且已注册的 `web` 执行 `ak run --force --id web -- python -m http.server 9000`
+- **WHEN** 对正在运行且已注册的 `web` 执行 `ak run --force --name web -- python -m http.server 9000`
 - **THEN** `app_dir/adhoc/web.toml` 被原子重写为新命令行，旧进程被停止，新进程启动并通过启动判定，CLI 回传新 PID
 
 #### Scenario: 无差异时不做任何动作
 
-- **WHEN** 对正在运行且已注册的 `web` 以完全相同的新旧配置执行 `ak run --force --id web -- python -m http.server 8000`
+- **WHEN** 对正在运行且已注册的 `web` 以完全相同的新旧配置执行 `ak run --force --name web -- python -m http.server 8000`
 - **THEN** `app_dir/adhoc/web.toml` 字节不变、进程 PID 不变、不发生 stop/spawn，CLI 仅提示「配置无修改，不做任何动作」并以 0 退出
 
 #### Scenario: 已注册未运行时有差异
 
-- **WHEN** 对已注册但当前未运行的 `web` 执行带不同参数的 `ak run --force --id web`
+- **WHEN** 对已注册但当前未运行的 `web` 执行带不同参数的 `ak run --force --name web`
 - **THEN** 记录被重写并拉起新进程
 
 #### Scenario: 已注册未运行且无差异
 
-- **WHEN** 对已注册但当前未运行的 `web` 以相同配置执行 `ak run --force --id web`
+- **WHEN** 对已注册但当前未运行的 `web` 以相同配置执行 `ak run --force --name web`
 - **THEN** 不写盘、不拉起进程，仅提示「配置无修改，不做任何动作」并以 0 退出
 
 #### Scenario: --restart=no 强制覆盖
 
-- **WHEN** 对正在运行的 `web` 执行带不同参数的 `ak run --force --id web --restart=no`
+- **WHEN** 对正在运行的 `web` 执行带不同参数的 `ak run --force --name web --restart=no`
 - **THEN** 记录被重写，旧进程被停止，新定义不被拉起
 
 #### Scenario: 未给 --name 时按基名覆盖
 
-> 标题为既有场景锚点；现行旗标为 `--id`。
-
-- **WHEN** 已注册 `npx`，执行 `ak run --force -- npx create-vite app2`（未给 `--id`）
+- **WHEN** 已注册 `npx`，执行 `ak run --force -- npx create-vite app2`（未给 `--name`）
 - **THEN** 覆盖目标为 `npx`（不生成 `npx-1`），按有差异/无差异规则处理
 
 #### Scenario: 分组名覆盖对应的 app 记录
 
 > 标题为既有场景锚点；散装模型不再有 `app/程序` 分组名，本场景按散装记录覆盖语义理解。
 
-- **WHEN** 已注册 `gateway`，执行 `ak run --force --id gateway -- ./gateway --v2`
+- **WHEN** 已注册 `gateway`，执行 `ak run --force --name gateway -- ./gateway --v2`
 - **THEN** 覆盖目标为 `app_dir/adhoc/gateway.toml`，按有差异/无差异规则处理
 
 #### Scenario: 跨应用程序名冲突不因 --force 放行
@@ -435,7 +442,7 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 顶层 compose 记录不被 run --force 覆盖
 
-- **WHEN** 同名注册记录位于 `app_dir` 顶层（`compose up` 快照或脚手架生成文件），执行 `ak run --force --id <name> …`
+- **WHEN** 同名注册记录位于 `app_dir` 顶层（`compose up` 快照或脚手架生成文件），执行 `ak run --force --name <name> …`
 - **THEN** 覆盖被拒绝并提示 `ak remove` 或 `ak compose up`，目标文件与进程均不变
 
 #### Scenario: 外部部署配置不被 --force 覆盖
@@ -448,16 +455,21 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 - **WHEN** `--force` 的新定义校验失败，或新进程未通过启动判定
 - **THEN** 校验失败时目标文件保持原样且无占位残留；启动判定失败时新进程被停止并以结构化错误回传，已原子落盘的新记录保留（覆盖已生效，不回滚旧记录）
 
+#### Scenario: 仅 desc 不同也算有差异
+
+- **WHEN** 对已注册的 `agent` 执行 `ak run --force --name agent --desc "新说明" -- <与原记录相同的命令>`
+- **THEN** 记录被重写，旧进程被停止并以相同的程序定义重新启动（`--force` 的比较是逐字节的）；只改说明应直接编辑记录文件，经巡检热生效且不重启
+
 ### Requirement: 声明式编排（compose up）
 
 `ak compose up [dir]` SHALL 以项目声明文件 `.appkeeper.toml` 为唯一事实源，把其中声明的整组程序交由守护进程启动并注册（daemon-first，端点族与流式进度见 `control-plane` 能力规范）。
 
 **文件与发现**：
 
-- `.appkeeper.toml` SHALL 为一份合法的 app 部署配置（字段域与校验见 `configuration` 能力）：`[app]` 表可选（承载组级默认值与身份三段元数据 `id` / `name` / `desc`），`[program.<名>]` 表至少一个，未知字段 SHALL 被校验拒绝。本能力不为其新增任何配置字段。
+- `.appkeeper.toml` SHALL 为一份合法的 app 部署配置（字段域与校验见 `configuration` 能力）：`[app]` 表可选（承载组级默认值与应用名 `name`、说明 `desc`），`[program.<名>]` 表至少一个，未知字段 SHALL 被校验拒绝。本能力不为其新增任何配置字段。
 - `dir` 缺省为 `.`；`compose up` SHALL 只在 `dir` 下寻找 `.appkeeper.toml`，MUST NOT 向上级目录递归查找；找不到时 SHALL 以非零码报错并列出查找过的路径。`-f/--file <路径>` SHALL 显式指定声明文件，此时文件名不受限。
-- app id SHALL 按以下优先级确定：`--id` 显式给出时以其为准；否则取声明的 `[app] id`；两者皆无时取声明文件所在目录的目录名（stem）。id SHALL 满足既有命名规则，保留字 `all` MUST 拒绝。声明了 `[app] id` 即固定身份：`--id` 只能与之一致，不一致 SHALL 在预览阶段以校验错误拒绝、零副作用（MUST NOT 停止或改写任何既有程序与注册记录）。未声明 `id` 的声明保持「名字属于调用现场」：同一份声明可以用不同 `--id` 部署多份。声明的 `[app] name`（显示名）与 `desc` 随声明原样进入注册记录。
-- `compose up` SHALL 仅接受 `-f/--file`、`--id`、`--force`、`--json` 与 `-e/--env NAME=VALUE`（可重复）五类旗标；内容微调旗标（`--restart`、`--priority` 等）与显示名 / 描述旗标（`--name`、`--desc`——二者只能写在声明里，出现在 `up` 之前或之后均同）MUST 以用法错误拒绝，MUST NOT 静默忽略——声明文件是唯一内容事实源。`up` 为 `ak compose` 的保留子命令词，MUST NOT 被当作 path 参与形态分派。
+- 应用名 SHALL 按以下优先级确定：`--name` 显式给出时以其为准；否则取声明的 `[app] name`；两者皆无时取声明文件所在目录的目录名（stem）。应用名 SHALL 满足既有命名规则，保留字 `all` MUST 拒绝。声明了 `[app] name` 即固定身份：`--name` 只能与之一致，不一致 SHALL 在预览阶段以校验错误拒绝、零副作用（MUST NOT 停止或改写任何既有程序与注册记录）。未声明 `name` 的声明保持「名字属于调用现场」：同一份声明可以用不同 `--name` 部署多份。声明的 `desc`（`[app] desc` 与各 `[program.*] desc`）随声明原样进入注册记录。
+- `compose up` SHALL 仅接受 `-f/--file`、`--name`、`--force`、`--json` 与 `-e/--env NAME=VALUE`（可重复）五类旗标；内容微调旗标（`--restart`、`--priority` 等）与描述旗标 `--desc`（说明只能写在声明里，出现在 `up` 之前或之后均同）MUST 以用法错误拒绝，MUST NOT 静默忽略——声明文件是唯一内容事实源。`up` 为 `ak compose` 的保留子命令词，MUST NOT 被当作 path 参与形态分派。
 - `-e NAME=VALUE` SHALL 在解析前替换声明文本中的 `${NAME}` 占位符；`${NAME:-default}` 在未传值时才用默认值。未传值且无默认值的 `${NAME}`、以及 `${program.<名>.<字段>}` 等运行期动作变量 SHALL 原样保留（交给 shell / 运行期替换层），MUST NOT 因未知而报错。`$$` SHALL 表示字面 `$`（`$${NAME}` 原样抵达程序）。名字须为环境变量形态（字母或 `_` 开头，仅字母数字与 `_`），否则以校验类错误拒绝。替换仅作用于本次调用的渲染，MUST NOT 持久化变量值（落盘的是替换后的快照）。
 
 **渲染与落盘**：
@@ -493,7 +505,7 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 保留字与非法名拒绝
 
-- **WHEN** 声明文件位于名为 `all` 的目录且未给 `--id`，或 `--id` 不满足命名规则，或声明的 `[app] id` 为 `all` 或不满足命名规则
+- **WHEN** 声明文件位于名为 `all` 的目录且未给 `--name`，或 `--name` 不满足命名规则，或声明的 `[app] name` 为 `all` 或不满足命名规则
 - **THEN** 以校验错误拒绝，零副作用
 
 #### Scenario: 内容微调旗标被拒绝
@@ -503,8 +515,15 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 显示名与描述旗标在 compose up 被拒绝
 
-- **WHEN** 执行 `ak compose --name "商城前台" up` 或 `ak compose up --name "商城前台"`（`--desc` 同理）
-- **THEN** 以用法错误（退出码 2）拒绝并说明显示名与描述只能写在声明文件的 `[app]` 里；不联系守护进程、不产生任何注册产物，该旗标 MUST NOT 被静默忽略
+> 标题为既有场景锚点；独立的显示名已移除，描述旗标即 `--desc`。
+
+- **WHEN** 执行 `ak compose up --desc "商城前台"`（`--desc` 出现在 `up` 之前或之后均同）
+- **THEN** 以用法错误（退出码 2）拒绝并说明描述只能写在声明文件的 `[app]` 或 `[program.*]` 表里；不联系守护进程、不产生任何注册产物，该旗标 MUST NOT 被静默忽略
+
+#### Scenario: compose up 的 --id 已移除
+
+- **WHEN** 执行 `ak compose up --id shop`
+- **THEN** 以退出码 2 报未知参数并提示 `--name`，不联系守护进程、不产生任何注册产物
 
 #### Scenario: -e 替换声明占位符
 
@@ -568,18 +587,24 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 声明的 id 即默认名
 
-- **WHEN** 声明文件位于 `/srv/shop-web-v2/` 且写 `[app] id = "shop-web"`，执行 `ak compose up`
-- **THEN** 注册记录为 `app_dir/shop-web.toml`，记录内 `id = "shop-web"`
+> 标题为既有场景锚点；现行声明的键为 `name`。
+
+- **WHEN** 声明文件位于 `/srv/shop-web-v2/` 且写 `[app] name = "shop-web"`，执行 `ak compose up`
+- **THEN** 注册记录为 `app_dir/shop-web.toml`，记录内 `name = "shop-web"`
 
 #### Scenario: --id 与声明的 id 不一致在预览阶段拒绝
 
-- **WHEN** 同上声明，执行 `ak compose up --id shop`
-- **THEN** 以非零码退出并指明声明 `shop-web` 与 `--id shop`；既有程序未被停止，注册记录未被改写
+> 标题为既有场景锚点；现行旗标为 `--name`，声明的键为 `name`。
+
+- **WHEN** 同上声明，执行 `ak compose up --name shop`
+- **THEN** 以非零码退出并指明声明 `shop-web` 与 `--name shop`；既有程序未被停止，注册记录未被改写
 
 #### Scenario: 显示名与描述随声明进入记录
 
-- **WHEN** 声明写 `[app] name = "商城前台"` 与 `desc = "面向顾客的 Web 前端"`，执行 `ak compose up`
-- **THEN** 注册记录的 `[app]` 表原样含 `name` 与 `desc`，`ak ps` 的 APP 列显示「商城前台 (<id>)」
+> 标题为既有场景锚点；独立的显示名已移除，说明（`desc`）随声明进入记录。
+
+- **WHEN** 声明写 `[app] desc = "面向顾客的 Web 前端"`，其程序 `api` 另写 `[program.api] desc = "订单接口"`，执行 `ak compose up`
+- **THEN** 注册记录原样含两处 `desc`，`ak ps` 中 `api` 行的 DESCRIPTION 列显示「订单接口」、其余程序行显示「面向顾客的 Web 前端」
 
 ### Requirement: 注册表分区与来源标注
 
@@ -587,8 +612,8 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 - `ak run` ad-hoc 形态产生的**散装程序记录** SHALL 落位于 `app_dir/adhoc/<name>.toml`（真实文件，`<name>` 即程序名），其占位文件同区域；该记录不属于任何 app，`[app]` 表可省略。
 - compose 产物（可执行脚手架生成、`compose up` 渲染快照）与外部部署链接注册 SHALL 落位于 `app_dir` 顶层；**只有 compose 建立并管理的进程组才是 app**，顶层记录即 app 注册（历史遗留的顶层 run 文件按位置保留 app 语义，见末条）。
-- `ak run` 产物 MUST NOT 写入 `app_dir` 顶层，也 MUST NOT 生成 app 记录或 app 名；因此 app 名空间只由 compose 家族产生。
-- 名字唯一性 SHALL 跨全 `app_dir`（顶层与 `adhoc/`）判定，且跨「app 名 / 程序名」两个命名空间：同名记录不得两处并存，后到方按各自能力的撞名语义处理。
+- `ak run` 产物 MUST NOT 写入 `app_dir` 顶层，也 MUST NOT 生成 app 记录或应用名；因此应用名空间只由 compose 家族产生。
+- 名字唯一性 SHALL 跨全 `app_dir`（顶层与 `adhoc/`）判定，且跨「应用名 / 程序名」两个命名空间：同名记录不得两处并存，后到方按各自能力的撞名语义处理。
 - 覆盖权限 SHALL 按记录位置判定：`run --force` 仅可覆盖 `adhoc/` 内的记录；顶层真实文件仅可由 compose 家族（脚手架再生、`compose up` 确认）改写；链接（外部部署）永不改写。
 - `ak remove` 对 `adhoc/` 内的真实文件记录 SHALL 连带删除该文件（同既有脚手架语义）。
 - `ak ps --all` SHALL 按记录位置标注注册来源：顶层记录（含链接）标注 `compose`，`adhoc/` 记录标注 `run`；标注仅为展示，不影响任何命令语义。
@@ -596,12 +621,12 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: run 产物落位 adhoc 子目录
 
-- **WHEN** 执行 `ak run --id web -- python -m http.server 8000`
+- **WHEN** 执行 `ak run --name web -- python -m http.server 8000`
 - **THEN** 注册记录为 `app_dir/adhoc/web.toml` 真实文件，`ak ps --all` 中标注来源 `run`
 
 #### Scenario: 跨区同名冲突拒绝
 
-- **WHEN** `app_dir/adhoc/web.toml` 存在（散装记录），执行 `ak compose up --id web`
+- **WHEN** `app_dir/adhoc/web.toml` 存在（散装记录），执行 `ak compose up --name web`
 - **THEN** 按撞名语义进入收编交互（或非交互下拒绝），MUST NOT 出现两处同名并存
 
 #### Scenario: 移除 adhoc 记录删除本体
@@ -623,18 +648,20 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 `ak run` 的 ad-hoc 形态 SHALL 只注册**散装程序（standalone program）**：注册记录
 以程序名命名、不属于任何 app，用户无需理解或管理 app。命名参数 SHALL 为
-`--id <程序名>`；`--app` 与原命名参数 `--name` MUST 被移除（传入时以退出码 2 报未知参数），MUST NOT
+`--name <程序名>`；`--id` 与 `--app` MUST 被移除（传入时以退出码 2 报未知参数并提示 `--name`），MUST NOT
 支持 `app/program` 复合名——`/` 文法仅用于管理面寻址（`start|stop|restart|apply|remove`
 的目标参数），不属于 run 的命名语法。
 
 散装程序记录 SHALL 落位于 `app_dir/adhoc/<程序名>.toml`（真实文件），配置 SHALL
-以一个 `[program.<程序名>]` 表为主，**默认不写 `[app]` 表**；`--restart` /
-`--restart-backoff` 等 run flag SHALL 写入该程序表（程序级字段），仅当给出
-`--desc` 时才写一个只含元数据 `desc` 的 `[app]` 段——该段不构成 app 身份；散装记录不是 app，其中出现 `id` / `name` SHALL 被校验拒绝。旧版
-run 产物（`adhoc/` 内、含 `[app]` 的记录）SHALL 按记录位置识别为散装程序，不迁移、
-继续可启动/停止/移除；其中的旧键 `description` 按 `configuration` 的旧键规则拒绝并给出 `desc` 改写片段。
+以一个 `[program.<程序名>]` 表为主，MUST NOT 写 `[app]` 表；`--restart` /
+`--restart-backoff` 等 run flag 与 `--desc` SHALL 写入该程序表（`--desc` 落为程序级
+`desc` 字段）。散装记录不是 app：其 `[app]` 表（如有）只接受旧版落点的 `desc`，
+出现 `name` SHALL 被校验拒绝。旧版 run 产物（`adhoc/` 内把 `desc` 写在 `[app]` 表
+里的记录）SHALL 按记录位置识别为散装程序，不迁移、继续可启动/停止/移除，其中的
+`[app] desc` 作为该程序的说明被读取；旧键 `description` 按 `configuration` 的旧键
+规则拒绝并给出 `desc` 改写片段。
 
-**缺省名自动排重**：未给 `--id` 时基名取命令首 token 的文件名 stem；基名空闲则
+**缺省名自动排重**：未给 `--name` 时基名取命令首 token 的文件名 stem；基名空闲则
 直接使用，被占用则顺延为 `<基名>-<N>`，N 取现有 `<基名>-<k>` 中最大 k 加一
 （不存在时取 1），MUST NOT 填充中间空号。已删除的最高编号会被复用（无持久计数器）。
 
@@ -642,17 +669,17 @@ run 产物（`adhoc/` 内、含 `[app]` 的记录）SHALL 按记录位置识别�
 同名 app、**其他应用**或散装程序已占用的同名程序、以及暂存 app。候选名恰好对应
 「已启动但未落盘」的暂存 app 时 SHALL 走残留确认流程，MUST NOT 顺延另起进程。
 
-**显式名不排重**：`--id <程序名>` 为显式命名，SHALL NOT 自动追加后缀。名字已被
-任一注册记录（app 名或程序名）、内存 app 或暂存 app 占用时，守护进程 SHALL 回传
+**显式名不排重**：`--name <程序名>` 为显式命名，SHALL NOT 自动追加后缀。名字已被
+任一注册记录（应用名或程序名）、内存 app 或暂存 app 占用时，守护进程 SHALL 回传
 **409 结构化冲突**，MUST NOT 写盘、启动或停启任何进程。散装程序名 SHALL 全局唯一，
-且 MUST NOT 与任何 app 名冲突（保证单参数寻址无歧义）。
+且 MUST NOT 与任何应用名冲突（保证单参数寻址无歧义）。
 
-`--force` SHALL 只覆盖、不排重：覆盖目标为 `--id` 指定的散装程序（未给时取
+`--force` SHALL 只覆盖、不排重：覆盖目标为 `--name` 指定的散装程序（未给时取
 stem），仅限 `app_dir/adhoc/` 内本工具生成的记录；逐字节相同为空操作；顶层 compose
 产物与外部部署链接仍拒绝覆盖。`--force` MUST NOT 放行同名程序名冲突。
 
 程序名 SHALL 通过 `config::is_valid_name` 且 MUST NOT 为保留字 `all`；不合法或保留
-时以退出码 2 拒绝并提示 `--id`，自动排重只处理重名，MUST NOT 清洗或改写给定名字。
+时以退出码 2 拒绝并提示 `--name`，自动排重只处理重名，MUST NOT 清洗或改写给定名字。
 
 命名的查重、顺延与残留判定 SHALL 在守护进程命令队列的单次处理内完成，MUST NOT 仅由
 客户端预检。成功结果 SHALL 回传最终程序名；因缺省名顺延而改名时人类输出 SHALL 提示
@@ -661,7 +688,7 @@ stem），仅限 `app_dir/adhoc/` 内本工具生成的记录；逐字节相同�
 
 #### Scenario: 散装程序直接注册
 
-- **WHEN** 执行 `ak run --id agent -- ./agent --serve`
+- **WHEN** 执行 `ak run --name agent -- ./agent --serve`
 - **THEN** 注册记录为 `app_dir/adhoc/agent.toml`，记录名与程序名均为 `agent`，不属于任何 app，配置不含 `[app]` 表，`ak start agent` 与 `ak pid agent` 均可用，`auto_named` 为 false
 
 #### Scenario: 缺省名空闲时取命令 stem
@@ -696,28 +723,28 @@ stem），仅限 `app_dir/adhoc/` 内本工具生成的记录；逐字节相同�
 
 #### Scenario: 显式名重复返回 409
 
-- **WHEN** 已注册散装程序 `agent`，执行 `ak run --id agent -- ./other`
+- **WHEN** 已注册散装程序 `agent`，执行 `ak run --name agent -- ./other`
 - **THEN** 守护进程回传 409 冲突，不写盘、不启动进程，MUST NOT 改名为 `agent-1`
 
 #### Scenario: 显式名与 app 名冲突返回 409
 
-- **WHEN** 已存在 app `gateway`（compose 产物），执行 `ak run --id gateway -- ./gateway`
+- **WHEN** 已存在 app `gateway`（compose 产物），执行 `ak run --name gateway -- ./gateway`
 - **THEN** 守护进程回传 409 冲突，既有 app 的记录与进程不变，不自动改名
 
 #### Scenario: run flag 落入程序级字段
 
-- **WHEN** 执行 `ak run --id worker --restart=unless-stopped --restart-backoff=3 -- ./worker`
+- **WHEN** 执行 `ak run --name worker --restart=unless-stopped --restart-backoff=3 -- ./worker`
 - **THEN** 生成的 `app_dir/adhoc/worker.toml` 在 `[program.worker]` 下含 `restart = "unless-stopped"` 与 `restart_backoff = 3.0`，不含 `[app]` 表
 
 #### Scenario: 非法语法与保留名被拒绝
 
-- **WHEN** 执行 `ak run --id a/b ...`、`--id all ...`、`--id "" ...`，或名字含非法字符（如 `my.tool`）
-- **THEN** 以退出码 2 报错并给出 `--id` 语法提示，不写盘、不启动进程
+- **WHEN** 执行 `ak run --name a/b ...`、`--name all ...`、`--name "" ...`，或名字含非法字符（如 `my.tool`）
+- **THEN** 以退出码 2 报错并给出 `--name` 语法提示，不写盘、不启动进程
 
 #### Scenario: --app 不再是合法参数
 
 - **WHEN** 执行 `ak run -- python -m http.server --app web`
-- **THEN** 以退出码 2 报未知参数，提示使用 `--id`
+- **THEN** 以退出码 2 报未知参数，提示使用 `--name`
 
 #### Scenario: 移除散装记录
 
@@ -726,10 +753,14 @@ stem），仅限 `app_dir/adhoc/` 内本工具生成的记录；逐字节相同�
 
 #### Scenario: run 的 --name 已改名为 --id
 
-- **WHEN** 执行 `ak run --name web -- python -m http.server 8000`
-- **THEN** 以退出码 2 报未知参数，不写盘、不启动进程
+> 标题为既有场景锚点；`--id` 已移除，现行命名参数为 `--name`。
+
+- **WHEN** 执行 `ak run --id web -- python -m http.server 8000`
+- **THEN** 以退出码 2 报未知参数并提示 `--name`，不写盘、不启动进程
 
 #### Scenario: run --desc 写入只含 desc 的元数据表
 
-- **WHEN** 执行 `ak run --id agent --desc "本机采集代理" -- /opt/agent`
-- **THEN** `app_dir/adhoc/agent.toml` 含只带 `desc = "本机采集代理"` 的 `[app]` 表，该记录仍是散装程序而非 app
+> 标题为既有场景锚点；现行 `--desc` 写入程序表。
+
+- **WHEN** 执行 `ak run --name agent --desc "本机采集代理" -- /opt/agent`
+- **THEN** `app_dir/adhoc/agent.toml` 的 `[program.agent]` 表含 `desc = "本机采集代理"`，不含 `[app]` 表，该记录仍是散装程序而非 app；`ak ps` 中该程序行的 DESCRIPTION 列显示「本机采集代理」
