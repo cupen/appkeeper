@@ -1,14 +1,15 @@
 # appkeeper
 
-appkeeper 是一个简单易用、对开发者友好的轻量级守护进程。实现了开机启动、自动拉起、
-健康检查、日志管理等等。不仅可管理生产环境，也能管理开发环境。比如开发环境下 `ak dev`直接启动`appkeeper.toml` 里定义的进程，不依赖 `daemon`。
+appkeeper 是一个简单易用、对开发者友好的轻量级进程守护工具：开机启动、崩溃
+自动拉起、健康检查、日志轮转。既能托管生产环境，也能管开发环境——`ak dev`
+直接跑 `appkeeper.toml` 里声明的进程，不依赖守护进程。
 
-控制面支持 CLI、HTTP API 与 Web 控制台(可选)，Linux / Windows 均可运行。
+提供 CLI、HTTP API 与可选的 Web 控制台；Linux / Windows 均可运行。
 
 ## 安装
 
 ```bash
-version=0.1.0; target=x86_64-unknown-linux-gnu   # or x86_64-pc-windows-msvc
+version=0.1.0; target=x86_64-unknown-linux-gnu   # musl 静态换 x86_64-unknown-linux-musl，Windows 换 x86_64-pc-windows-msvc
 curl -LO "https://github.com/cupen/appkeeper/releases/download/v${version}/ak-${version}-${target}.tar.gz"
 curl -LO "https://github.com/cupen/appkeeper/releases/download/v${version}/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing && tar -xzf "ak-${version}-${target}.tar.gz"
@@ -21,9 +22,9 @@ sha256sum -c SHA256SUMS --ignore-missing && tar -xzf "ak-${version}-${target}.ta
 **管理生产环境**：先启动守护进程，再把程序交给它托管。
 
 ```bash
-# 1. 启动守护进程（后台运行，就绪即返回；零配置即可跑）
-ak daemon install --start
-ak daemon start
+# 1. 启动守护进程（零配置即可跑，二选一）
+ak daemon start                    # 会话内后台运行，就绪即返回
+sudo ak daemon install --start     # 或注册系统服务并启动（开机自启，需 root）
 
 # 2. 注册并启动程序（--name 给它起个好认的名字）
 ak run --name site1 -- python -m http.server 8000
@@ -35,7 +36,7 @@ ak stop site1          # 停止
 ak start site1         # 再启动
 ```
 
-**管理开发环境**：`ak dev` 直接运行，不依赖守护进程，
+**管理开发环境**：`ak dev` 前台运行整组声明，不依赖守护进程，
 Ctrl+C 一键全部停止：
 
 ```bash
