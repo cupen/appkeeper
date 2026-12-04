@@ -630,8 +630,6 @@ pub(crate) fn print_status(c: &Client) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegistryRow {
     pub name: String,
-    /// `[app] name` display label, when declared (metadata only).
-    pub display_name: Option<String>,
     /// The config object the registration record points at (link target).
     pub path: String,
     pub description: Option<String>,
@@ -647,9 +645,6 @@ pub(crate) struct RegistryRow {
 struct StatusRow {
     name: String,
     app: String,
-    /// Display label of the owning app (`app_name` in the projection); `None`
-    /// for standalone programs and apps without a declared `[app] name`.
-    display_name: Option<String>,
     state: String,
     pid: String,
     restarts: String,
@@ -789,11 +784,6 @@ fn program_rows(
                     StatusRow {
                         name: str_field(p, "name"),
                         app: app.clone(),
-                        display_name: p
-                            .get("app_name")
-                            .and_then(|x| x.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(String::from),
                         state: str_field(p, "state"),
                         pid: match p.get("pid") {
                             Some(x) if !x.is_null() => x.to_string(),
@@ -820,9 +810,14 @@ fn program_rows(
                             .map(String::from)
                             .unwrap_or_else(|| "-".into()),
                         description: description_cell(
-                            p.get("description")
+                            p.get("program_desc")
                                 .and_then(|x| x.as_str())
                                 .filter(|d| !d.is_empty())
+                                .or_else(|| {
+                                    p.get("description")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|d| !d.is_empty())
+                                })
                                 .or_else(|| {
                                     descriptions
                                         .get(&app)
@@ -913,7 +908,6 @@ pub(crate) fn render_ps_all_table(
             } else {
                 app.name.clone()
             },
-            display_name: app.display_name.clone(),
             state: "not-applied".to_string(),
             pid: "-".to_string(),
             restarts: "-".to_string(),
@@ -953,15 +947,11 @@ pub(crate) fn render_registry_listing(registry: &[RegistryRow], offline: bool) -
     let table: Vec<[String; 4]> = flat
         .iter()
         .map(|a| {
-            // App rows follow the `ps` APP column rule (`显示名 (id)`);
-            // standalone records (adhoc/) show their record name.
-            let label = if a.origin == crate::registry::Origin::Run {
-                a.name.clone()
-            } else {
-                app_cell(&a.name, a.display_name.as_deref())
-            };
+            // App rows show the app name (the record file name); standalone
+            // records (adhoc/) show their record name. Names are identity,
+            // not labels (unify-name-desc).
             [
-                label,
+                a.name.clone(),
                 a.path.clone(),
                 description_cell(a.description.as_deref()),
                 a.origin.as_str().to_string(),
@@ -1027,7 +1017,7 @@ fn render_table(
             let app = if r.app.is_empty() {
                 "-".to_string()
             } else {
-                app_cell(&r.app, r.display_name.as_deref())
+                r.app.clone()
             };
             let all = vec![
                 r.name.clone(),
@@ -1088,15 +1078,6 @@ fn emit_cells(cells: &[String], width: &[usize]) -> String {
     }
     line.push('\n');
     line
-}
-
-/// The APP cell: `显示名 (id)` when a display name is declared, the bare app
-/// id otherwise (byte-identical to the pre-display-name output).
-fn app_cell(app: &str, display_name: Option<&str>) -> String {
-    match display_name.filter(|n| !n.is_empty()) {
-        Some(name) => format!("{name} ({app})"),
-        None => app.to_string(),
-    }
 }
 
 /// Display columns a DESCRIPTION cell may occupy before truncation.
@@ -1750,50 +1731,57 @@ mod tests {
         );
     }
 
-    /// 4.2: the APP column renders `显示名 (id)` for apps that declare a
-    /// display name; undeclared apps and standalone programs keep the bare id
-    /// and `-` respectively.
+    /// 4.1: the APP column always shows the app name (identity); standalone
+    /// programs keep `-`. The DESCRIPTION column takes `program_desc`, falling
+    /// back to the app-level `description`.
     #[test]
-    fn ps_app_column_renders_display_name_and_id() {
+    fn ps_app_column_shows_the_app_name_and_desc_falls_back() {
         let v = serde_json::json!({
             "programs": [
-                {"name": "web", "app": "demo", "app_name": "商城前台",
+                {"name": "web", "app": "demo",
+                 "program_desc": "前台页面", "description": "商城",
                  "state": "running", "pid": 1, "total_exits": 0,
                  "unhealthy": false, "config_path": "/opt/demo/appkeeper.toml"},
-                {"name": "api", "app": "gateway", "app_name": null,
+                {"name": "api", "app": "gateway",
+                 "program_desc": null, "description": "支付网关",
                  "state": "running", "pid": 2, "total_exits": 0,
                  "unhealthy": false, "config_path": "/opt/gateway/appkeeper.toml"},
                 {"name": "agent", "app": "", "standalone": true,
+                 "program_desc": "本机采集代理", "description": null,
                  "state": "running", "pid": 3, "total_exits": 0,
                  "unhealthy": false, "config_path": "/opt/adhoc/agent.toml"}
             ]
         });
         let out = render_ps_table(&v, &std::collections::BTreeMap::new());
         let web = out.lines().find(|l| l.contains("web")).unwrap();
-        assert!(web.contains("商城前台 (demo)"), "{out}");
+        assert!(web.contains("demo"), "APP is the bare app name: {out}");
+        assert!(web.contains("前台页面"), "program_desc wins: {out}");
+        assert!(!web.contains('('), "no display-name parentheses: {out}");
         let api = out.lines().find(|l| l.contains("api")).unwrap();
         let cells: Vec<&str> = api.split_whitespace().collect();
-        assert_eq!(cells[1], "gateway", "undeclared stays the bare id: {out}");
+        assert_eq!(cells[1], "gateway", "{out}");
+        assert!(api.contains("支付网关"), "description fallback: {out}");
         let agent = out.lines().find(|l| l.contains("agent")).unwrap();
         let cells: Vec<&str> = agent.split_whitespace().collect();
         assert_eq!(cells[1], "-", "standalone stays `-`: {out}");
+        assert!(agent.contains("本机采集代理"), "{out}");
     }
 
-    /// 4.1: East Asian wide characters occupy two display columns, so the
-    /// columns after a CJK display name (or description) stay aligned.
+    /// 4.1: East Asian wide characters in the DESCRIPTION column occupy two
+    /// display columns, so the column boundaries stay aligned.
     #[test]
     fn table_columns_align_across_wide_characters() {
         let v = serde_json::json!({
             "programs": [
-                {"name": "web", "app": "demo", "app_name": "商城前台",
+                {"name": "web", "app": "demo", "program_desc": "商城前台",
                  "state": "running", "pid": 1, "total_exits": 0,
                  "unhealthy": false},
-                {"name": "api", "app": "gateway", "app_name": "支付网关",
+                {"name": "api", "app": "gateway", "description": "支付网关",
                  "state": "backoff", "pid": null, "total_exits": 0,
                  "unhealthy": true}
             ]
         });
-        let out = render_status_table(&v);
+        let out = render_ps_table(&v, &std::collections::BTreeMap::new());
         let lines: Vec<&str> = out.lines().collect();
         let boundary = |line: &str, needle: &str| -> usize {
             let at = line
@@ -1801,12 +1789,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle}: {out}"));
             line[..at].width()
         };
-        let header = boundary(lines[0], "STATE");
-        assert_eq!(boundary(lines[2], "running"), header, "{out}");
-        assert_eq!(boundary(lines[3], "backoff"), header, "{out}");
+        // Every row's DESCRIPTION cell starts at the same display column; the
+        // wide characters do not shift it.
+        let start = boundary(lines[0], "DESCRIPTION");
+        assert_eq!(boundary(lines[2], "商城前台"), start, "{out}");
+        assert_eq!(boundary(lines[3], "支付网关"), start, "{out}");
         // The separator spans exactly the header's display width.
         assert_eq!(lines[1].width(), lines[0].width(), "{out}");
-        // Every rendered row carries the wide character verbatim.
         assert!(
             out.contains("商城前台") && out.contains("支付网关"),
             "{out}"
@@ -1835,22 +1824,20 @@ mod tests {
         assert!(cut.width() <= 60, "{cut}");
     }
 
-    /// 4.2/4.3: the offline `ps --all` listing follows the same APP column and
-    /// description rules; standalone records keep their program name.
+    /// 4.1: the offline `ps --all` listing shows the plain app name (identity,
+    /// no display-name decoration); standalone records keep their program name.
     #[test]
-    fn registry_listing_uses_display_name_and_truncated_desc() {
+    fn registry_listing_shows_the_app_name_and_truncated_desc() {
         let long = format!("first line\n{}", "b".repeat(120));
         let registry = vec![
             RegistryRow {
                 name: "shop-web".to_string(),
-                display_name: Some("商城前台".to_string()),
                 path: "/opt/shop-web/appkeeper.toml".to_string(),
                 description: Some(long),
                 origin: crate::registry::Origin::Compose,
             },
             RegistryRow {
                 name: "agent".to_string(),
-                display_name: Some("ignored".to_string()),
                 path: "/opt/adhoc/agent.toml".to_string(),
                 description: Some("standalone".to_string()),
                 origin: crate::registry::Origin::Run,
@@ -1858,7 +1845,8 @@ mod tests {
         ];
         let out = render_registry_listing(&registry, false);
         let app = out.lines().find(|l| l.contains("shop-web")).unwrap();
-        assert!(app.starts_with("商城前台 (shop-web)"), "{out}");
+        assert!(app.starts_with("shop-web "), "{out}");
+        assert!(!app.contains('('), "no display-name decoration: {out}");
         assert!(app.contains("first line"), "{out}");
         assert!(
             !app.contains("second") && !app.contains(&"b".repeat(61)),
@@ -1869,7 +1857,6 @@ mod tests {
             agent.starts_with("agent "),
             "standalone keeps its name: {out}"
         );
-        assert!(!agent.contains("ignored"), "{out}");
     }
 
     /// 4.1: the empty projection renders the registration hint.
@@ -1920,14 +1907,12 @@ mod tests {
         let registry = vec![
             RegistryRow {
                 name: "demo".to_string(),
-                display_name: None,
                 path: "/opt/demo/appkeeper.toml".to_string(),
                 description: Some("the demo app".to_string()),
                 origin: crate::registry::Origin::Compose,
             },
             RegistryRow {
                 name: "pending-app".to_string(),
-                display_name: None,
                 path: "/opt/pending/appkeeper.toml".to_string(),
                 description: Some("registered but not applied".to_string()),
                 origin: crate::registry::Origin::Run,
@@ -2012,7 +1997,6 @@ mod tests {
 
         let registry = vec![RegistryRow {
             name: "agent".to_string(),
-            display_name: None,
             path: "/opt/app.d/adhoc/agent.toml".to_string(),
             description: Some("standalone agent".to_string()),
             origin: crate::registry::Origin::Run,
@@ -2075,7 +2059,6 @@ mod tests {
         let desc = std::collections::BTreeMap::new();
         let registry = vec![RegistryRow {
             name: "pending-app".to_string(),
-            display_name: None,
             path: "/opt/pending/appkeeper.toml".to_string(),
             description: None,
             origin: crate::registry::Origin::Compose,
@@ -2119,14 +2102,12 @@ mod tests {
         let registry = vec![
             RegistryRow {
                 name: "zeta".to_string(),
-                display_name: None,
                 path: "/opt/zeta/appkeeper.toml".to_string(),
                 description: None,
                 origin: crate::registry::Origin::Run,
             },
             RegistryRow {
                 name: "alpha".to_string(),
-                display_name: None,
                 path: "/opt/alpha/appkeeper.toml".to_string(),
                 description: Some("alpha app".to_string()),
                 origin: crate::registry::Origin::Compose,

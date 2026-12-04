@@ -14,7 +14,6 @@ import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 import { ApiError } from '../lib/api.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
-import { appLabel, appQualified, appSecondary, type AppLabelled } from '../lib/app-label.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
@@ -194,10 +193,10 @@ export class AkAppOverview extends LitElement {
     return this.console?.snapshot.doc?.programs.filter((p) => p.app === app) ?? []
   }
 
-  /** The app's metadata carriers for the label helpers (app id fallback when
-      the projection has no row for this app yet). */
-  private appMeta(programs: ProgramInfo[]): AppLabelled {
-    return programs[0] ?? { app: this.app, app_name: null, description: null }
+  /** The app's own description (the owning record's `desc`); null when none
+      of the projection rows carry one. */
+  private appDescription(programs: ProgramInfo[]): string | null {
+    return programs.find((p) => p.description)?.description ?? null
   }
 
   private pendingSet(): Set<string> {
@@ -241,9 +240,8 @@ export class AkAppOverview extends LitElement {
   private async onRemove(): Promise<void> {
     if (this.removing) return
     const programs = this.programsOf(this.app)
-    // Confirmation names the target as `显示名 (app id)` (bare id when the
-    // app declares no display name); the request still addresses the id.
-    const target = appQualified(this.appMeta(programs))
+    // The app name is its identity: the confirmation names it plainly.
+    const target = this.app
     const live = programs.filter(
       (p) => p.state === 'running' || p.state === 'starting' || p.state === 'backoff',
     )
@@ -308,18 +306,16 @@ export class AkAppOverview extends LitElement {
 
   render() {
     const programs = this.programsOf(this.app)
-    const meta = this.appMeta(programs)
-    const secondary = appSecondary(meta)
+    const description = this.appDescription(programs)
     const pendingSet = this.pendingSet()
     const fatal = programs.filter((p) => p.state === 'fatal')
     return html`
       <header class="page-head">
         <div>
           <div class="title-row">
-            <h1 class="page-title">${appLabel(meta)}</h1>
-            ${secondary ? html`<span class="app-id">${secondary}</span>` : nothing}
+            <h1 class="page-title" title=${description ?? nothing}>${this.app}</h1>
           </div>
-          ${meta.description ? html`<p class="page-desc">${meta.description}</p>` : nothing}
+          ${description ? html`<p class="page-desc">${description}</p>` : nothing}
           <p class="page-sub">${programs.length} 个程序</p>
         </div>
         <div class="head-actions">

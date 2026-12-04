@@ -18,7 +18,7 @@ stdout/stderr 落盘、Ctrl+C / SIGTERM 优雅停机、Windows Job Object 清理
   配置含 `[webui]` 段时伺服内嵌控制台）| `start|stop|restart <app> [<program>]`
   （应用管理动词，双位置范围参数：裸 `<app>` 整 app 按序扇出、第二参数收窄单程序；
   `start` 返回 `{程序名, 配置路径, PID}` 并支持 `--json`；`--app` 旗标已删）|
-  `run`（**仅** ad-hoc 注册：`--`/`--cmd` 二选一，应用命名 `--app`，**daemon-first**：
+  `run`（**仅** ad-hoc 注册：`--`/`--cmd` 二选一，程序命名 `--name`，**daemon-first**：
   经控制面 API 由守护进程执行，返回同样的 `{程序名, 配置路径, PID}` 并支持 `--json`；
   「先启动成功、后落盘」，守护离线一律退出码 3 且不隐式拉起；裸 `run` 为退出码 2
   的用法错误并列出 ad-hoc 两形态；守护形态的 `run` 在参数解析前拦截并给迁移提示；

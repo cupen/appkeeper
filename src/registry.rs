@@ -43,11 +43,9 @@ pub const ADHOC_SUBDIR: &str = "adhoc";
 
 #[derive(Debug, Clone)]
 pub struct ListedApp {
+    /// The app name (the record file stem). `desc` is metadata only.
     pub name: String,
     pub path: PathBuf,
-    /// `[app] name` display label (metadata; `None` when undeclared or
-    /// unparseable). Never used for addressing.
-    pub display_name: Option<String>,
     /// `[app] desc` (metadata; `None` when undeclared or unparseable).
     pub desc: Option<String>,
     /// Set when the config file exists but is broken (parse/read failure).
@@ -131,6 +129,24 @@ pub fn name_from_dir(path: &Path) -> String {
         .unwrap_or_else(|| "app".to_string())
 }
 
+/// The description the offline registry listing shows for one record.
+///
+/// Apps carry `[app] desc`. A standalone record has exactly one program, so
+/// its own `[program.<name>] desc` is the record's description; older run
+/// records keep the text in the metadata `[app] desc` and remain readable.
+/// The listing therefore follows the same `program_desc → desc` fallback as
+/// the live `ps` table (unify-name-desc 4.1).
+fn listed_desc(raw: &crate::config::AppRaw, standalone: bool) -> Option<String> {
+    if standalone {
+        raw.program
+            .values()
+            .find_map(|p| p.desc.clone())
+            .or_else(|| raw.app.as_ref().and_then(|m| m.desc.clone()))
+    } else {
+        raw.app.as_ref().and_then(|m| m.desc.clone())
+    }
+}
+
 /// Scan `app_dir` (top level) and `app_dir/adhoc/` and list every registered
 /// app (add-compose-up task 1.2). Dangling links are warned about and
 /// skipped; a missing `adhoc/` sub-area counts as empty. Names are unique
@@ -189,8 +205,7 @@ pub fn list(config: &DaemonConfig, config_dir: &Path) -> Result<Vec<ListedApp>> 
             match std::fs::read_to_string(&real) {
                 Ok(text) => match toml::from_str::<crate::config::AppRaw>(&text) {
                     Ok(raw) => out.push(ListedApp {
-                        display_name: raw.app.as_ref().and_then(|m| m.name.clone()),
-                        desc: raw.app.as_ref().and_then(|m| m.desc.clone()),
+                        desc: listed_desc(&raw, standalone),
                         name,
                         path: real,
                         broken: None,
@@ -202,7 +217,6 @@ pub fn list(config: &DaemonConfig, config_dir: &Path) -> Result<Vec<ListedApp>> 
                     Err(e) => {
                         warn!("registered app {name:?} fails to parse: {e}");
                         out.push(ListedApp {
-                            display_name: None,
                             desc: None,
                             name,
                             path: real,
@@ -215,7 +229,6 @@ pub fn list(config: &DaemonConfig, config_dir: &Path) -> Result<Vec<ListedApp>> 
                 Err(e) => {
                     warn!("registered app {name:?} cannot be read: {e}");
                     out.push(ListedApp {
-                        display_name: None,
                         desc: None,
                         name,
                         path: real,
@@ -232,12 +245,12 @@ pub fn list(config: &DaemonConfig, config_dir: &Path) -> Result<Vec<ListedApp>> 
 
 #[derive(Debug, Default, Clone)]
 pub struct AddOptions {
-    /// Explicit `--id`; `None` leaves the naming cascade to the config /
-    /// fallback (and is also what decides whether `id` is written).
-    pub id: Option<String>,
-    /// `--name`: the human-facing display name written as `[app] name`.
-    pub display_name: Option<String>,
-    /// `--desc`: the human-facing description written as `[app] desc`.
+    /// Explicit `--name`: the app name. `None` leaves the naming cascade to
+    /// the config's declared `[app] name` / fallback (and is also what
+    /// decides whether `name` is written back into the deployment file).
+    pub name: Option<String>,
+    /// `--desc`: the human-facing description written as `[app] desc`
+    /// (scaffold: the standalone program's `desc`).
     pub desc: Option<String>,
     /// Startup/restart policy, written as the single `restart` field (as an
     /// app-level default in the `[app]` table). `None` = leave unset (the
@@ -262,10 +275,10 @@ pub struct AddOptions {
 /// What one `registry::add` call did — everything the CLI prints.
 #[derive(Debug, Clone)]
 pub struct AddResult {
-    /// The app id.
+    /// The app name.
     pub app: String,
-    /// `[app] name` of the registration, when declared (display only).
-    pub display_name: Option<String>,
+    /// `[app] desc` of the registration, when given (display only).
+    pub desc: Option<String>,
     /// The registration record path: the `app_dir` link (dir/.toml flow)
     /// or the generated config file (scaffold flow).
     pub file: PathBuf,
@@ -283,10 +296,10 @@ pub struct AddResult {
 }
 
 impl AddResult {
-    fn registered(app: String, display_name: Option<String>, file: PathBuf) -> Self {
+    fn registered(app: String, desc: Option<String>, file: PathBuf) -> Self {
         Self {
             app,
-            display_name,
+            desc,
             file,
             scaffolded: false,
             changed: false,
@@ -300,40 +313,42 @@ impl AddResult {
 }
 
 /// Reject names that would collide with CLI keywords. `all` is the
-/// apply-all keyword (`ak apply all`), so it can never be an app id
+/// apply-all keyword (`ak apply all`), so it can never be an app name
 /// (apply-workflow spec).
 fn check_name(name: &str) -> Result<()> {
     if !is_valid_name(name) {
-        bail!("app id {name:?} is invalid: {}", crate::config::NAME_RULE);
+        bail!("app name {name:?} is invalid: {}", crate::config::NAME_RULE);
     }
     if name == crate::supervisor::ALL_KEYWORD {
         bail!(
-            "app id {name:?} is reserved: `ak apply all` means apply-all; \
-             choose another --id"
+            "app name {name:?} is reserved: `ak apply all` means apply-all; \
+             choose another --name"
         );
     }
     Ok(())
 }
 
-/// The app id naming cascade (design D3): explicit `--id` > the config's
-/// declared `[app] id` > the fallback (directory / executable stem).
+/// The app name naming cascade (design D5): explicit `--name` > the config's
+/// declared `[app] name` > the fallback (directory / executable stem).
 ///
-/// A declared id pins the identity, so an explicit id that differs from it is
-/// an error naming both values — checked here, before any file or link is
-/// touched (design D2). Pure, shared by both `compose` shapes and `compose
+/// A declared name pins the identity, so an explicit name that differs from it
+/// is an error naming both values — checked here, before any file or link is
+/// touched (design D1). Pure, shared by both `compose` shapes and `compose
 /// up`. `check_name` still owns the final naming rules.
-pub fn app_id(explicit: Option<&str>, declared: Option<&str>, fallback: &str) -> Result<String> {
-    let final_id = explicit.or(declared).unwrap_or(fallback).to_string();
+pub fn app_name(explicit: Option<&str>, declared: Option<&str>, fallback: &str) -> Result<String> {
+    let final_name = explicit.or(declared).unwrap_or(fallback).to_string();
     if let Some(declared) = declared
-        && declared != final_id
+        && declared.trim() != final_name
     {
         bail!(
-            "the config declares id = {declared:?} but the registration would use app id \
-             {final_id:?}; change the declared id to {final_id:?}, or rename the record \
-             file to {declared}.toml"
+            "the config declares name = {:?} but the registration would use app name \
+             {final_name:?}; change the declared name to {final_name:?}, or rename the record \
+             file to {}.toml",
+            declared.trim(),
+            declared.trim()
         );
     }
-    Ok(final_id)
+    Ok(final_name)
 }
 
 /// Register an app: validate it, create the `app_dir` link, and write the
@@ -382,8 +397,8 @@ fn add_config(
         .with_context(|| format!("cannot resolve {}", path.display()))?;
     // Load + validate this app against the current registry.
     let (raw, _) = crate::config::AppRaw::load(&path)?;
-    let declared_id = raw.app.as_ref().and_then(|m| m.id.as_deref());
-    let name = app_id(opts.id.as_deref(), declared_id, &name_from_dir(&path))?;
+    let declared_name = raw.app.as_ref().and_then(|m| m.name.as_deref());
+    let name = app_name(opts.name.as_deref(), declared_name, &name_from_dir(&path))?;
     check_name(&name)?;
     let resolved = resolve_app(&name, &path, &raw, config.app_default.as_ref())?;
     let existing = list(config, config_dir)?;
@@ -401,7 +416,7 @@ fn add_config(
     validate_all(&all_apps)?;
 
     // Write flags into the deployment file's [app] table.
-    apply_flags(&path, opts, declared_id)
+    apply_flags(&path, opts, declared_name)
         .with_context(|| format!("cannot write tuning flags into {}", path.display()))?;
 
     // Create the registration link (this IS the registry record — the
@@ -425,7 +440,7 @@ fn add_config(
         path.display(),
         link.display()
     );
-    Ok(AddResult::registered(name, opts.display_name.clone(), link))
+    Ok(AddResult::registered(name, opts.desc.clone(), link))
 }
 
 /// The executable-derived values one scaffold generation renders. Public so
@@ -518,8 +533,8 @@ fn add_scaffold(
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
-        .context("cannot derive an app id from the executable path; pass --id")?;
-    let name = app_id(opts.id.as_deref(), None, &fallback)?;
+        .context("cannot derive an app name from the executable path; pass --name")?;
+    let name = app_name(opts.name.as_deref(), None, &fallback)?;
     check_name(&name)?;
 
     let dir = app_dir(config, config_dir);
@@ -584,7 +599,7 @@ fn add_scaffold(
     );
     Ok(AddResult {
         app: name.clone(),
-        display_name: opts.display_name.clone(),
+        desc: opts.desc.clone(),
         file: absolutize(&target),
         scaffolded: true,
         changed,
@@ -679,13 +694,12 @@ fn warn_if_not_executable(_exe: &Path) {}
 /// `standalone` selects the registration family (add-standalone-programs D3):
 ///
 /// - `false` — compose family: the record **is** an app, so it always carries
-///   an `[app]` table with `id` (=`name`) plus the tuning flags and the
-///   optional `name` / `desc` metadata;
+///   an `[app]` table with `name` (=the app name) plus the tuning flags and
+///   the optional `desc`;
 /// - `true` — run family: a **standalone program record** that is not an app.
-///   The `[app]` table is omitted by default (only `--desc` emits a
-///   metadata-only one) and the run flags (`restart`, `restart_backoff`) go
-///   into `[program.<name>]`; `priority` has no program-level home and is
-///   ignored.
+///   No `[app]` table is emitted at all; `--desc` becomes the program's own
+///   `desc` and the run flags (`restart`, `restart_backoff`) also go into
+///   `[program.<name>]`; `priority` has no program-level home and is ignored.
 ///
 /// Pure: given a definition it returns the exact text the scaffold writes,
 /// so the daemon-side ad-hoc commit can reuse it (run-daemon-first task 2.1).
@@ -714,6 +728,7 @@ pub fn render_scaffold(
     let program = ProgramRaw {
         command: Some(command),
         args,
+        desc: if standalone { opts.desc.clone() } else { None },
         work_dir: Some(spec.work_dir.clone()),
         env: if spec.env.is_empty() {
             None
@@ -725,8 +740,7 @@ pub fn render_scaffold(
     };
     let (program, app, header) = if !standalone {
         let app = AppMeta {
-            id: Some(name.to_string()),
-            name: opts.display_name.clone(),
+            name: Some(name.to_string()),
             desc: opts.desc.clone(),
             restart: opts.restart,
             restart_backoff: opts.restart_backoff,
@@ -748,18 +762,14 @@ pub fn render_scaffold(
             restart_backoff: opts.restart_backoff,
             ..program
         };
-        // `--desc` is the only reason to emit `[app]`: a metadata-only table
-        // that does not make the record an app.
-        let app = opts.desc.clone().map(|desc| AppMeta {
-            desc: Some(desc),
-            ..Default::default()
-        });
+        // A run product is a standalone program: no `[app]` table at all.
+        // `--desc` is the program's own `desc` above (unify-name-desc D5).
         (
             program,
-            app,
+            None,
             format!(
                 "# Registered by `ak run` — standalone program {name:?} (not part of an app).\n\
-                     # Re-running `ak run --force --id {name}` recomposes this whole file.\n"
+                     # Re-running `ak run --force --name {name}` recomposes this whole file.\n"
             ),
         )
     };
@@ -1124,12 +1134,12 @@ fn make_link(link: &Path, target: &Path) -> Result<()> {
 /// Merge tuning flags into the deployment file's `[app]` table, preserving
 /// formatting and comments via toml_edit. Idempotent upsert semantics.
 ///
-/// `declared_id` is the config's own `[app] id` (if any): an explicit `--id`
-/// is written back only when the config did not declare one (design D5).
-fn apply_flags(path: &Path, opts: &AddOptions, declared_id: Option<&str>) -> Result<()> {
-    let write_id = opts.id.is_some() && declared_id.is_none();
-    let needs_write = write_id
-        || opts.display_name.is_some()
+/// `declared_name` is the config's own `[app] name` (if any): an explicit
+/// `--name` is written back only when the config did not declare one (design
+/// D5).
+fn apply_flags(path: &Path, opts: &AddOptions, declared_name: Option<&str>) -> Result<()> {
+    let write_name = opts.name.is_some() && declared_name.is_none();
+    let needs_write = write_name
         || opts.desc.is_some()
         || opts.restart.is_some()
         || opts.restart_backoff.is_some()
@@ -1147,11 +1157,8 @@ fn apply_flags(path: &Path, opts: &AddOptions, declared_id: Option<&str>) -> Res
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_mut()
         .context("[app] entry is not a table")?;
-    if write_id && let Some(id) = &opts.id {
-        app_tbl["id"] = toml_edit::value(id.clone());
-    }
-    if let Some(v) = &opts.display_name {
-        app_tbl["name"] = toml_edit::value(v.clone());
+    if write_name && let Some(name) = &opts.name {
+        app_tbl["name"] = toml_edit::value(name.clone());
     }
     if let Some(v) = &opts.desc {
         app_tbl["desc"] = toml_edit::value(v.clone());
@@ -1242,7 +1249,7 @@ mod tests {
 
     fn opts(name: &str) -> AddOptions {
         AddOptions {
-            id: Some(name.into()),
+            name: Some(name.into()),
             ..Default::default()
         }
     }
@@ -1444,9 +1451,9 @@ mod tests {
         assert_eq!(meta.restart_backoff, Some(2.5));
         assert_eq!(meta.priority, Some(-5));
         assert_eq!(
-            meta.id.as_deref(),
+            meta.name.as_deref(),
             Some("tuned"),
-            "scaffold always writes id"
+            "scaffold always writes name"
         );
 
         let resolved = resolve_app("tuned", &r.file, &raw, None).unwrap();
@@ -1458,30 +1465,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 2.1: the shared naming cascade — explicit `--id` > declared `[app] id`
-    /// > the fallback; a declared id pins the identity.
+    /// 2.4: the shared naming cascade — explicit `--name` > declared
+    /// `[app] name` > the fallback; a declared name pins the identity.
     #[test]
-    fn app_id_cascade_prefers_explicit_then_declared_then_fallback() {
-        assert_eq!(app_id(None, None, "dir").unwrap(), "dir");
-        assert_eq!(app_id(None, Some("declared"), "dir").unwrap(), "declared");
-        assert_eq!(app_id(Some("explicit"), None, "dir").unwrap(), "explicit");
-        assert_eq!(app_id(Some("same"), Some("same"), "dir").unwrap(), "same");
-        let err = app_id(Some("explicit"), Some("declared"), "dir")
+    fn app_name_cascade_prefers_explicit_then_declared_then_fallback() {
+        assert_eq!(app_name(None, None, "dir").unwrap(), "dir");
+        assert_eq!(app_name(None, Some("declared"), "dir").unwrap(), "declared");
+        assert_eq!(app_name(Some("explicit"), None, "dir").unwrap(), "explicit");
+        assert_eq!(app_name(Some("same"), Some("same"), "dir").unwrap(), "same");
+        let err = app_name(Some("explicit"), Some("declared"), "dir")
             .unwrap_err()
             .to_string();
         assert!(err.contains("\"explicit\""), "{err}");
         assert!(err.contains("\"declared\""), "{err}");
     }
 
-    /// 2.1: a deploy-dir registration defaults to the declared `[app] id`.
+    /// 2.4: a deploy-dir registration defaults to the declared `[app] name`.
     #[test]
-    fn compose_uses_the_declared_id_as_the_default() {
+    fn compose_uses_the_declared_name_as_the_default() {
         let tmp = tmp_dir("declared-id");
         let depl = tmp.join("shop-web-v2");
         std::fs::create_dir_all(&depl).unwrap();
         std::fs::write(
             depl.join("appkeeper.toml"),
-            "[app]\nid = \"shop-web\"\n\n[program.web]\ncommand = 'true'\n",
+            "[app]\nname = \"shop-web\"\n\n[program.web]\ncommand = 'true'\n",
         )
         .unwrap();
         let config = DaemonConfig::default();
@@ -1497,14 +1504,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 2.1: an explicit `--id` conflicting with the declaration is refused
+    /// 2.4: an explicit `--name` conflicting with the declaration is refused
     /// before any file or link is written (zero side effects).
     #[test]
-    fn compose_rejects_id_conflicting_with_the_declared_one() {
+    fn compose_rejects_name_conflicting_with_the_declared_one() {
         let tmp = tmp_dir("declared-id-conflict");
         let depl = tmp.join("shop-web-v2");
         std::fs::create_dir_all(&depl).unwrap();
-        let body = "[app]\nid = \"shop-web\"\n\n[program.web]\ncommand = 'true'\n";
+        let body = "[app]\nname = \"shop-web\"\n\n[program.web]\ncommand = 'true'\n";
         std::fs::write(depl.join("appkeeper.toml"), body).unwrap();
         let config = DaemonConfig::default();
         let err = add(
@@ -1512,7 +1519,7 @@ mod tests {
             &tmp,
             &depl.join("appkeeper.toml"),
             &AddOptions {
-                id: Some("shop".into()),
+                name: Some("shop".into()),
                 ..Default::default()
             },
         )
@@ -1529,10 +1536,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 2.2: `--name` / `--desc` land in the deployment `[app]` table; an
-    /// explicit `--id` is written only when the config declared none.
+    /// 2.5: `--desc` lands in the deployment `[app]` table, and an explicit
+    /// `--name` is written only when the config declared none (the record file
+    /// stem is always the identity).
     #[test]
-    fn apply_flags_write_identity_keys_and_id_only_when_undeclared() {
+    fn apply_flags_write_desc_and_name_only_when_undeclared() {
         let tmp = tmp_dir("flags-identity");
         let depl = tmp.join("shop");
         std::fs::create_dir_all(&depl).unwrap();
@@ -1544,8 +1552,7 @@ mod tests {
             &tmp,
             &file,
             &AddOptions {
-                id: Some("shop".into()),
-                display_name: Some("商城前台".into()),
+                name: Some("shop".into()),
                 desc: Some("面向顾客的 Web 前端".into()),
                 ..Default::default()
             },
@@ -1554,19 +1561,19 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         let raw: AppRaw = toml::from_str(&text).unwrap();
         let meta = raw.app.as_ref().expect("[app] written");
-        assert_eq!(meta.id.as_deref(), Some("shop"));
-        assert_eq!(meta.name.as_deref(), Some("商城前台"));
+        assert_eq!(meta.name.as_deref(), Some("shop"));
         assert_eq!(meta.desc.as_deref(), Some("面向顾客的 Web 前端"));
+        assert!(meta.id.is_none(), "never writes the removed id key");
         assert!(!text.contains("description"), "{text}");
 
-        // A declared id pins the identity: an equal explicit id is not
-        // re-written (and never becomes the other value).
+        // A declared name pins the identity: the equal explicit name is not
+        // re-written, while `desc` still lands.
         let depl2 = tmp.join("declared");
         std::fs::create_dir_all(&depl2).unwrap();
         let file2 = depl2.join("appkeeper.toml");
         std::fs::write(
             &file2,
-            "[app]\nid = \"shop\"\n\n[program.web]\ncommand = 'true'\n",
+            "[app]\nname = \"shop\"\n\n[program.web]\ncommand = 'true'\n",
         )
         .unwrap();
         add(
@@ -1574,22 +1581,22 @@ mod tests {
             &tmp,
             &file2,
             &AddOptions {
-                id: Some("shop".into()),
-                display_name: Some("Renamed".into()),
+                name: Some("shop".into()),
+                desc: Some("new desc".into()),
                 ..Default::default()
             },
         )
         .unwrap();
         let raw2: AppRaw = toml::from_str(&std::fs::read_to_string(&file2).unwrap()).unwrap();
-        assert_eq!(raw2.app.as_ref().unwrap().id.as_deref(), Some("shop"));
-        assert_eq!(raw2.app.as_ref().unwrap().name.as_deref(), Some("Renamed"));
+        assert_eq!(raw2.app.as_ref().unwrap().name.as_deref(), Some("shop"));
+        assert_eq!(raw2.app.as_ref().unwrap().desc.as_deref(), Some("new desc"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 2.3: the executable scaffold always writes `id` and adds `name` /
-    /// `desc` when given.
+    /// 2.5: the executable scaffold always writes `name` and adds `desc` when
+    /// given.
     #[test]
-    fn executable_scaffold_always_writes_id_and_metadata() {
+    fn executable_scaffold_always_writes_name_and_desc() {
         let tmp = tmp_dir("scaffold-identity");
         let exe = make_exe(&tmp, "web-server");
         let config = DaemonConfig::default();
@@ -1598,8 +1605,7 @@ mod tests {
             &tmp,
             &exe,
             &AddOptions {
-                id: Some("web-server".into()),
-                display_name: Some("Web 服务器".into()),
+                name: Some("web-server".into()),
                 desc: Some("serves the shop".into()),
                 ..Default::default()
             },
@@ -1608,9 +1614,9 @@ mod tests {
         let text = std::fs::read_to_string(&r.file).unwrap();
         let raw: AppRaw = toml::from_str(&text).unwrap();
         let meta = raw.app.as_ref().expect("[app] table");
-        assert_eq!(meta.id.as_deref(), Some("web-server"));
-        assert_eq!(meta.name.as_deref(), Some("Web 服务器"));
+        assert_eq!(meta.name.as_deref(), Some("web-server"));
         assert_eq!(meta.desc.as_deref(), Some("serves the shop"));
+        assert!(meta.id.is_none(), "{text}");
         assert!(!text.contains("description"), "{text}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1999,7 +2005,6 @@ mod tests {
         let resolved = resolve_command(exe.to_str().unwrap()).unwrap();
         let config = DaemonConfig::default();
         let o = AddOptions {
-            id: None,
             args_argv: Some(vec!["--port".into(), "8080".into()]),
             restart: Some(RestartPolicy::OnFailure),
             ..Default::default()
@@ -2031,7 +2036,7 @@ mod tests {
         let config = DaemonConfig::default();
         let resolved = resolve_command(exe.to_str().unwrap()).unwrap();
         let o = AddOptions {
-            id: Some("all".into()),
+            name: Some("all".into()),
             ..Default::default()
         };
         assert!(
@@ -2095,7 +2100,7 @@ mod tests {
     fn standalone_scaffold_omits_app_table_and_puts_flags_in_program() {
         let tmp = tmp_dir("standalone-render");
         let o = AddOptions {
-            id: Some("worker".into()),
+            name: Some("worker".into()),
             restart: Some(RestartPolicy::UnlessStopped),
             restart_backoff: Some(3.0),
             ..Default::default()
@@ -2126,14 +2131,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 2.1: `--desc` is the only reason a standalone scaffold writes
-    /// `[app]`, and that table carries the description alone (metadata, not
-    /// app identity).
+    /// 2.5: `--desc` on a standalone scaffold lands in
+    /// `[program.<name>] desc` — no `[app]` table is generated at all.
     #[test]
-    fn standalone_scaffold_writes_metadata_only_app_for_description() {
+    fn standalone_scaffold_puts_desc_in_the_program_table() {
         let tmp = tmp_dir("standalone-desc");
         let o = AddOptions {
-            id: Some("worker".into()),
+            name: Some("worker".into()),
             desc: Some("dev server".into()),
             ..Default::default()
         };
@@ -2145,17 +2149,14 @@ mod tests {
             health_check: None,
         };
         let text = render_scaffold("worker", &spec, &o, true).unwrap();
+        assert!(!text.contains("[app]"), "{text}");
         let raw: AppRaw = toml::from_str(&text).unwrap();
-        let meta = raw.app.as_ref().expect("[app] written for description");
-        assert_eq!(meta.desc.as_deref(), Some("dev server"));
-        assert!(
-            meta.restart.is_none() && meta.restart_backoff.is_none() && meta.priority.is_none(),
-            "metadata-only [app] must not carry run flags: {text}"
-        );
-        assert!(meta.id.is_none(), "standalone [app] must not carry id");
+        assert!(raw.app.is_none(), "no [app] table in the render: {text}");
+        let p = raw.program.get("worker").expect("program table");
+        assert_eq!(p.desc.as_deref(), Some("dev server"));
         let resolved = resolve_standalone(Path::new("/x/adhoc/worker.toml"), &raw, None).unwrap();
         assert!(resolved.standalone);
-        assert_eq!(resolved.desc.as_deref(), Some("dev server"));
+        assert_eq!(resolved.programs[0].desc.as_deref(), Some("dev server"));
         assert_eq!(resolved.programs[0].restart_backoff, 1.0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2166,7 +2167,7 @@ mod tests {
     fn compose_scaffold_keeps_app_table_output() {
         let tmp = tmp_dir("compose-render");
         let o = AddOptions {
-            id: Some("abc".into()),
+            name: Some("abc".into()),
             restart: Some(RestartPolicy::OnFailure),
             ..Default::default()
         };
@@ -2444,8 +2445,8 @@ mod tests {
     /// 2.2/2.3: the `standalone` flag and the description come from the
     /// record's POSITION, not its content: an old `adhoc/` record that still
     /// has `[app]` is standalone and keeps its description; a new record
-    /// without `[app]` is standalone with no description; a top-level
-    /// run-shaped file stays an app.
+    /// carries the text on its single program instead; a top-level run-shaped
+    /// file stays an app.
     #[test]
     fn list_standalone_flag_and_description_follow_position() {
         let tmp = tmp_dir("list-standalone");
@@ -2461,8 +2462,12 @@ mod tests {
              [program.old]\ncommand = 'true'\n",
         )
         .unwrap();
-        // New format: no `[app]` at all.
-        std::fs::write(adhoc.join("new.toml"), "[program.new]\ncommand = 'true'\n").unwrap();
+        // New format: no `[app]`; the program-level `desc` is the record text.
+        std::fs::write(
+            adhoc.join("new.toml"),
+            "[program.new]\ncommand = 'true'\ndesc = 'new run'\n",
+        )
+        .unwrap();
         // Top-level run-shaped file (historical run product): still an app.
         std::fs::write(
             dir.join("historical.toml"),
@@ -2478,10 +2483,14 @@ mod tests {
         assert_eq!(
             by_name["old"].desc.as_deref(),
             Some("legacy run"),
-            "desc prefers [app].desc"
+            "an old record keeps [app].desc"
         );
         assert!(by_name["new"].standalone);
-        assert_eq!(by_name["new"].desc, None, "no [app] → no desc");
+        assert_eq!(
+            by_name["new"].desc.as_deref(),
+            Some("new run"),
+            "a new record exposes its program desc in the offline listing"
+        );
         assert!(
             !by_name["historical"].standalone,
             "top level is always an app by position"

@@ -148,26 +148,32 @@ describe('program-table', () => {
     withApp.remove()
   })
 
-  it('shows the app display name while the title keeps the app id', async () => {
+  it('shows the plain app name with the program desc in the hover title', async () => {
     const el = await mount({
       showApp: true,
       programs: [
-        program('web', { app_name: '商城前台', description: '面向顾客的前端' }),
-        program('api', { app_name: null }),
+        program('web', { description: '面向顾客的前端' }),
+        program('api', { program_desc: '订单接口' }),
+        program('bare', {}),
       ],
     })
     const rows = [...el.shadowRoot!.querySelectorAll('tbody tr[data-program]')]
     const named = rows.find((r) => r.getAttribute('data-program') === 'web')!
     const cell = named.querySelector('td.app-cell')!
-    expect(cell.textContent?.trim()).toBe('商城前台')
+    expect(cell.textContent?.trim()).toBe('demo')
     expect(cell.getAttribute('title')).toContain('demo')
     expect(cell.getAttribute('title')).toContain('面向顾客的前端')
-    // Undeclared display name: the bare app id, title stays the id.
-    const bare = rows.find((r) => r.getAttribute('data-program') === 'api')!
+    // A program-level desc wins over the app-level one in the hint.
+    const own = rows.find((r) => r.getAttribute('data-program') === 'api')!
+    const ownCell = own.querySelector('td.app-cell')!
+    expect(ownCell.textContent?.trim()).toBe('demo')
+    expect(ownCell.getAttribute('title')).toBe('demo — 订单接口')
+    // No desc anywhere: the bare app name, title stays the name.
+    const bare = rows.find((r) => r.getAttribute('data-program') === 'bare')!
     const bareCell = bare.querySelector('td.app-cell')!
     expect(bareCell.textContent?.trim()).toBe('demo')
     expect(bareCell.getAttribute('title')).toBe('demo')
-    // Row identity is still the app id.
+    // Row identity is still the app name.
     expect(named.getAttribute('data-app')).toBe('demo')
     el.remove()
   })

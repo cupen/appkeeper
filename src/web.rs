@@ -1320,7 +1320,7 @@ mod tests {
     fn status_delta_reports_only_changes() {
         let a = ProgramInfo {
             app: "app".into(),
-            app_name: None,
+            program_desc: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
@@ -1363,7 +1363,7 @@ mod tests {
         // produce a delta entry (the STATUS event then carries the new value).
         let a = ProgramInfo {
             app: "app".into(),
-            app_name: None,
+            program_desc: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
@@ -1396,6 +1396,60 @@ mod tests {
         assert_eq!(delta, vec![b]);
     }
 
+    /// 3.4: a desc-only difference (`program_desc` / `description`) must push
+    /// the affected program entry in the incremental event — no pending event,
+    /// no pid change needed (the projection is the carrier).
+    #[test]
+    fn status_delta_reports_desc_only_changes() {
+        let mk = |desc: Option<&str>, program_desc: Option<&str>| ProgramInfo {
+            app: "shop".into(),
+            program_desc: program_desc.map(String::from),
+            standalone: false,
+            name: "web".into(),
+            state: "running".into(),
+            pid: Some(7),
+            unhealthy: false,
+            uptime_secs: 1.0,
+            total_exits: 0,
+            restart_backoff: 1.0,
+            last_exit: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_exit_duration_secs: None,
+            last_exit_error: None,
+            actions: Vec::new(),
+            fatal_reason: None,
+            wait_reason: None,
+            cpu_percent: None,
+            mem_bytes: None,
+            log_rate: crate::metrics::LogRates::default(),
+            command: String::new(),
+            args: Vec::new(),
+            work_dir: String::new(),
+            config_path: None,
+            description: desc.map(String::from),
+            health_confirmed: true,
+        };
+        let before = mk(Some("old"), Some("old program"));
+        let after_app = mk(Some("new app desc"), Some("old program"));
+        let after_program = mk(Some("old"), Some("new program desc"));
+        assert_eq!(
+            status_delta(&[before.clone()], &[after_app.clone()]),
+            vec![after_app],
+            "an app-level desc change pushes the program"
+        );
+        assert_eq!(
+            status_delta(&[before.clone()], &[after_program.clone()]),
+            vec![after_program],
+            "a program-level desc change pushes the program"
+        );
+        assert_eq!(
+            status_delta(&[before.clone()], &[before]),
+            Vec::<ProgramInfo>::new(),
+            "identical desc entries are not pushed"
+        );
+    }
+
     /// guard-remove-until-stopped 4.3: a shrinking projection names exactly
     /// the programs that disappeared, so the console can drop them instead of
     /// keeping a stale row; nothing else is reported.
@@ -1403,7 +1457,7 @@ mod tests {
     fn status_removed_names_dropped_programs_only() {
         let mk = |app: &str, name: &str| ProgramInfo {
             app: app.into(),
-            app_name: None,
+            program_desc: None,
             standalone: false,
             name: name.into(),
             state: "stopped".into(),
@@ -2328,7 +2382,7 @@ mod tests {
     fn status_delta_reports_action_list_changes() {
         let a = ProgramInfo {
             app: "app".into(),
-            app_name: None,
+            program_desc: None,
             standalone: false,
             name: "a".into(),
             state: "running".into(),
