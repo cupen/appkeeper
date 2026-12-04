@@ -858,7 +858,7 @@ pub(crate) fn render_ps_table(
     let mut rows = program_rows(v, descriptions);
     mark_pending(&mut rows, &pending);
     if rows.is_empty() {
-        return ps_empty_hint();
+        return ps_empty_hint(&pending.summary);
     }
     sort_rows(&mut rows);
     render_ps_rows(&rows, &pending.summary)
@@ -929,7 +929,7 @@ pub(crate) fn render_ps_all_table(
         });
     }
     if rows.is_empty() {
-        return ps_empty_hint();
+        return ps_empty_hint(&pending.summary);
     }
     sort_rows(&mut rows);
     render_table(&rows, &PS_ALL_HEADER, &pending.summary, PsColumns::All)
@@ -946,7 +946,7 @@ pub(crate) fn render_registry_listing(registry: &[RegistryRow], offline: bool) -
         out.push_str("daemon offline — showing the local registry only\n");
     }
     if flat.is_empty() {
-        out.push_str(&ps_empty_hint());
+        out.push_str(&ps_empty_hint(&[]));
         return out;
     }
     let header = ["NAME", "CONFIG", "DESCRIPTION", "ORIGIN"];
@@ -988,8 +988,16 @@ pub(crate) fn render_registry_listing(registry: &[RegistryRow], offline: bool) -
     out
 }
 
-fn ps_empty_hint() -> String {
-    "no programs (register an app with `ak compose <dir>`)\n".to_string()
+/// The registration hint, followed by the pending summary when there is one:
+/// an app whose file failed to load leaves no program row, so the tail
+/// summary is the only place `ps` can report it.
+fn ps_empty_hint(summary: &[String]) -> String {
+    let mut out = "no programs (register an app with `ak compose <dir>`)\n".to_string();
+    for line in summary {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 fn sort_rows(rows: &mut [StatusRow]) {
@@ -1140,7 +1148,7 @@ pub(crate) fn render_status_table(v: &serde_json::Value) -> String {
     let mut rows = program_rows(v, &empty);
     mark_pending(&mut rows, &pending);
     if rows.is_empty() {
-        return "no programs (register an app with `ak compose <dir>`)\n".to_string();
+        return ps_empty_hint(&pending.summary);
     }
     sort_rows(&mut rows);
     let header = [
@@ -1873,6 +1881,34 @@ mod tests {
         // A projection without a `programs` array is empty too.
         let out = render_ps_table(&serde_json::json!({}), &desc);
         assert!(out.contains("no programs"), "{out}");
+        assert_eq!(
+            out,
+            "no programs (register an app with `ak compose <dir>`)\n"
+        );
+    }
+
+    /// The hint does not swallow the pending summary: an app whose file
+    /// failed to load leaves no program row, so the tail summary is the only
+    /// place `ps` can report it (control-plane spec).
+    #[test]
+    fn ps_table_empty_hint_keeps_pending_summary() {
+        let desc = std::collections::BTreeMap::new();
+        let v = serde_json::json!({
+            "programs": [],
+            "pending": {
+                "programs": [],
+                "apps_added": [],
+                "apps_removed": [],
+                "daemon_hints": [],
+                "errors": ["app[demo] not loaded: program[p]: invalid user"],
+            },
+        });
+        let want = "no programs (register an app with `ak compose <dir>`)\n\
+                    pending: app[demo] not loaded: program[p]: invalid user\n\
+                    pending: run `ak apply` to apply\n";
+        assert_eq!(render_ps_table(&v, &desc), want);
+        // The shell's `ps` shares the renderer.
+        assert_eq!(render_status_table(&v), want);
     }
 
     /// 4.3: `ps --all` online — the projection is authoritative and the
