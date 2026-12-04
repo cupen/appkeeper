@@ -1,10 +1,10 @@
 # appkeeper
 
-appkeeper 是一个简单易用、对开发者友好的轻量级进程守护工具：开机启动、崩溃
-自动拉起、健康检查、日志轮转。既能托管生产环境，也能管开发环境——`ak dev`
-直接跑 `appkeeper.toml` 里声明的进程，不依赖守护进程。
+appkeeper 是一个简单易用、对开发者友好的轻量级守护进程：开机启动、自动拉起、 
+健康检查、日志管理。既能托管生产环境，也能托管开发环境——`ak dev`
+直接跑 `appkeeper.toml` 声明的进程，不依赖守护进程。
 
-提供 CLI、HTTP API 与可选的 Web 控制台；Linux / Windows 均可运行。
+已提供 CLI、HTTP API 与可选的 Web 控制台；Linux / Windows 均可运行。
 
 ## 安装
 
@@ -22,11 +22,10 @@ sha256sum -c SHA256SUMS --ignore-missing && tar -xzf "ak-${version}-${target}.ta
 **管理生产环境**：先启动守护进程，再把程序交给它托管。
 
 ```bash
-# 1. 启动守护进程（零配置即可跑，二选一）
-ak daemon start                    # 会话内后台运行，就绪即返回
-sudo ak daemon install --start     # 或注册系统服务并启动（开机自启，需 root）
+# 1. 注册并启动守护进程
+ak daemon install --start   
 
-# 2. 注册并启动程序（--name 给它起个好认的名字）
+# 2. 注册并启动 App（--name 给它起个好认的名字）
 ak run --name site1 -- python -m http.server 8000
 
 # 3. 日常管理
