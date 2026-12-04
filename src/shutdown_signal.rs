@@ -37,6 +37,12 @@ use anyhow::{Context, Result};
 /// `SIGHUP` and every other signal stay untouched.
 pub const SHUTDOWN_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT];
 
+/// The foreground-run (`ak dev`) stop-signal set: the daemon set plus
+/// `SIGHUP` (terminal hangup). Kept separate so the daemon's contract — and
+/// its test pinning exactly INT/TERM/QUIT — stays untouched.
+pub const FOREGROUND_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP];
+
 /// The write end handed to the signal handlers, `-1` while not installed.
 ///
 /// A plain lock-free integer is the only shared state the handler touches. It
@@ -84,6 +90,7 @@ pub fn signal_label(signal: libc::c_int) -> &'static str {
         libc::SIGINT => "SIGINT",
         libc::SIGTERM => "SIGTERM",
         libc::SIGQUIT => "SIGQUIT",
+        libc::SIGHUP => "SIGHUP",
         _ => "signal",
     }
 }
@@ -289,13 +296,25 @@ pub fn install<F>(on_shutdown: F) -> Result<()>
 where
     F: Fn() + Send + 'static,
 {
+    install_signals(&SHUTDOWN_SIGNALS, on_shutdown)
+}
+
+/// The generalized installer: register `signals` and start one notifier
+/// thread calling `on_shutdown` per delivered batch. [`install`] passes the
+/// daemon set; `ak dev` passes [`FOREGROUND_SIGNALS`] (which adds SIGHUP).
+/// One process installs exactly one set, so the single self-pipe and the
+/// single [`WRITE_FD`] are enough.
+pub fn install_signals<F>(signals: &[libc::c_int], on_shutdown: F) -> Result<()>
+where
+    F: Fn() + Send + 'static,
+{
     let (reader, writer) = self_pipe()?;
     WRITE_FD.store(writer.as_raw_fd(), Ordering::SeqCst);
     std::thread::Builder::new()
         .name("shutdown-signals".into())
         .spawn(move || notifier_loop(reader, on_shutdown))
         .context("failed to spawn the shutdown-signal notifier thread")?;
-    if let Err(e) = install_handlers(&SHUTDOWN_SIGNALS) {
+    if let Err(e) = install_handlers(signals) {
         WRITE_FD.store(-1, Ordering::SeqCst);
         // Dropping `writer` closes the write end; the notifier sees EOF and
         // ends on its own.
@@ -455,6 +474,20 @@ mod tests {
         assert_eq!(signal_label(libc::SIGTERM), "SIGTERM");
         assert_eq!(signal_label(libc::SIGQUIT), "SIGQUIT");
         assert_eq!(signal_label(libc::SIGUSR1), "signal");
+    }
+
+    /// `ak dev` registers the daemon set plus SIGHUP; the daemon set itself is
+    /// unchanged (this is what keeps the daemon's HUP disposition intact).
+    #[test]
+    fn foreground_set_adds_hup_to_the_daemon_set() {
+        assert_eq!(
+            FOREGROUND_SIGNALS,
+            [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP]
+        );
+        for sig in SHUTDOWN_SIGNALS {
+            assert!(FOREGROUND_SIGNALS.contains(&sig));
+        }
+        assert_eq!(signal_label(libc::SIGHUP), "SIGHUP");
     }
 
     /// A byte from the handler is a notification; EOF closes; the retryable

@@ -15,7 +15,14 @@ stdout/stderr 落盘、Ctrl+C / SIGTERM 优雅停机、Windows Job Object 清理
 - `src/main.rs` — CLI 入口：`daemon` 子命令族（唯一守护入口：`start`
   后台缺省拉起 / `start --foreground` 前台 / `install` / `uninstall` 系统服务 /
   `shutdown` 停止全部程序并退出；裸 `ak daemon` 为退出码 2 的 usage 错误；daemon
-  配置含 `[webui]` 段时伺服内嵌控制台）| `start|stop|restart <app> [<program>]`
+  配置含 `[webui]` 段时伺服内嵌控制台）| `dev [目录] [-f 文件] [-e K=V]`
+  （**本终端前台开发运行**：读与 `compose up` 同一份声明（`dir/.appkeeper.toml`、
+  `-f` 任意文件、不向上查找、`${NAME}`/`${NAME:-默认}`/`$$` 替换），在内存中渲染
+  后以当前用户直接起子进程——不联系守护进程、不写 `app_dir`/`state_dir`/`log_dir`；
+  euid 0 / 提权会话在读取声明前即以退出码 2 拒绝；单程序直通 stdio 并透传其退出码，
+  多程序按 `priority`/`depends_on` 拓扑启动、stdout/stderr 行首加 `[<名>] `；
+  SIGINT/SIGTERM/SIGQUIT/SIGHUP 按启动逆序停止后以 130 退出）|
+  `start|stop|restart <app> [<program>]`
   （应用管理动词，双位置范围参数：裸 `<app>` 整 app 按序扇出、第二参数收窄单程序；
   `start` 返回 `{程序名, 配置路径, PID}` 并支持 `--json`；`--app` 旗标已删）|
   `run`（**仅** ad-hoc 注册：`--`/`--cmd` 二选一，程序命名 `--name`，**daemon-first**：

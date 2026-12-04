@@ -55,6 +55,12 @@
 //!       (`<program>`, `<app>/<program>`, `<app>/all`, bare app-name hint,
 //!       reserved `all`), and the standalone exclusion from `/v1/apps`
 //!       fan-out.
+//! - foreground run pass (add-foreground-run): `ak dev` with the daemon
+//!   offline — elevation is refused with exit 2 before the declaration is
+//!   read, a declaration without `restart` still starts (with `depends_on`
+//!   gating the dependent), SIGTERM shuts down with exit 130, a single
+//!   program's exit code is passed through with unprefixed stdout, and the
+//!   project gains no artifacts.
 //! - webui lifecycle pass (config-driven-webui): the daemon boots with
 //!   `ak daemon start` and a `[webui]` section in daemon.toml; W1 deletes the
 //!   section + `ak config --reload` → connection refused, W2 sets a new listen
@@ -13090,6 +13096,211 @@ fn sandbox_cgroup_capability_only(bin: &Path, ws: &Workspace) -> Result<()> {
     Ok(())
 }
 
+// -- foreground run scenario group (add-foreground-run) -----------------------
+
+fn wait_file_contains(path: &Path, needle: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return Ok(text);
+        }
+        if Instant::now() > deadline {
+            bail!(
+                "timed out waiting for {needle:?} in {}: {text}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_foreground_exit(child: &mut Child, timeout: Duration) -> Result<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().context("poll `ak dev`")? {
+            return Ok(status.code().unwrap_or(-1));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("`ak dev` did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// `ak dev` against its own throwaway project, with the daemon OFFLINE: the
+/// mode must not contact it, must start a declaration that never declares
+/// `restart`, must gate `depends_on`, must return 130 on SIGTERM, must pass a
+/// single program's exit code through, and must leave the project untouched.
+fn foreground_dev_pass(bin: &Path) -> Result<()> {
+    let root = std::env::temp_dir().join(format!("ak-xtask-e2e-dev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).context("create foreground project")?;
+    let result = foreground_dev_scenarios(bin, &root, &proj);
+    let _ = std::fs::remove_dir_all(&root);
+    result
+}
+
+fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> {
+    let sleep = find_sleep()?;
+    let sleep_s = sleep.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        proj.join(".appkeeper.toml"),
+        format!(
+            "[app]\nname = \"fgshop\"\n\n\
+             [program.web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\n\n\
+             [program.worker]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\ndepends_on = [\"web\"]\n"
+        ),
+    )?;
+    let (shell, shell_flag, sep) = if cfg!(windows) {
+        ("cmd", "/C", "& ")
+    } else {
+        ("sh", "-c", "; ")
+    };
+    std::fs::write(
+        proj.join("single.toml"),
+        format!(
+            "[program.one]\ncommand = \"{shell}\"\nargs = [\"{shell_flag}\", \"echo fg-out{sep}echo port=${{PORT}}{sep}exit 3\"]\nstartsecs = 0.0\nrestart = \"no\"\n"
+        ),
+    )?;
+    let proj_s = proj.to_string_lossy().into_owned();
+    let bin_s = bin.display().to_string();
+
+    step("FG0. `ak dev` refuses an elevated session before reading the declaration");
+    if current_uid_e2e() == 0 {
+        let (ok, code, combined) = cli_try_raw(bin, &["dev", proj_s.as_str()])?;
+        expect(
+            !ok && code == 2 && combined.contains("refuses elevation"),
+            &format!("euid 0 is refused with exit 2, got {code}: {combined:?}"),
+        )?;
+    } else if sudo_available() {
+        let out = Command::new("sudo")
+            .args(["-n", bin_s.as_str(), "dev", proj_s.as_str()])
+            .output()
+            .context("run `sudo ak dev`")?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        expect(
+            !out.status.success()
+                && out.status.code() == Some(2)
+                && combined.contains("refuses elevation"),
+            &format!(
+                "`sudo ak dev` is refused with exit 2, got {}: {combined:?}",
+                out.status
+            ),
+        )?;
+    } else {
+        println!("    skip: neither root nor passwordless sudo is available");
+    }
+
+    if current_uid_e2e() == 0 {
+        println!(
+            "    (elevated session: functional foreground scenarios need a normal user, skipped)"
+        );
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        step("FG1. a declaration without `restart` starts; depends_on gates; SIGTERM exits 130");
+        let out_path = root.join("dev.out");
+        let err_path = root.join("dev.err");
+        let out = std::fs::File::create(&out_path)?;
+        let err = std::fs::File::create(&err_path)?;
+        let mut child = Command::new(bin)
+            .current_dir(proj)
+            .arg("dev")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .context("spawn `ak dev`")?;
+        let log = wait_file_contains(&err_path, "[worker] running", Duration::from_secs(15))?;
+        let web_at = log.find("[web] running");
+        let worker_at = log.find("[worker] running");
+        expect(
+            web_at.is_some() && web_at < worker_at,
+            &format!("web is promoted before its dependent starts: {log}"),
+        )?;
+        let pid = child.id();
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .context("send SIGTERM to `ak dev`")?
+            .success();
+        expect(sent, "SIGTERM reached the foreground runner")?;
+        let code = wait_foreground_exit(&mut child, Duration::from_secs(15))?;
+        expect(
+            code == 130,
+            &format!("a signal shutdown exits 130, got {code}: {log}"),
+        )?;
+        let mut names: Vec<String> = std::fs::read_dir(proj)?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        expect(
+            names == [".appkeeper.toml", "single.toml"],
+            &format!("zero artifacts beside the declarations: {names:?}"),
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        println!("    skip: the signal scenario is unix-only (Ctrl+C is covered by cargo tests)");
+    }
+
+    step("FG2. a single program passes its exit code through and keeps stdout unprefixed");
+    let out = Command::new(bin)
+        .current_dir(proj)
+        .args(["dev", "-f", "single.toml", "-e", "PORT=8080"])
+        .stdin(Stdio::null())
+        .output()
+        .context("run `ak dev -f single.toml`")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    expect(
+        out.status.code() == Some(3),
+        &format!("the child's exit 3 is passed through: {out:?}"),
+    )?;
+    expect(
+        stdout.contains("fg-out") && stdout.contains("port=8080"),
+        &format!("stdout is inherited and `-e` substituted: {stdout:?}"),
+    )?;
+    expect(
+        !stdout.lines().any(|line| line.starts_with("[one] ")),
+        &format!("single-program stdout is not prefixed: {stdout:?}"),
+    )?;
+    expect(
+        stderr.contains("[one] starting") && stderr.contains("[one] exited"),
+        &format!("lifecycle events go to stderr: {stderr:?}"),
+    )?;
+
+    step("FG3. a missing declaration and an unknown mode flag exit 2");
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty)?;
+    let empty_s = empty.to_string_lossy().into_owned();
+    let (ok, code, combined) = cli_try_raw(bin, &["dev", &empty_s])?;
+    expect(
+        !ok && code == 2
+            && combined.contains(".appkeeper.toml")
+            && combined.contains("does not search parent"),
+        &format!("a missing declaration names the path and the lookup rule: {combined:?}"),
+    )?;
+    let (ok, code, combined) = cli_try_raw(bin, &["dev", "--restart"])?;
+    expect(
+        !ok && code == 2,
+        &format!("a daemon-mode flag is an unknown argument (exit 2): {combined:?}"),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn run(args: Args) -> Result<()> {
     let started = Instant::now();
     // The e2e drives the MANUAL-start path end to end. A harness that itself
@@ -13117,6 +13328,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
     offline_pass(&bin, &ws)?;
     actions_offline_pass(&bin, &ws)?;
     config_pass(&bin, &ws)?;
+    // add-foreground-run: its own project, and deliberately BEFORE the daemon
+    // boots — `ak dev` must work with no daemon at all.
+    foreground_dev_pass(&bin)?;
     let mut daemon = spawn_daemon(&bin, &ws)?;
     let result = (|| {
         cli_pass(&bin, &ws)?;

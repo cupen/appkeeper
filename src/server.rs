@@ -4140,9 +4140,7 @@ mod tests {
         );
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
         assert!(
-            resp.contains("declares [app] name")
-                && resp.contains("other")
-                && resp.contains("shop"),
+            resp.contains("declares [app] name") && resp.contains("other") && resp.contains("shop"),
             "the declared-name mismatch names both values: {resp}"
         );
         assert!(

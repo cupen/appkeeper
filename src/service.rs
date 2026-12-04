@@ -1804,6 +1804,8 @@ mod win {
 }
 
 #[cfg(windows)]
+pub(crate) use win::is_admin;
+#[cfg(windows)]
 pub use win::run_windows_service;
 #[cfg(windows)]
 use win::{win_install, win_uninstall};
