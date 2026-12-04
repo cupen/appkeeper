@@ -26,6 +26,7 @@
 
 ## 5. 收尾与归档
 
-- [ ] 5.1 归档顺序：确认 `add-program-user` 已先归档；用 `openspec-update-change` 把本变更的 `configuration` delta 与最新规范对齐（补 `user`/`group`/`umask` 字段与场景）；验证：`openspec validate "add-log-governance" --strict` 通过且无遗漏场景
+- [x] 5.1 归档顺序：确认 `add-program-user` 已先归档；用 `openspec-update-change` 把本变更的 `configuration` delta 与最新规范对齐（补 `user`/`group`/`umask` 字段与场景）；验证：`openspec validate "add-log-governance" --strict` 通过且无遗漏场景
+  - 注（2026-12-03）：`add-program-user` 已于 2026-11-17 归档；「app 配置」delta 以含 `user`/`group`/`umask` 与 `id`/`name`/`desc` 的最新规范为底（22 个场景），`--strict` 通过
 - [x] 5.2 全量验证：`cargo test --workspace`、`cargo run -- validate`、`cargo run -p xtask -- e2e`、`cargo run -p appkeeper-bench -- --case firehose --duration 10` 均退出 0；验证：命令输出与退出码
 - [x] 5.3 文档一致性：`openspec/specs/log-management` 与 `configuration` 的 delta 覆盖全部 SHALL，无未实现的行为；验证：`openspec validate --specs` 通过
