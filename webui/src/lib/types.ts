@@ -50,6 +50,8 @@ export interface DaemonInfo {
   monitor_interval: number
   uptime_secs: number
   config_source: string
+  /** Ring-buffer cap (lines) the daemon keeps for log tail replay. */
+  log_buffer_lines: number
 }
 
 /**

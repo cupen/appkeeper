@@ -26,6 +26,7 @@ function daemon(overrides: Partial<DaemonInfo> = {}): DaemonInfo {
     monitor_interval: 1,
     uptime_secs: 90,
     config_source: '/etc/appkeeper/appkeeper.toml',
+    log_buffer_lines: 1000,
     ...overrides,
   }
 }

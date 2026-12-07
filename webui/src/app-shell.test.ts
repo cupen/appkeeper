@@ -138,6 +138,7 @@ function doc(programs: ProgramInfo[]): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 10,
       config_source: '/t',
+      log_buffer_lines: 1000,
     },
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
     programs,
@@ -897,6 +898,118 @@ describe('brand-slot theme switch (4.1/4.3)', () => {
     btn.click()
     await shell.updateComplete
     expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
+    shell.remove()
+  })
+})
+
+// -- webui-resilience-and-log-reading 2.1/2.2: banners live in the shell -----
+
+describe('degraded-transport banners (webui-resilience D1)', () => {
+  /** The three routed surfaces the spec requires the prompt to cover. */
+  const PATHS = ['/', '/app/alpha', '/app/alpha/program/web']
+
+  beforeEach(async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, json: async () => doc([program('alpha', 'web')]) }),
+    )
+    FakeWebSocket.instances = []
+    history.replaceState({}, '', '/')
+    consoleStore.start()
+    const ws = FakeWebSocket.instances[0]!
+    ws.serverOpen()
+    ws.serverFrame(snapshotFrame(doc([program('alpha', 'web')])))
+    await tick()
+  })
+
+  afterEach(() => {
+    consoleStore.stop()
+    document.body.innerHTML = ''
+    history.replaceState({}, '', '/')
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  async function mountShell(): Promise<AkApp> {
+    const el = document.createElement('ak-app') as AkApp
+    document.body.appendChild(el)
+    await el.updateComplete
+    return el
+  }
+
+  function banners(shell: AkApp): HTMLElement[] {
+    return [...shell.shadowRoot!.querySelectorAll<HTMLElement>('.banner')]
+  }
+
+  async function route(shell: AkApp, path: string): Promise<void> {
+    navigate(path)
+    await tick()
+    await shell.updateComplete
+  }
+
+  it('shows exactly one poll prompt on every route, then drops it on recovery', async () => {
+    const shell = await mountShell()
+    for (const path of PATHS) await route(shell, path)
+    // Live: no prompt anywhere.
+    expect(banners(shell)).toHaveLength(0)
+
+    // WS dies with a projection in hand → poll fallback (the fetch answers).
+    FakeWebSocket.instances.at(-1)!.close()
+    await tick()
+    await shell.updateComplete
+
+    for (const path of PATHS) {
+      await route(shell, path)
+      const shown = banners(shell)
+      expect(shown).toHaveLength(1)
+      expect(shown[0]!.dataset.mode).toBe('poll')
+      expect(shown[0]!.getAttribute('role')).toBe('status')
+      // The prompt is shell-level — never duplicated inside the routed view.
+      for (const view of shell.shadowRoot!.querySelectorAll('.outlet > *')) {
+        expect((view as HTMLElement).shadowRoot?.querySelector('.banner') ?? null).toBeNull()
+      }
+    }
+
+    // Recovery: the client reconnects and a fresh snapshot flips it back live.
+    await new Promise((r) => setTimeout(r, 600))
+    const reconnected = FakeWebSocket.instances.at(-1)!
+    reconnected.serverOpen()
+    reconnected.serverFrame(snapshotFrame(doc([program('alpha', 'web')])))
+    await tick()
+    await shell.updateComplete
+    expect(banners(shell)).toHaveLength(0)
+    shell.remove()
+  })
+
+  it('shows exactly one offline prompt on every route when the backend is unreachable', async () => {
+    const shell = await mountShell()
+    // The socket closes and the polling fallback cannot reach the API → offline.
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    FakeWebSocket.instances.at(-1)!.close()
+    await new Promise((r) => setTimeout(r, 10))
+    await shell.updateComplete
+
+    for (const path of PATHS) {
+      await route(shell, path)
+      const shown = banners(shell)
+      expect(shown).toHaveLength(1)
+      expect(shown[0]!.dataset.mode).toBe('offline')
+      expect(shown[0]!.getAttribute('role')).toBe('alert')
+    }
+
+    // Recovery: the API answers again and a fresh snapshot clears the prompt.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: true, json: async () => doc([program('alpha', 'web')]) }),
+    )
+    await new Promise((r) => setTimeout(r, 600))
+    const reconnected = FakeWebSocket.instances.at(-1)!
+    reconnected.serverOpen()
+    reconnected.serverFrame(snapshotFrame(doc([program('alpha', 'web')])))
+    await tick()
+    await shell.updateComplete
+    expect(banners(shell)).toHaveLength(0)
     shell.remove()
   })
 })

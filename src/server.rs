@@ -182,6 +182,9 @@ pub(crate) struct DaemonInfo {
     pub uptime_secs: f64,
     /// Where the daemon config was loaded from.
     pub config_source: String,
+    /// The ring-buffer cap (lines) the daemon keeps for log tail replay
+    /// (`daemon.log_buffer_lines`); the console labels the effective limit.
+    pub log_buffer_lines: usize,
     /// The service manager running this daemon (harden-daemon-autostart
     /// 4.3): `systemd`, `scm`, or `null` for manual starts. Backward-
     /// compatible addition — consumers that ignore it are unaffected.
@@ -203,6 +206,7 @@ fn daemon_info(st: &crate::supervisor::SupervisorState, sup: &Arc<Supervisor>) -
         monitor_interval: st.config.daemon.monitor_interval,
         uptime_secs: (sup.uptime_secs() * 100.0).round() / 100.0,
         config_source: sup.config_path().display().to_string(),
+        log_buffer_lines: st.config.daemon.log_buffer_lines,
         managed_by: st.managed_by.map(String::from),
     }
 }
@@ -2073,6 +2077,7 @@ mod tests {
                 monitor_interval: 1.0,
                 uptime_secs: 5.0,
                 config_source: "/tmp/appkeeper.toml".into(),
+                log_buffer_lines: 1000,
                 managed_by: None,
             },
             programs: vec![info],
@@ -2187,6 +2192,39 @@ mod tests {
         // 4.4: the gate reads the same state — the shutdown guard flips with it.
         sup.set_managed_by(None);
         assert!(status_doc(&sup).daemon.managed_by.is_none());
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// webui-api「守护概况携带日志缓冲上限」: the one `DaemonInfo` constructor
+    /// projects `daemon.log_buffer_lines` verbatim (default 1000), so the
+    /// `/v1/status`, `/api/overview` and WS-snapshot surfaces cannot drift;
+    /// JSON and msgpack decode to the same value.
+    #[test]
+    fn daemon_info_carries_log_buffer_lines() {
+        let dir = std::env::temp_dir().join(format!("ak-test-loglbuf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Default config → the documented 1000-line default.
+        let sup = Supervisor::new(crate::config::DaemonConfig::default(), &dir).unwrap();
+        assert_eq!(status_doc(&sup).daemon.log_buffer_lines, 1000);
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An explicit value rides the projection verbatim through both
+        // encodings the three surfaces share.
+        let dir = std::env::temp_dir().join(format!("ak-test-loglbuf2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = crate::config::DaemonConfig::default();
+        config.daemon.log_buffer_lines = 250;
+        let sup = Supervisor::new(config, &dir).unwrap();
+        let doc = status_doc(&sup);
+        assert_eq!(doc.daemon.log_buffer_lines, 250);
+        let j: StatusDoc = serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let m: StatusDoc = rmp_serde::from_slice(&rmp_serde::to_vec_named(&doc).unwrap()).unwrap();
+        assert_eq!(j.daemon.log_buffer_lines, 250);
+        assert_eq!(m.daemon.log_buffer_lines, 250);
         sup.request_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

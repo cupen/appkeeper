@@ -98,6 +98,7 @@ function doc(programs: ProgramInfo[]): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 5,
       config_source: '/t',
+      log_buffer_lines: 1000,
     },
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
     programs,
@@ -289,13 +290,15 @@ describe('dashboard (global program table)', () => {
     el.remove()
   })
 
-  it('keeps the poll banner and the data when the socket dies', async () => {
+  it('keeps the data when the socket dies (the banner lives in the shell)', async () => {
     const { store, ws, el } = await withSnapshot()
     ws.serverClose()
     await new Promise((r) => setTimeout(r, 0))
     await el.updateComplete
 
-    expect(el.shadowRoot!.querySelector('.banner[data-mode="poll"]')).not.toBeNull()
+    // The degraded-transport prompt is shell-level (webui-resilience D1);
+    // the dashboard keeps rendering the last known rows.
+    expect(el.shadowRoot!.querySelector('.banner')).toBeNull()
     expect(rows(table(el))).toHaveLength(4)
     store.stop()
     el.remove()

@@ -8,10 +8,10 @@
  * view intentionally has no app cards.
  *
  * Daemon system metrics live in the overview bar; the degraded-transport
- * banners stay here because they qualify the data this table shows.
+ * banners are rendered by the shell so every route shares one prompt.
  */
 
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, css, html } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
 import { isStandalone, type ProgramInfo } from '../lib/types.js'
@@ -68,23 +68,6 @@ export class AkDashboard extends LitElement {
       }
       .page-head {
         margin-bottom: 0;
-      }
-      /* Transport banners: tone in the border, explanatory text on the
-         regular token so it clears 4.5:1 in both themes
-         (webui-visual-system: 文字对比度与标签语言). */
-      .banner {
-        padding: var(--ak-space-2) var(--ak-space-3);
-        border-radius: var(--ak-radius-sm);
-        font-size: var(--ak-fs-sm);
-        background: var(--ak-surface);
-        color: var(--ak-text);
-        border: 1px solid var(--ak-border);
-      }
-      .banner[data-mode='poll'] {
-        border-color: var(--ak-status-working-border, var(--ak-border));
-      }
-      .banner[data-mode='offline'] {
-        border-color: var(--ak-status-failed-border);
       }
       ak-program-table {
         display: block;
@@ -166,7 +149,7 @@ export class AkDashboard extends LitElement {
   }
 
   render() {
-    const { doc, transport } = this.consoleState
+    const { doc } = this.consoleState
     const groups = this.groups()
     const total = doc?.programs.length ?? 0
     return html`
@@ -176,16 +159,6 @@ export class AkDashboard extends LitElement {
           <p class="page-sub">${this.appCount} 个应用 · ${total} 个程序</p>
         </div>
       </header>
-      ${transport === 'poll'
-        ? html`<div class="banner" data-mode="poll" role="status">
-            实时连接已断开 — 正以轮询方式刷新（数据可能略有延迟）
-          </div>`
-        : nothing}
-      ${transport === 'offline'
-        ? html`<div class="banner" data-mode="offline" role="alert">
-            后端不可达 — 显示的是最后已知数据（已过期）；恢复后将自动更新
-          </div>`
-        : nothing}
       ${doc && total === 0
         ? html`<div class="panel">
             <div class="empty">

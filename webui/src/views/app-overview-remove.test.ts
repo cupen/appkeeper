@@ -86,6 +86,7 @@ function baseDoc(programs: ProgramInfo[]): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 10,
       config_source: '/t',
+      log_buffer_lines: 1000,
     },
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
     programs,

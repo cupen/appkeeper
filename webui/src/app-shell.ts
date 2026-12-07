@@ -227,6 +227,24 @@ export class AkApp extends LitElement {
     ak-overview-bar {
       flex: 0 0 auto;
     }
+    /* Degraded-transport banners (webui-ui: 状态实时刷新 / 后端不可达降级).
+       Shell-level so every route shares the same single prompt; tone lives in
+       the border, explanatory text on the regular token for 4.5:1. */
+    .banner {
+      flex: 0 0 auto;
+      padding: var(--ak-space-2) var(--ak-space-3);
+      border-radius: var(--ak-radius-sm);
+      font-size: var(--ak-fs-sm);
+      background: var(--ak-surface);
+      color: var(--ak-text);
+      border: 1px solid var(--ak-border);
+    }
+    .banner[data-mode='poll'] {
+      border-color: var(--ak-status-working-border, var(--ak-border));
+    }
+    .banner[data-mode='offline'] {
+      border-color: var(--ak-status-failed-border);
+    }
     .outlet {
       flex: 1;
       min-height: 0;
@@ -501,7 +519,7 @@ export class AkApp extends LitElement {
   }
 
   protected render(): unknown {
-    const { doc } = this.console.snapshot
+    const { doc, transport } = this.console.snapshot
     const all = doc?.programs ?? []
     // Standalone records belong to no app: they never create an app node (and
     // must never forge one) — the sidebar lists them as top-level programs.
@@ -583,6 +601,16 @@ export class AkApp extends LitElement {
       </nav>
       <main>
         <ak-overview-bar></ak-overview-bar>
+        ${transport === 'poll'
+          ? html`<div class="banner" data-mode="poll" role="status">
+              实时连接已断开 — 正以轮询方式刷新（数据可能略有延迟）
+            </div>`
+          : nothing}
+        ${transport === 'offline'
+          ? html`<div class="banner" data-mode="offline" role="alert">
+              后端不可达 — 显示的是最后已知数据（已过期）；恢复后将自动更新
+            </div>`
+          : nothing}
         <div class="outlet" data-route=${this.routeId}>
           ${this.routeId === 'standalone'
             ? html`<ak-program-detail
