@@ -152,8 +152,14 @@ describe('dashboard (global program table)', () => {
     return { store, ws, el }
   }
 
-  function tables(el: AkDashboard): AkProgramTable[] {
-    return [...el.shadowRoot!.querySelectorAll('ak-program-table')] as AkProgramTable[]
+  function table(el: AkDashboard): AkProgramTable {
+    const tables = el.shadowRoot!.querySelectorAll('ak-program-table') as NodeListOf<AkProgramTable>
+    expect(tables).toHaveLength(1)
+    return tables[0]!
+  }
+
+  function groupRows(t: AkProgramTable): HTMLElement[] {
+    return [...t.shadowRoot!.querySelectorAll<HTMLElement>('tbody tr.group-row')]
   }
 
   function rows(table: AkProgramTable): HTMLElement[] {
@@ -168,29 +174,39 @@ describe('dashboard (global program table)', () => {
     )
   }
 
-  it('groups every program by app, with problem apps and rows first', async () => {
+  it('renders one global table grouped by app, with problem apps and rows first', async () => {
     const { store, el } = await withSnapshot()
-    const groups = tables(el)
+    const t = table(el)
+    const groups = groupRows(t)
     expect(groups).toHaveLength(2)
-    // demo holds the fatal program → it leads; alpha is healthy.
-    expect(groups[0]!.heading).toBe('demo')
-    expect(groups[0]!.caption).toBe('3 个程序')
-    expect(groups[1]!.heading).toBe('alpha')
-    expect(groups[1]!.caption).toBe('1 个程序')
+    // demo holds the fatal program → its group leads; alpha is healthy.
+    expect(groups.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
+      'demo',
+      'alpha',
+    ])
+    expect(groups.map((r) => r.querySelector('.group-count')!.textContent?.trim())).toEqual([
+      '3 个程序',
+      '1 个程序',
+    ])
+    // No redundant app column in the global table.
+    expect(
+      [...t.shadowRoot!.querySelectorAll('thead th')].map((th) => th.textContent?.trim()),
+    ).not.toContain('应用')
 
     // Inside the group: fatal, then backoff, then running.
-    expect(rows(groups[0]!).map((r) => r.getAttribute('data-program'))).toEqual([
+    expect(rows(t).map((r) => r.getAttribute('data-program'))).toEqual([
       'sick',
       'waiting',
       'healthy',
+      'web',
     ])
-    expect(statusWords(groups[0]!)).toEqual(['故障', '退避中', '运行中'])
-    expect(groups[0]!.shadowRoot!.textContent).toContain('start failed 5 times')
+    expect(statusWords(t)).toEqual(['故障', '退避中', '运行中', '运行中'])
+    expect(t.shadowRoot!.textContent).toContain('start failed 5 times')
     store.stop()
     el.remove()
   })
 
-  it('headings show the app name; the hover hint carries the app desc', async () => {
+  it('titles each group with the app name and carries the desc as its hover hint', async () => {
     const withDesc = (app: string, name: string, desc: string | null) => ({
       ...program(app, name, 'running'),
       description: desc,
@@ -198,38 +214,39 @@ describe('dashboard (global program table)', () => {
     const { store, el } = await withSnapshot(
       doc([withDesc('alpha', 'web', '面向顾客的前端'), withDesc('beta', 'job', null)]),
     )
-    const tables = [
-      ...el.shadowRoot!.querySelectorAll('ak-program-table'),
-    ] as AkProgramTable[]
-    expect(tables.map((t) => t.heading)).toEqual(['alpha', 'beta'])
-    expect(tables.map((t) => t.headingSecondary)).toEqual(['', ''])
-    expect(tables[0]!.headingTitle).toBe('alpha — 面向顾客的前端')
-    expect(tables[1]!.headingTitle).toBe('beta')
+    const groups = groupRows(table(el))
+    expect(groups.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
+      'alpha',
+      'beta',
+    ])
+    expect(groups[0]!.getAttribute('title')).toBe('alpha — 面向顾客的前端')
+    expect(groups[1]!.getAttribute('title')).toBe('beta')
     store.stop()
     el.remove()
   })
 
-  it('has no app-card list and keeps the rate switch in the table title bar', async () => {
+  it('has no app-card list and keeps the rate switch in the single table title bar', async () => {
     const { store, el } = await withSnapshot()
     expect(el.shadowRoot!.querySelector('section.app')).toBeNull()
     expect(el.shadowRoot!.querySelector('li[data-state]')).toBeNull()
-    const first = tables(el)[0]!
-    expect(first.shadowRoot!.querySelector('.table-head .rate-select')).not.toBeNull()
+    const t = table(el)
+    expect(t.shadowRoot!.querySelector('.table-head .rate-select')).not.toBeNull()
+    expect(t.shadowRoot!.querySelectorAll('select.rate-select')).toHaveLength(1)
     store.stop()
     el.remove()
   })
 
   it('navigates to the program detail when a row is clicked', async () => {
     const { store, el } = await withSnapshot()
-    const first = tables(el)[0]!
-    rows(first)[0]!.querySelector<HTMLElement>('td.status')!.click()
+    const first = rows(table(el))[0]!
+    first.querySelector<HTMLElement>('td.status')!.click()
     await new Promise((r) => setTimeout(r, 0))
     expect(location.pathname).toBe('/app/demo/program/sick')
     store.stop()
     el.remove()
   })
 
-  it('puts standalone programs in their own 散装程序 section', async () => {
+  it('puts standalone programs in their own last group titled 散装程序', async () => {
     const standalone = (
       name: string,
       state: string,
@@ -242,17 +259,22 @@ describe('dashboard (global program table)', () => {
         standalone('serve', 'fatal', 'boom'),
       ]),
     )
-    const sections = tables(el)
-    // One real app group, then the standalone section — no empty-name group.
-    expect(sections.map((t) => t.heading)).toEqual(['alpha', '散装程序'])
-    expect(sections[1]!.showApp).toBe(false)
-    // Fault/backoff-first ordering applies inside the section too.
-    expect(rows(sections[1]!).map((r) => r.getAttribute('data-program'))).toEqual([
-      'serve',
-      'npx',
+    const t = table(el)
+    const groups = groupRows(t)
+    // App group first, then the standalone group — no empty-name app group.
+    expect(groups.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
+      'alpha',
+      '散装程序',
     ])
+    // Fault/backoff-first ordering applies inside the standalone group too.
+    const bodies = [...t.shadowRoot!.querySelectorAll<HTMLElement>('tbody')]
+    const standaloneRows = [
+      ...bodies.at(-1)!.querySelectorAll<HTMLElement>('tr[data-program]'),
+    ]
+    const names = standaloneRows.map((r) => r.getAttribute('data-program'))
+    expect(names).toEqual(['serve', 'npx'])
     // Selecting a standalone row uses the app-less detail route.
-    rows(sections[1]!)[0]!.querySelector<HTMLElement>('td.status')!.click()
+    standaloneRows[0]!.querySelector<HTMLElement>('td.status')!.click()
     await new Promise((r) => setTimeout(r, 0))
     expect(location.pathname).toBe('/program/serve')
     store.stop()
@@ -261,7 +283,7 @@ describe('dashboard (global program table)', () => {
 
   it('shows the empty state when no app is registered', async () => {
     const { store, el } = await withSnapshot(doc([]))
-    expect(tables(el)).toHaveLength(0)
+    expect(el.shadowRoot!.querySelectorAll('ak-program-table')).toHaveLength(0)
     expect(el.shadowRoot!.querySelector('.empty')!.textContent).toContain('还没有应用')
     store.stop()
     el.remove()
@@ -274,7 +296,7 @@ describe('dashboard (global program table)', () => {
     await el.updateComplete
 
     expect(el.shadowRoot!.querySelector('.banner[data-mode="poll"]')).not.toBeNull()
-    expect(rows(tables(el)[0]!)).toHaveLength(3)
+    expect(rows(table(el))).toHaveLength(4)
     store.stop()
     el.remove()
   })

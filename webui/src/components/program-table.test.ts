@@ -117,9 +117,8 @@ describe('program-table', () => {
     return [...el.shadowRoot!.querySelectorAll(`tbody tr[data-program]`)[index]!.querySelectorAll('td')]
   }
 
-  it('renders the documented column order, app column only when asked', async () => {
-    const plain = await mount()
-    expect(headers(plain)).toEqual([
+  it('renders the documented column order with no app column in either mode', async () => {
+    const expected = [
       '程序',
       '状态',
       '重启',
@@ -129,52 +128,61 @@ describe('program-table', () => {
       '输出/秒',
       '错误/秒',
       '',
-    ])
+    ]
+    const plain = await mount()
+    expect(headers(plain)).toEqual(expected)
     plain.remove()
 
-    const withApp = await mount({ showApp: true })
-    expect(headers(withApp)).toEqual([
-      '程序',
-      '应用',
-      '状态',
-      '重启',
-      '运行时长',
-      'CPU',
-      '内存',
-      '输出/秒',
-      '错误/秒',
-      '',
-    ])
-    withApp.remove()
+    // Grouped (dashboard) mode reuses the same header row.
+    const grouped = await mount({
+      programs: [],
+      groups: [{ app: 'demo', programs: [program('web')] }],
+    })
+    expect(headers(grouped)).toEqual(expected)
+    expect(grouped.shadowRoot!.querySelectorAll('thead th')).toHaveLength(9)
+    grouped.remove()
   })
 
-  it('shows the plain app name with the program desc in the hover title', async () => {
+  it('groups rows into one table with a title row per app (no forged app name)', async () => {
     const el = await mount({
-      showApp: true,
-      programs: [
-        program('web', { description: '面向顾客的前端' }),
-        program('api', { program_desc: '订单接口' }),
-        program('bare', {}),
+      programs: [],
+      groups: [
+        {
+          app: 'demo',
+          desc: '面向顾客的前端',
+          programs: [program('web'), program('api')],
+        },
+        { app: '', desc: null, programs: [program('agent', { app: '', standalone: true })] },
       ],
     })
-    const rows = [...el.shadowRoot!.querySelectorAll('tbody tr[data-program]')]
-    const named = rows.find((r) => r.getAttribute('data-program') === 'web')!
-    const cell = named.querySelector('td.app-cell')!
-    expect(cell.textContent?.trim()).toBe('demo')
-    expect(cell.getAttribute('title')).toContain('demo')
-    expect(cell.getAttribute('title')).toContain('面向顾客的前端')
-    // A program-level desc wins over the app-level one in the hint.
-    const own = rows.find((r) => r.getAttribute('data-program') === 'api')!
-    const ownCell = own.querySelector('td.app-cell')!
-    expect(ownCell.textContent?.trim()).toBe('demo')
-    expect(ownCell.getAttribute('title')).toBe('demo — 订单接口')
-    // No desc anywhere: the bare app name, title stays the name.
-    const bare = rows.find((r) => r.getAttribute('data-program') === 'bare')!
-    const bareCell = bare.querySelector('td.app-cell')!
-    expect(bareCell.textContent?.trim()).toBe('demo')
-    expect(bareCell.getAttribute('title')).toBe('demo')
-    // Row identity is still the app name.
-    expect(named.getAttribute('data-app')).toBe('demo')
+    // One table for every group (webui-ui: 单张程序总表).
+    expect(el.shadowRoot!.querySelectorAll('table')).toHaveLength(1)
+    const groupRows = [...el.shadowRoot!.querySelectorAll('tbody tr.group-row')]
+    expect(groupRows).toHaveLength(2)
+    // Title rows carry the app name + program count; the standalone group is
+    // titled 散装程序 and never invents an app name.
+    expect(groupRows.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
+      'demo',
+      '散装程序',
+    ])
+    expect(groupRows.map((r) => r.querySelector('.group-count')!.textContent?.trim())).toEqual([
+      '2 个程序',
+      '1 个程序',
+    ])
+    // The declared desc rides the hover hint of the title row only.
+    expect(groupRows[0]!.getAttribute('title')).toBe('demo — 面向顾客的前端')
+    expect(groupRows[1]!.getAttribute('title')).toBe('散装程序')
+    // No app column anywhere.
+    const labels = headers(el)
+    expect(labels).not.toContain('应用')
+    expect(el.shadowRoot!.querySelectorAll('td.app-cell')).toHaveLength(0)
+    // Rows keep their hooks and stay inside their group's tbody.
+    const bodies = [...el.shadowRoot!.querySelectorAll('tbody')]
+    expect(
+      bodies.map((b) =>
+        [...b.querySelectorAll('tr[data-program]')].map((r) => r.getAttribute('data-program')),
+      ),
+    ).toEqual([['web', 'api'], ['agent']])
     el.remove()
   })
 
@@ -273,6 +281,30 @@ describe('program-table', () => {
     await el.updateComplete
     expect(stdout()).toBe('3.0/s')
     expect(localStorage.getItem('ak.rate_window_s')).toBe('60')
+    el.remove()
+  })
+
+  it('drives every group from the one title-bar window in the single table', async () => {
+    const el = await mount({
+      programs: [],
+      groups: [
+        { app: 'alpha', programs: [program('web', { app: 'alpha' })] },
+        { app: 'beta', programs: [program('job', { app: 'beta' })] },
+      ],
+    })
+    const rates = (): (string | undefined)[] =>
+      [...el.shadowRoot!.querySelectorAll('tbody tr[data-program]')].map(
+        (tr) => tr.querySelectorAll('td')[6]!.textContent?.trim(),
+      )
+    // One control covers the whole table (webui-ui: 单一控件覆盖全部分组).
+    expect(el.shadowRoot!.querySelectorAll('select.rate-select')).toHaveLength(1)
+    expect(rates()).toEqual(['2.0/s', '2.0/s'])
+    const select = el.shadowRoot!.querySelector<HTMLSelectElement>('select.rate-select')!
+    select.value = '60'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await el.updateComplete
+    // Every group re-reads the new window immediately.
+    expect(rates()).toEqual(['3.0/s', '3.0/s'])
     el.remove()
   })
 
@@ -562,15 +594,76 @@ describe('program-table', () => {
     el.remove()
   })
 
-  it('paints no state background on any row, and keeps every row the same height', () => {
+  it('paints no state background on any row', () => {
     const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
     // No row-background rule keyed on status or on the fatal flag.
     expect(cssText).not.toMatch(/tr\[data-status=[^\]]*\]\s*\{[^}]*background/)
     expect(cssText).not.toMatch(/tr\[data-fatal[^\]]*\]\s*\{[^}]*background/)
     // The fatal marker is a leading inset shadow on the first cell only.
     expect(cssText).toMatch(/tr\[data-fatal='true'\] td:first-child\s*\{[^}]*inset 3px 0 0/)
-    // A reason rides the badge's line instead of stacking a second row line.
-    expect(cssText).toMatch(/\.status \.note\s*\{[^}]*display:\s*inline-block/)
-    expect(cssText).not.toMatch(/\.status \.note\s*\{[^}]*display:\s*block/)
+  })
+
+  // -- webui-navigation-density-and-theme 1.2 / 2.1 / 2.2 ------------------
+
+  it('uses one fixed column grid in both modes, read from the shared tokens', async () => {
+    const cols = (el: AkProgramTable): [string | null, string | null][] => [
+      ...el.shadowRoot!.querySelectorAll('colgroup col'),
+    ].map((c) => [c.getAttribute('data-col'), c.getAttribute('style')])
+
+    const flat = await mount()
+    const grouped = await mount({
+      programs: [],
+      groups: [{ app: 'demo', programs: [program('web')] }],
+    })
+    // Dashboard (groups) and an app overview (flat) resolve the same widths.
+    expect(cols(grouped)).toEqual(cols(flat))
+    expect(cols(flat)).toHaveLength(9)
+    // The name column absorbs the leftover width; the rest carry fixed tokens.
+    expect(cols(flat)[0]).toEqual(['name', null])
+    expect(cols(flat)[1]).toEqual(['status', 'width: var(--ak-col-status)'])
+    expect(cols(flat).slice(2).map(([, s]) => s)).toEqual([
+      'width: var(--ak-col-count)',
+      'width: var(--ak-col-uptime)',
+      'width: var(--ak-col-cpu)',
+      'width: var(--ak-col-mem)',
+      'width: var(--ak-col-rate)',
+      'width: var(--ak-col-rate)',
+      'width: var(--ak-col-ops)',
+    ])
+
+    const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
+    // Fixed layout is what makes the boundaries content-independent.
+    expect(cssText).toMatch(/table\s*\{[^}]*table-layout:\s*fixed/)
+    expect(cssText).toMatch(/table\s*\{[^}]*min-width:\s*var\(--ak-table-min/)
+    flat.remove()
+    grouped.remove()
+  })
+
+  it('caps the status column and wraps/clamps a long reason with the full title', async () => {
+    const long = `start failed over and over: ${'x'.repeat(180)}`
+    const el = await mount({
+      programs: [program('sick', { state: 'fatal', fatal_reason: long })],
+    })
+    const note = el.shadowRoot!.querySelector('.status .note')!
+    expect(note).not.toBeNull()
+    // The full reason stays reachable via the hover title even when clamped.
+    expect(note.getAttribute('title')).toBe(long)
+    expect(note.textContent).toBe(long)
+
+    const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
+    expect(cssText).toMatch(/\.status\s*\{[^}]*max-width:\s*var\(--ak-col-status\)/)
+    expect(cssText).toMatch(/\.status \.note[^}]*\{[^}]*-webkit-line-clamp:\s*2/)
+    expect(cssText).toMatch(/\.status \.note[^}]*\{[^}]*overflow-wrap:\s*anywhere/)
+    el.remove()
+  })
+
+  it('keeps names single-line and ellipsised (no regression)', () => {
+    const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
+    // Names never wrap and never push a neighbouring column
+    // (webui-visual-system: 长文本与溢出).
+    expect(cssText).toMatch(
+      /\.name-cell a\s*\{[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap/,
+    )
+    expect(cssText).toMatch(/\.name-cell a\s*\{[^}]*max-width:\s*32ch/)
   })
 })

@@ -13,6 +13,7 @@ import { consoleStore } from './lib/store.js'
 import { STORED_TOKEN_KEY, resetAuth } from './lib/credentials.js'
 import { resetBootstrap } from './lib/bootstrap.js'
 import { MSG, type ProgramInfo, type StatusDoc } from './lib/types.js'
+import { applyThemeMode } from './theme.js'
 import { encode } from '@msgpack/msgpack'
 
 describe('shell route surface', () => {
@@ -637,6 +638,265 @@ describe('custom action result panel at the shell layer (refine 3.3)', () => {
     await tick()
     await shell.updateComplete
     expect(panel().shadowRoot.querySelector('.card')).toBeNull()
+    shell.remove()
+  })
+})
+
+// -- webui-navigation-density-and-theme 3.1/3.2: narrow drawer ---------------
+
+describe('narrow-screen navigation drawer (3.1/3.2)', () => {
+  beforeEach(async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    FakeWebSocket.instances = []
+    localStorage.clear()
+    history.replaceState({}, '', '/app/alpha/program/web')
+    consoleStore.start()
+    const ws = FakeWebSocket.instances[0]!
+    ws.serverOpen()
+    ws.serverFrame(
+      snapshotFrame(
+        doc([
+          program('alpha', 'web'),
+          program('alpha', 'worker'),
+          program('beta', 'job'),
+          { ...program('', 'serve'), standalone: true },
+        ]),
+      ),
+    )
+    await tick()
+  })
+
+  afterEach(() => {
+    consoleStore.stop()
+    document.body.innerHTML = ''
+    document.documentElement.classList.add('wa-dark')
+    localStorage.clear()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  async function mountShell(): Promise<AkApp> {
+    const el = document.createElement('ak-app') as AkApp
+    document.body.appendChild(el)
+    await el.updateComplete
+    return el
+  }
+
+  function nav(shell: AkApp): HTMLElement {
+    return shell.shadowRoot!.querySelector('nav')!
+  }
+
+  function toggle(shell: AkApp): HTMLButtonElement {
+    return shell.shadowRoot!.querySelector<HTMLButtonElement>('.nav-toggle')!
+  }
+
+  function treeOf(shell: AkApp): ShadowRoot {
+    const tree = shell.shadowRoot!.querySelector('ak-console-tree') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    return tree.shadowRoot
+  }
+
+  it('starts collapsed with no drawer or scrim, and shows the current selection', async () => {
+    const shell = await mountShell()
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('false')
+    expect(toggle(shell).getAttribute('aria-expanded')).toBe('false')
+    expect(shell.shadowRoot!.querySelector('.nav-scrim')).toBeNull()
+    // Collapsed state still names the selected node.
+    expect(toggle(shell).querySelector('.nav-current')?.textContent?.trim()).toBe('alpha / web')
+
+    // The narrow breakpoint hides the tree in the flow and returns it as an
+    // absolutely-positioned overlay only while open (design D3).
+    const css = (AkApp.styles as unknown as { cssText: string }).cssText
+    expect(css).toMatch(/@media \(max-width: 720px\)[\s\S]*\.tree\s*\{[\s\S]*display:\s*none/)
+    expect(css).toMatch(/nav\[data-nav-open='true'\] \.tree\s*\{[\s\S]*position:\s*absolute/)
+    shell.remove()
+  })
+
+  it('expands to list every app and program (including standalone) and closes on scrim', async () => {
+    const shell = await mountShell()
+    toggle(shell).click()
+    await shell.updateComplete
+
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('true')
+    expect(toggle(shell).getAttribute('aria-expanded')).toBe('true')
+    const hrefs = [...treeOf(shell).querySelectorAll('a')].map((a) => a.getAttribute('href'))
+    expect(hrefs).toEqual(
+      expect.arrayContaining([
+        '/app/alpha',
+        '/app/beta',
+        '/app/alpha/program/web',
+        '/app/alpha/program/worker',
+        '/app/beta/program/job',
+        '/program/serve',
+      ]),
+    )
+
+    // Clicking outside (the scrim) closes it and removes the blocker.
+    const scrim = shell.shadowRoot!.querySelector<HTMLDivElement>('.nav-scrim')!
+    expect(scrim).not.toBeNull()
+    scrim.click()
+    await shell.updateComplete
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('false')
+    expect(shell.shadowRoot!.querySelector('.nav-scrim')).toBeNull()
+    // The content column is back to normal interaction (no blocker left).
+    expect(shell.shadowRoot!.querySelector('.outlet')).not.toBeNull()
+    shell.remove()
+  })
+
+  it('closes on Escape and returns focus to the toggle', async () => {
+    const shell = await mountShell()
+    const btn = toggle(shell)
+    btn.click()
+    await shell.updateComplete
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await shell.updateComplete
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('false')
+    expect(shell.shadowRoot!.activeElement).toBe(btn)
+    shell.remove()
+  })
+
+  it('closes after a node selection', async () => {
+    const shell = await mountShell()
+    toggle(shell).click()
+    await shell.updateComplete
+
+    treeOf(shell).querySelector<HTMLAnchorElement>('a.prog[data-program="worker"]')!.click()
+    await tick()
+    await shell.updateComplete
+    await tick()
+    await shell.updateComplete
+
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('false')
+    expect(location.pathname).toBe('/app/alpha/program/worker')
+    shell.remove()
+  })
+
+  it('focuses and expands the drawer toggle from the keyboard', async () => {
+    const shell = await mountShell()
+    const btn = toggle(shell)
+    expect(btn.tagName).toBe('BUTTON')
+    btn.focus()
+    expect(shell.shadowRoot!.activeElement).toBe(btn)
+
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await shell.updateComplete
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('true')
+
+    // Space toggles it back; a keypress must not double-fire via click.
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+    await shell.updateComplete
+    expect(nav(shell).getAttribute('data-nav-open')).toBe('false')
+    shell.remove()
+  })
+
+  it('keeps the wide two-column layout contract unchanged (3.3 structural)', () => {
+    const css = (AkApp.styles as unknown as { cssText: string }).cssText
+    // Wide: a fixed-width sticky sidebar beside the content column…
+    expect(css).toMatch(/nav\s*\{[\s\S]*width:\s*220px/)
+    expect(css).toMatch(/nav\s*\{[\s\S]*position:\s*sticky/)
+    // …and the toggle/scrim stay hidden outside the narrow breakpoint.
+    expect(css).toMatch(/\.nav-toggle\s*\{\s*display:\s*none/)
+    expect(css).toMatch(/\.nav-scrim\s*\{\s*display:\s*none/)
+  })
+})
+
+// -- webui-navigation-density-and-theme 4.1/4.3: theme switch ---------------
+
+describe('brand-slot theme switch (4.1/4.3)', () => {
+  beforeEach(() => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    FakeWebSocket.instances = []
+    localStorage.clear()
+    document.documentElement.classList.add('wa-dark')
+    history.replaceState({}, '', '/')
+  })
+
+  afterEach(() => {
+    consoleStore.stop()
+    document.body.innerHTML = ''
+    document.documentElement.classList.add('wa-dark')
+    localStorage.clear()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  async function mountShell(): Promise<AkApp> {
+    const el = document.createElement('ak-app') as AkApp
+    document.body.appendChild(el)
+    await el.updateComplete
+    return el
+  }
+
+  function themeBtn(shell: AkApp, mode: string): HTMLButtonElement {
+    return shell.shadowRoot!.querySelector<HTMLButtonElement>(`.theme-btn[data-mode="${mode}"]`)!
+  }
+
+  it('offers system/dark/light, defaulting to system', async () => {
+    const shell = await mountShell()
+    const buttons = [...shell.shadowRoot!.querySelectorAll<HTMLButtonElement>('.theme-btn')]
+    expect(buttons.map((b) => b.dataset.mode)).toEqual(['system', 'dark', 'light'])
+    for (const b of buttons) {
+      expect(b.tagName).toBe('BUTTON')
+      expect(b.getAttribute('aria-label')).toBeTruthy()
+    }
+    expect(themeBtn(shell, 'system').getAttribute('aria-pressed')).toBe('true')
+    expect(themeBtn(shell, 'dark').getAttribute('aria-pressed')).toBe('false')
+    shell.remove()
+  })
+
+  it('flips the wa-dark class and persists the chosen mode', async () => {
+    const shell = await mountShell()
+    themeBtn(shell, 'dark').click()
+    await shell.updateComplete
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(true)
+    expect(localStorage.getItem('ak:theme')).toBe('dark')
+    expect(themeBtn(shell, 'dark').getAttribute('aria-pressed')).toBe('true')
+
+    themeBtn(shell, 'light').click()
+    await shell.updateComplete
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
+    expect(localStorage.getItem('ak:theme')).toBe('light')
+    expect(themeBtn(shell, 'light').getAttribute('aria-pressed')).toBe('true')
+
+    // Back to system: the OS preference decides again (dark in the test env).
+    themeBtn(shell, 'system').click()
+    await shell.updateComplete
+    expect(localStorage.getItem('ak:theme')).toBe('system')
+    shell.remove()
+  })
+
+  it('keeps the chosen mode across a reload (pre-paint + fresh mount)', async () => {
+    const shell = await mountShell()
+    themeBtn(shell, 'light').click()
+    await shell.updateComplete
+    shell.remove()
+
+    // Simulate a fresh page: the pre-paint script re-derives the class.
+    document.documentElement.classList.add('wa-dark')
+    applyThemeMode()
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
+
+    const fresh = await mountShell()
+    expect(themeBtn(fresh, 'light').getAttribute('aria-pressed')).toBe('true')
+    fresh.remove()
+  })
+
+  it('stays visible and keyboard-operable on narrow screens (4.3)', async () => {
+    const css = (AkApp.styles as unknown as { cssText: string }).cssText
+    expect(css).toMatch(/\.theme-switch\s*\{[^}]*display:\s*inline-flex/)
+    expect(css).not.toMatch(/\.theme-switch\s*\{[^}]*display:\s*none/)
+
+    const shell = await mountShell()
+    const btn = themeBtn(shell, 'light')
+    btn.focus()
+    expect(shell.shadowRoot!.activeElement).toBe(btn)
+    btn.click()
+    await shell.updateComplete
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
     shell.remove()
   })
 })

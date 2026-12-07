@@ -37,8 +37,10 @@ import {
   type ProgramActionResultDetail,
 } from '../components/action-menu.js'
 import '../components/action-menu.js'
+import '../components/confirm.js'
 import '../components/status-badge.js'
 import '../components/log-viewer.js'
+import type { AkConfirm, ConfirmOutcomeDetail } from '../components/confirm.js'
 import { scrollbarStyles } from '../styles/shared.js'
 
 interface HealthView {
@@ -62,6 +64,8 @@ export class AkProgramDetail extends LitElement {
 
   /** The shared floating action menu rendered at the end of the template. */
   @query('ak-action-menu') private menu!: AkActionMenu
+  /** The shared confirmation layer for standalone-program removal (D5). */
+  @query('ak-confirm') private confirm!: AkConfirm
   @state() private notice: { ok: boolean; text: string } | null = null
   @state() private removing = false
 
@@ -541,7 +545,7 @@ export class AkProgramDetail extends LitElement {
               data-kind="remove"
               ?disabled=${this.removing}
               title="移除散装程序（不会自动停止程序；运行中的程序会阻止移除）"
-              @click=${() => void this.onRemoveProgram()}
+              @click=${(e: Event) => this.onRemoveProgram(e.currentTarget as HTMLElement)}
             >
               ${this.removing ? '移除中…' : '移除程序'}
             </button>`
@@ -569,18 +573,33 @@ export class AkProgramDetail extends LitElement {
    * On success the record is gone immediately (no apply) and the page leaves
    * for the dashboard.
    */
-  private async onRemoveProgram(): Promise<void> {
+  private onRemoveProgram(trigger: HTMLElement): void {
     const p = this.info
     if (!p || p.app !== '' || this.removing) return
-    if (
-      !window.confirm(
-        `移除散装程序「${p.name}」？\n` +
-          `将删除其注册记录（app_dir/adhoc/${p.name}.toml）；日志文件不受影响。\n` +
-          `移除不会自动停止任何程序；运行中的程序会阻止移除（请先执行 ak stop ${p.name}）。`,
-      )
-    ) {
-      return
-    }
+    const rect = trigger.getBoundingClientRect()
+    this.confirm.open({
+      kind: 'remove-program',
+      title: `移除散装程序「${p.name}」？`,
+      details: [
+        `将删除其注册记录（app_dir/adhoc/${p.name}.toml）；日志文件不受影响。`,
+        `移除不会自动停止任何程序；运行中的程序会阻止移除（请先执行 ak stop ${p.name}）。`,
+      ],
+      confirmLabel: '移除程序',
+      tone: 'danger',
+      x: rect.left,
+      y: rect.bottom + 4,
+      trigger,
+    })
+  }
+
+  private onConfirm = (e: Event): void => {
+    const { request } = (e as CustomEvent<ConfirmOutcomeDetail>).detail
+    if (request.kind === 'remove-program') void this.runRemoveProgram()
+  }
+
+  private async runRemoveProgram(): Promise<void> {
+    const p = this.info
+    if (!p || p.app !== '' || this.removing) return
     this.removing = true
     this.notice = null
     try {
@@ -734,6 +753,7 @@ export class AkProgramDetail extends LitElement {
         .store=${this.store}
         @program-action-result=${this.onActionResult}
       ></ak-action-menu>
+      <ak-confirm @ak-confirm=${this.onConfirm}></ak-confirm>
     `
   }
 }

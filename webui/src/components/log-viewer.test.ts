@@ -4,6 +4,7 @@ import './log-viewer.js'
 import type { AkLogViewer } from './log-viewer.js'
 import { ConsoleStore } from '../lib/store.js'
 import { MSG, type StreamId } from '../lib/types.js'
+import { setThemeMode } from '../theme.js'
 
 class FakeWebSocket {
   static OPEN = 1
@@ -232,6 +233,27 @@ describe('ak-log-viewer', () => {
     document.documentElement.classList.add('wa-dark')
     expect(el.getAttribute('data-log-palette')).toBe('black')
     document.documentElement.classList.remove('wa-dark')
+  })
+
+  // -- webui-navigation-density-and-theme 4.2 ------------------------------
+  it('keeps the log palette fixed when the console theme mode changes (4.2)', async () => {
+    const css = (el.constructor as typeof AkLogViewer).styles.cssText as string
+    // Every log colour comes from component-local palette variables, so no
+    // theme token can re-skin the log area.
+    expect(css).not.toContain('--ak-well')
+    expect(css).not.toContain('--ak-status')
+    expect(css).not.toContain('--ak-signal')
+
+    // Switching the console theme to light then dark never touches the palette.
+    setThemeMode('light')
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
+    await el.updateComplete
+    expect(el.getAttribute('data-log-palette')).toBe('black')
+
+    setThemeMode('dark')
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(true)
+    await el.updateComplete
+    expect(el.getAttribute('data-log-palette')).toBe('black')
   })
 
   // -- refine-webui-visual-actions 5.4: 控件同源 -----------------------------

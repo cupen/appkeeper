@@ -9,17 +9,22 @@
  */
 
 import { LitElement, css, html, nothing } from 'lit'
-import { customElement, property, state } from 'lit/decorators.js'
+import { customElement, property, query, state } from 'lit/decorators.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
 import type { PendingDoc } from '../lib/types.js'
 import { formatBytes, formatPercent, formatUptime } from '../lib/format.js'
 import { REFRESH_CHOICES_MS, loadRefreshMs, saveRefreshMs, type RefreshMs } from '../lib/prefs.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import './confirm.js'
+import type { AkConfirm, ConfirmOutcomeDetail } from './confirm.js'
 
 @customElement('ak-overview-bar')
 export class AkOverviewBar extends LitElement {
   /** Injectable for tests; defaults to the shared singleton. */
   @property({ attribute: false }) store: ConsoleStore = consoleStore
+
+  /** The shared confirmation layer (design D5 — no browser dialogs). */
+  @query('ak-confirm') private confirm!: AkConfirm
 
   private console: ConsoleController | null = null
 
@@ -294,28 +299,57 @@ export class AkOverviewBar extends LitElement {
     this.console = new ConsoleController(this, this.store)
   }
 
-  private onApply(): void {
+  private pendingCount(): number {
+    const pending = this.consoleState.doc?.pending
+    return (
+      (pending?.programs.length ?? 0) +
+      (pending?.apps_added.length ?? 0) +
+      (pending?.apps_removed.length ?? 0) +
+      (pending?.daemon_hints.length ?? 0)
+    )
+  }
+
+  /**
+   * Open the console's own confirmation layer (design D5). The request names
+   * the scope (everything) and the `--restart` state, and nothing is sent
+   * before the confirm button.
+   */
+  private onApply(trigger: HTMLElement): void {
     if (this.applying) return
-    const detail = this.pendingSummary(this.consoleState.doc?.pending)
-    if (!window.confirm(
-      `应用全部待应用变更？\n${detail || '（无）'}\n变更的程序将被停止并以新定义重启（原先停止的保持停止）。`,
-    )) {
-      return
-    }
+    const rect = trigger.getBoundingClientRect()
+    this.confirm.open({
+      kind: 'apply',
+      title: '应用全部待应用变更？',
+      details: [
+        `范围：全部应用（${this.pendingCount()} 项待应用）`,
+        '--restart 状态：关（变更的程序停止后以新定义重建；手动停止的保持停止）',
+      ],
+      confirmLabel: '应用全部',
+      tone: 'accent',
+      x: rect.left,
+      y: rect.bottom + 4,
+      trigger,
+    })
+  }
+
+  private onConfirm = (e: Event): void => {
+    const { request } = (e as CustomEvent<ConfirmOutcomeDetail>).detail
+    if (request.kind !== 'apply') return
+    void this.runApply()
+  }
+
+  private async runApply(): Promise<void> {
+    if (this.applying) return
     this.applying = true
     this.applyError = null
     this.applyResult = null
-    this.store
-      .apply({})
-      .then((r) => {
-        this.applyResult = r
-      })
-      .catch((e: unknown) => {
-        this.applyError = String(e instanceof Error ? e.message : e)
-      })
-      .finally(() => {
-        this.applying = false
-      })
+    try {
+      this.applyResult = await this.store.apply({})
+    } catch (e) {
+      this.applyError = String(e instanceof Error ? e.message : e)
+    } finally {
+      this.applying = false
+    }
   }
 
   private pendingOneLiner(p: PendingDoc | undefined): string {
@@ -327,20 +361,6 @@ export class AkOverviewBar extends LitElement {
     if (p.daemon_hints.length) parts.push(p.daemon_hints[0]!)
     if (p.errors.length) parts.push(`${p.errors.length} 个应用检出失败`)
     return parts.join(' · ')
-  }
-
-  private pendingSummary(p: PendingDoc | undefined): string {
-    if (!p) return ''
-    const lines: string[] = []
-    for (const x of p.programs.slice(0, 20)) {
-      lines.push(`  ${x.app}.${x.program} [${x.running ? 'running' : 'stopped'}] 配置有变化`)
-    }
-    if (p.programs.length > 20) lines.push(`  … 共 ${p.programs.length} 个`)
-    for (const a of p.apps_added) lines.push(`  app[${a}] 新注册`)
-    for (const a of p.apps_removed) lines.push(`  app[${a}] 已注销`)
-    for (const h of p.daemon_hints) lines.push(`  ${h}`)
-    for (const e of p.errors) lines.push(`  ${e}`)
-    return lines.join('\n')
   }
 
   private onRefreshChange(e: Event): void {
@@ -359,11 +379,7 @@ export class AkOverviewBar extends LitElement {
         ? Math.min(100, (sys.mem_used_bytes / sys.mem_total_bytes) * 100)
         : null
     const pending = this.consoleState.doc?.pending
-    const pendingCount =
-      (pending?.programs.length ?? 0) +
-      (pending?.apps_added.length ?? 0) +
-      (pending?.apps_removed.length ?? 0) +
-      (pending?.daemon_hints.length ?? 0)
+    const pendingCount = this.pendingCount()
     const flash = this.store.flash
     return html`
       ${flash
@@ -386,7 +402,7 @@ export class AkOverviewBar extends LitElement {
               <button
                 data-primary="true"
                 ?disabled=${this.applying}
-                @click=${this.onApply}
+                @click=${(e: Event) => this.onApply(e.currentTarget as HTMLElement)}
                 title="应用全部待应用变更（变更程序停止后重建重启，手动停止的保持停止）"
               >
                 ${this.applying ? '应用中…' : 'Apply 全部'}
@@ -446,6 +462,7 @@ export class AkOverviewBar extends LitElement {
           </select>
         </span>
       </div>
+      <ak-confirm @ak-confirm=${this.onConfirm}></ak-confirm>
     `
   }
 }

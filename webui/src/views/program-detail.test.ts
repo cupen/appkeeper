@@ -233,3 +233,69 @@ describe('ak-program-detail custom actions', () => {
     expect(link.textContent).toBe('demo')
   })
 })
+
+// -- webui-navigation-density-and-theme 5.4: no native dialogs --------------
+
+describe('standalone program removal confirmation (design D5)', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.restoreAllMocks()
+    history.replaceState({}, '', '/')
+  })
+
+  it('confirms through the shared layer and never raises a native dialog', async () => {
+    const p = program({ app: '', name: 'serve', standalone: true })
+    const removeProgram = vi
+      .fn()
+      .mockResolvedValue({ result: 'program[serve] removed; no apply needed' })
+    const setFlash = vi.fn()
+    const store = {
+      getSnapshot: () => ({ doc: doc(p), transport: 'live' as const }),
+      subscribe: () => () => {},
+      start: () => {},
+      isActionRunning: () => false,
+      runAction: vi.fn().mockResolvedValue(null),
+      removeProgram,
+      setFlash,
+    } as unknown as ConsoleStore
+    const nativeConfirm = vi.fn()
+    vi.stubGlobal('confirm', nativeConfirm)
+    history.replaceState({}, '', '/program/serve')
+
+    const el = document.createElement('ak-program-detail') as AkProgramDetail
+    el.store = store
+    el.app = ''
+    el.program = 'serve'
+    document.body.appendChild(el)
+    await el.updateComplete
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+
+    const trigger = el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-kind="remove"]')!
+    expect(trigger.textContent).toContain('移除程序')
+    trigger.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+
+    // The console's own layer names the record and the deletion boundary;
+    // nothing is sent before the confirm button.
+    const layer = el.shadowRoot!.querySelector('ak-confirm') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    const text = layer.shadowRoot.textContent!
+    expect(text).toContain('移除散装程序「serve」')
+    expect(text).toContain('app_dir/adhoc/serve.toml')
+    expect(text).toContain('不会自动停止')
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(removeProgram).not.toHaveBeenCalled()
+
+    layer.shadowRoot.querySelector<HTMLButtonElement>('.confirm-action')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(removeProgram).toHaveBeenCalledTimes(1)
+    expect(removeProgram).toHaveBeenCalledWith('serve')
+    expect(setFlash).toHaveBeenCalledWith('program[serve] removed; no apply needed', true)
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(location.pathname).toBe('/')
+  })
+})

@@ -11,14 +11,16 @@
  */
 
 import { LitElement, css, html, nothing } from 'lit'
-import { customElement, property, state } from 'lit/decorators.js'
+import { customElement, property, query, state } from 'lit/decorators.js'
 import { ApiError } from '../lib/api.js'
 import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
 import '../components/program-table.js'
+import '../components/confirm.js'
 import type { ProgramSelectDetail } from '../components/program-table.js'
+import type { AkConfirm, ConfirmOutcomeDetail } from '../components/confirm.js'
 
 @customElement('ak-app-overview')
 export class AkAppOverview extends LitElement {
@@ -26,6 +28,9 @@ export class AkAppOverview extends LitElement {
 
   /** Injectable for tests; defaults to the shared singleton. */
   @property({ attribute: false }) store: ConsoleStore = consoleStore
+
+  /** The shared confirmation layer for apply + removal (design D5). */
+  @query('ak-confirm') private confirm!: AkConfirm
 
   private console: ConsoleController | null = null
 
@@ -207,16 +212,37 @@ export class AkAppOverview extends LitElement {
     )
   }
 
-  private async onApply(): Promise<void> {
+  /**
+   * Open the console's own confirmation layer for the app-scoped apply
+   * (design D5): the request names the scope (this app only) and the
+   * `--restart` state, and nothing is sent before the confirm button.
+   */
+  private onApply(trigger: HTMLElement): void {
     if (this.applying) return
-    const count = this.pendingSet().size
-    if (
-      !window.confirm(
-        `应用 app「${this.app}」的待应用变更（${count} 个程序）？\n变更的程序停止后以新定义重建；手动停止的保持停止。\n不影响其他应用。`,
-      )
-    ) {
-      return
-    }
+    const rect = trigger.getBoundingClientRect()
+    this.confirm.open({
+      kind: 'apply',
+      title: `应用 app「${this.app}」的待应用变更（${this.pendingSet().size} 个程序）？`,
+      details: [
+        '范围：仅此应用（不影响其他应用）',
+        '--restart 状态：关（变更的程序停止后以新定义重建；手动停止的保持停止）',
+      ],
+      confirmLabel: 'Apply 此应用',
+      tone: 'accent',
+      x: rect.left,
+      y: rect.bottom + 4,
+      trigger,
+    })
+  }
+
+  private onConfirm = (e: Event): void => {
+    const { request } = (e as CustomEvent<ConfirmOutcomeDetail>).detail
+    if (request.kind === 'apply') void this.runApply()
+    else if (request.kind === 'remove') void this.runRemove()
+  }
+
+  private async runApply(): Promise<void> {
+    if (this.applying) return
     this.applying = true
     this.applyFeedback = null
     try {
@@ -237,30 +263,37 @@ export class AkAppOverview extends LitElement {
    * On success the app is gone immediately (no apply); a 409 keeps the page
    * and shows the daemon's blocking programs + the stop-first remedy.
    */
-  private async onRemove(): Promise<void> {
+  private onRemove(trigger: HTMLElement): void {
     if (this.removing) return
     const programs = this.programsOf(this.app)
-    // The app name is its identity: the confirmation names it plainly.
-    const target = this.app
     const live = programs.filter(
       (p) => p.state === 'running' || p.state === 'starting' || p.state === 'backoff',
     )
     const liveNote = live.length
-      ? `\n注意：当前仍有 ${live.length} 个程序未停止（${live
+      ? `注意：当前仍有 ${live.length} 个程序未停止（${live
           .map((p) => `${p.name} ${p.state}`)
           .join(', ')}），移除会被拒绝；请先执行停止。`
-      : ''
-    if (
-      !window.confirm(
-        `移除 app「${target}」？\n` +
-          '将删除其注册记录；若配置位于 app_dir 内且由脚手架生成，该配置文件会一并删除；\n' +
-          '外部部署配置本体保留，日志文件不受影响。\n' +
-          '移除不会自动停止任何程序，也不影响其他应用。' +
-          liveNote,
-      )
-    ) {
-      return
-    }
+      : null
+    const rect = trigger.getBoundingClientRect()
+    this.confirm.open({
+      kind: 'remove',
+      title: `移除 app「${this.app}」？`,
+      details: [
+        '将删除其注册记录；若配置位于 app_dir 内且由脚手架生成，该配置文件会一并删除；',
+        '外部部署配置本体保留，日志文件不受影响。',
+        '移除不会自动停止任何程序，也不影响其他应用。',
+        ...(liveNote ? [liveNote] : []),
+      ],
+      confirmLabel: '移除应用',
+      tone: 'danger',
+      x: rect.left,
+      y: rect.bottom + 4,
+      trigger,
+    })
+  }
+
+  private async runRemove(): Promise<void> {
+    if (this.removing) return
     this.removing = true
     this.removeFeedback = null
     try {
@@ -323,7 +356,7 @@ export class AkAppOverview extends LitElement {
             class="btn btn-danger"
             data-kind="remove"
             ?disabled=${this.removing}
-            @click=${() => void this.onRemove()}
+            @click=${(e: Event) => this.onRemove(e.currentTarget as HTMLElement)}
             title="移除整个应用（不会自动停止程序；运行中的程序会阻止移除）"
           >
             ${this.removing ? '移除中…' : '移除应用'}
@@ -349,7 +382,7 @@ export class AkAppOverview extends LitElement {
       ${pendingSet.size > 0 || this.applyFeedback
         ? html`<div class="apply-strip" role="alert">
             <span><span class="count">${pendingSet.size}</span> 个程序配置有变化（待应用）</span>
-            <button ?disabled=${this.applying} @click=${() => void this.onApply()}>
+            <button ?disabled=${this.applying} @click=${(e: Event) => this.onApply(e.currentTarget as HTMLElement)}>
               ${this.applying ? '应用中…' : 'Apply 此应用'}
             </button>
             ${this.applyFeedback
@@ -368,6 +401,7 @@ export class AkAppOverview extends LitElement {
         emptyText="该应用没有声明任何程序"
         @program-select=${this.onProgramSelect}
       ></ak-program-table>
+      <ak-confirm @ak-confirm=${this.onConfirm}></ak-confirm>
     `
   }
 }

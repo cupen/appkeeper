@@ -1,10 +1,11 @@
 /**
- * Dashboard (route `/`): the global program table. Every registered app
- * contributes a group whose title carries the app name and program count;
- * apps that contain a fatal or backing-off program are listed first, and
- * inside a group those rows lead, so "who is down" is visible without
- * drilling in (webui-ui: 全局程序总览). The sidebar already is the app
- * directory — this view intentionally has no app cards.
+ * Dashboard (route `/`): one global program table. Every registered app
+ * contributes a group whose title row carries the app name and program
+ * count; apps that contain a fatal or backing-off program are listed first,
+ * and inside a group those rows lead, so "who is down" is visible without
+ * drilling in (webui-ui: 全局程序总览). Standalone programs form their own
+ * last group (「散装程序」). The sidebar already is the app directory — this
+ * view intentionally has no app cards.
  *
  * Daemon system metrics live in the overview bar; the degraded-transport
  * banners stay here because they qualify the data this table shows.
@@ -17,7 +18,7 @@ import { isStandalone, type ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
 import '../components/program-table.js'
-import type { ProgramSelectDetail } from '../components/program-table.js'
+import type { ProgramGroup, ProgramSelectDetail } from '../components/program-table.js'
 
 /** Fatal first, then backing off, then everything else. */
 const STATE_RANK: Record<string, number> = { fatal: 0, backoff: 1 }
@@ -35,6 +36,13 @@ interface AppGroup {
 /** The group's app-level description (any row's `description`), if declared. */
 function groupDescription(group: AppGroup): string | null {
   return group.programs.find((p) => p.description)?.description ?? null
+}
+
+/** Within-group order: problem rows first, then by name (spec: 故障程序无需下钻可见). */
+function sortRows(programs: ProgramInfo[]): ProgramInfo[] {
+  return [...programs].sort(
+    (a, b) => rank(a.state) - rank(b.state) || a.name.localeCompare(b.name),
+  )
 }
 
 @customElement('ak-dashboard')
@@ -96,51 +104,51 @@ export class AkDashboard extends LitElement {
 
   /**
    * Group by app; apps holding a problem program come first, then by name.
-   * Within a group the problem rows lead (spec: 故障程序无需下钻可见).
+   * Within a group the problem rows lead (spec: 故障程序无需下钻可见). The
+   * standalone section is appended last, never as an app group (no forged
+   * app name) and never mixed into one.
    */
-  private groups(): AppGroup[] {
+  private groups(): ProgramGroup[] {
     const map = new Map<string, ProgramInfo[]>()
+    const standalone: ProgramInfo[] = []
     for (const p of this.consoleState.doc?.programs ?? []) {
-      // Standalone records belong to no app; they get their own section and
-      // must never create an app group (no forged app name).
-      if (isStandalone(p)) continue
+      if (isStandalone(p)) {
+        standalone.push(p)
+        continue
+      }
       const list = map.get(p.app) ?? []
       list.push(p)
       map.set(p.app, list)
     }
-    const groups: AppGroup[] = [...map].map(([app, programs]) => ({
+    const appGroups: AppGroup[] = [...map].map(([app, programs]) => ({
       app,
-      programs: [...programs].sort(
-        (a, b) => rank(a.state) - rank(b.state) || a.name.localeCompare(b.name),
-      ),
+      programs: sortRows(programs),
       worst: Math.min(...programs.map((p) => rank(p.state))),
     }))
-    groups.sort((a, b) => a.worst - b.worst || a.app.localeCompare(b.app))
+    appGroups.sort((a, b) => a.worst - b.worst || a.app.localeCompare(b.app))
+    const groups: ProgramGroup[] = appGroups.map((g) => ({
+      app: g.app,
+      desc: groupDescription(g),
+      programs: g.programs,
+    }))
+    if (standalone.length > 0) {
+      groups.push({ app: '', desc: null, programs: sortRows(standalone) })
+    }
     return groups
   }
 
-  /**
-   * Standalone records for the independent 「散装程序」section. Row fields and
-   * the fault/backoff-first ordering match an app group's rows.
-   */
-  private standalonePrograms(): ProgramInfo[] {
-    return (this.consoleState.doc?.programs ?? [])
-      .filter((p) => isStandalone(p))
-      .sort((a, b) => rank(a.state) - rank(b.state) || a.name.localeCompare(b.name))
-  }
-
-  private pendingOf(app: string): string[] {
-    return (this.consoleState.doc?.pending.programs ?? [])
-      .filter((x) => x.app === app)
-      .map((x) => x.program)
+  private get appCount(): number {
+    return new Set(
+      (this.consoleState.doc?.programs ?? []).filter((p) => !isStandalone(p)).map((p) => p.app),
+    ).size
   }
 
   /**
-   * Pending entries for a row set: match on the program name, since a
-   * standalone pending entry has no owning app to scope the match by.
+   * Pending entries for every row in the single table: match on the program
+   * name, since a standalone pending entry has no owning app to scope by.
    */
-  private pendingOfRows(programs: ProgramInfo[]): string[] {
-    const names = new Set(programs.map((p) => p.name))
+  private pendingOf(): string[] {
+    const names = new Set((this.consoleState.doc?.programs ?? []).map((p) => p.name))
     return (this.consoleState.doc?.pending.programs ?? [])
       .filter((x) => names.has(x.program))
       .map((x) => x.program)
@@ -160,13 +168,12 @@ export class AkDashboard extends LitElement {
   render() {
     const { doc, transport } = this.consoleState
     const groups = this.groups()
-    const standalone = this.standalonePrograms()
     const total = doc?.programs.length ?? 0
     return html`
       <header class="page-head">
         <div>
           <h1 class="page-title">总览</h1>
-          <p class="page-sub">${groups.length} 个应用 · ${total} 个程序</p>
+          <p class="page-sub">${this.appCount} 个应用 · ${total} 个程序</p>
         </div>
       </header>
       ${transport === 'poll'
@@ -189,30 +196,13 @@ export class AkDashboard extends LitElement {
               </p>
             </div>
           </div>`
-        : html`${groups.map((g) => {
-            const desc = groupDescription(g)
-            return html`<ak-program-table
-              .programs=${g.programs}
-              .pending=${this.pendingOf(g.app)}
-              .store=${this.store}
-              heading=${g.app}
-              headingTitle=${desc ? `${g.app} — ${desc}` : g.app}
-              caption=${`${g.programs.length} 个程序`}
-              .showApp=${true}
-              @program-select=${this.onSelect}
-            ></ak-program-table>`
-          })}
-          ${standalone.length > 0
-            ? html`<ak-program-table
-                .programs=${standalone}
-                .pending=${this.pendingOfRows(standalone)}
-                .store=${this.store}
-                heading="散装程序"
-                caption=${`${standalone.length} 个程序`}
-                .showApp=${false}
-                @program-select=${this.onSelect}
-              ></ak-program-table>`
-            : nothing}`}
+        : html`<ak-program-table
+            .groups=${groups}
+            .pending=${this.pendingOf()}
+            .store=${this.store}
+            caption=${`${total} 个程序`}
+            @program-select=${this.onSelect}
+          ></ak-program-table>`}
     `
   }
 }

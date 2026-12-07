@@ -9771,6 +9771,13 @@ const pierce = (el, sel) => el.shadowRoot?.querySelector(sel);
 const browser = await chromium.launch({{ headless: true }});
 const page = await browser.newPage();
 page.setDefaultTimeout(10_000);
+// A native-dialog tripwire for the whole run (webui-ui: 确认不依赖系统弹窗).
+// Without a listener Playwright auto-dismisses a dialog, so a regression back
+// to window.confirm/alert/prompt would silently read as "the user cancelled"
+// and every "zero requests" assertion around it would still pass.
+let nativeDialogs = 0;
+const onNativeDialog = async (d) => {{ nativeDialogs++; await d.dismiss(); }};
+page.on('dialog', onNativeDialog);
 await page.setViewportSize({{ width: 1440, height: 900 }});
 try {{
   await page.goto(LAUNCH_URL);
@@ -11133,12 +11140,52 @@ try {{
   if (marked === 0) throw new Error('the pending program must carry a row-level 待应用 mark');
   ok('app overview: shared table, real badges, rate switch, pending marks, one column');
 
-  // Confirm dialog: auto-accept.
-  page.on('dialog', (d) => d.accept());
+  // App-scope apply: the console's own confirmation layer (design D5) — no
+  // browser dialog. Nothing is sent before the confirm button, and the
+  // request names the app scope and the --restart state.
+  let applyRequests = 0;
+  const countApply = (r) => {{
+    if (r.method() === 'POST' && r.url().endsWith('/api/apply')) applyRequests++;
+  }};
+  page.on('request', countApply);
   await page.evaluate(() => {{
     const app = document.querySelector('ak-app');
     const view = app?.shadowRoot?.querySelector('ak-app-overview');
     view?.shadowRoot?.querySelector('.apply-strip button')?.click();
+  }});
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !!view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action');
+  }});
+  const applyConfirm = await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    const layer = view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot;
+    return {{
+      present: !!layer?.querySelector('.confirm-action'),
+      text: layer?.querySelector('.confirm-text')?.textContent?.trim() ?? '',
+      all: layer?.textContent ?? '',
+      focused: layer?.activeElement === layer?.querySelector('.confirm-action'),
+    }};
+  }});
+  if (!applyConfirm.present) throw new Error('the apply confirm layer must be present');
+  if (!applyConfirm.text.includes('app「alpha」')) {{
+    throw new Error('the apply layer must name the app scope: ' + applyConfirm.text);
+  }}
+  if (!applyConfirm.all.includes('范围：仅此应用')) {{
+    throw new Error('the apply layer must state its scope: ' + applyConfirm.all);
+  }}
+  if (!applyConfirm.all.includes('--restart')) {{
+    throw new Error('the apply layer must state the --restart state: ' + applyConfirm.all);
+  }}
+  if (!applyConfirm.focused) throw new Error('focus must enter the apply confirm button');
+  if (applyRequests !== 0) {{
+    throw new Error('apply must not post before confirmation, saw ' + applyRequests);
+  }}
+  ok('apply confirm names the app scope and --restart state (nothing sent yet)');
+
+  await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action')?.click();
   }});
 
   // Result text renders with the per-program action.
@@ -11148,6 +11195,10 @@ try {{
     const fb = view?.shadowRoot?.querySelector('.apply-strip .feedback');
     return fb && fb.textContent.includes('update-and-restart');
   }});
+  if (applyRequests !== 1) {{
+    throw new Error('the confirmed apply must run exactly once, saw ' + applyRequests);
+  }}
+  page.removeListener('request', countApply);
   ok('apply result lists the rebuilt program');
 
   // Badge cleared after the (alpha-scoped) apply.
@@ -11177,37 +11228,100 @@ try {{
   await openApp('beta');
   ok('beta overview shows the remove button');
 
-  // F1: cancelling the confirm must not touch the daemon.
+  // F1: cancelling the confirm must not touch the daemon — the console's own
+  // layer replaces the browser dialog (design D5).
   let removeRequests = 0;
   page.on('request', (r) => {{
     if (r.url().includes('/api/apps/beta/remove')) removeRequests++;
   }});
-  page.removeAllListeners('dialog');
-  page.on('dialog', (d) => d.dismiss());
-  await page.evaluate(() => {{
-    const app = document.querySelector('ak-app');
-    const view = app?.shadowRoot?.querySelector('ak-app-overview');
-    view?.shadowRoot?.querySelector('button[data-kind="remove"]')?.click();
+  const openBetaRemove = () =>
+    page.evaluate(() => {{
+      const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+      view?.shadowRoot?.querySelector('button[data-kind="remove"]')?.click();
+    }});
+  await openBetaRemove();
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !!view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action');
   }});
-  await new Promise((r) => setTimeout(r, 400));
+  const removal = await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    const layer = view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot;
+    return {{
+      present: !!layer?.querySelector('.confirm-action'),
+      text: layer?.textContent ?? '',
+      focused: layer?.activeElement === layer?.querySelector('.confirm-action'),
+    }};
+  }});
+  if (!removal.present) throw new Error('the removal confirm layer must be present');
+  if (!removal.text.includes('移除 app「beta」')) {{
+    throw new Error('the removal layer must name the app: ' + removal.text);
+  }}
+  if (
+    !removal.text.includes('app_dir') ||
+    !removal.text.includes('外部部署配置') ||
+    !removal.text.includes('不会自动停止')
+  ) {{
+    throw new Error('the removal layer must state the deletion boundary: ' + removal.text);
+  }}
+  if (!removal.focused) throw new Error('focus must enter the remove confirm button');
+  if (removeRequests !== 0) {{
+    throw new Error('the remove layer must not POST before confirmation, saw ' + removeRequests);
+  }}
+  // Cancel button: zero requests, page and app intact.
+  await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    view?.shadowRoot
+      ?.querySelector('ak-confirm')
+      ?.shadowRoot?.querySelector('.confirm-cancel')
+      ?.click();
+  }});
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.overlay');
+  }});
+  await new Promise((r) => setTimeout(r, 200));
   if (removeRequests !== 0) {{
     throw new Error('a cancelled remove must not POST, saw ' + removeRequests);
   }}
-  const stillHere = await page.evaluate((app) => {{
+  const stillHere = await page.evaluate(() => {{
     const el = document.querySelector('ak-app');
     return !!el?.shadowRoot?.querySelector('ak-app-overview');
   }});
   if (!stillHere) throw new Error('a cancelled remove must stay on the app view');
-  ok('F1 cancelled remove issues no request and stays on the page');
+  ok('F1 cancel issues no request and stays on the page');
+
+  // Esc path: reopen the layer, press Escape, focus returns to the trigger.
+  await openBetaRemove();
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !!view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.overlay');
+  }});
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.overlay');
+  }});
+  const escFocus = await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !!view?.shadowRoot?.querySelector('button[data-kind="remove"]')?.matches(':focus');
+  }});
+  if (!escFocus) throw new Error('Esc must return focus to the remove trigger');
+  if (removeRequests !== 0) {{
+    throw new Error('an Escape-closed remove must not POST, saw ' + removeRequests);
+  }}
+  ok('F1 Escape closes the removal layer with no request and focus back on the trigger');
 
   // F2: the running program blocks removal — the daemon's 409 is shown
   // inline, the page and the navigation entry survive.
-  page.removeAllListeners('dialog');
-  page.on('dialog', (d) => d.accept());
+  await openBetaRemove();
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !!view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action');
+  }});
   await page.evaluate(() => {{
-    const app = document.querySelector('ak-app');
-    const view = app?.shadowRoot?.querySelector('ak-app-overview');
-    view?.shadowRoot?.querySelector('button[data-kind="remove"]')?.click();
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action')?.click();
   }});
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
@@ -11339,12 +11453,18 @@ try {{
   ok('beta job stopped from the console menu (trigger → stop → inline confirm)');
 
   // F3: now the remove goes through, the app leaves the sidebar and the SPA
-  // navigates to a still-resolving view.
+  // navigates to a still-resolving view. F2 already sent one (refused)
+  // request, so this confirmed attempt is exactly one more.
   await openApp('beta');
+  await openBetaRemove();
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    return !!view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action');
+  }});
+  const removeBefore = removeRequests;
   await page.evaluate(() => {{
-    const app = document.querySelector('ak-app');
-    const view = app?.shadowRoot?.querySelector('ak-app-overview');
-    view?.shadowRoot?.querySelector('button[data-kind="remove"]')?.click();
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    view?.shadowRoot?.querySelector('ak-confirm')?.shadowRoot?.querySelector('.confirm-action')?.click();
   }});
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
@@ -11352,6 +11472,12 @@ try {{
     const links = [...(tree?.shadowRoot?.querySelectorAll('a') ?? [])];
     return links.length > 0 && !links.some((a) => a.getAttribute('href')?.includes('/app/beta'));
   }});
+  if (removeRequests !== removeBefore + 1) {{
+    throw new Error(
+      'the confirmed remove must run exactly once, saw ' +
+        (removeRequests - removeBefore) + ' requests',
+    );
+  }}
   const alphaKept = await page.evaluate(() => {{
     const app = document.querySelector('ak-app');
     const tree = app?.shadowRoot?.querySelector('ak-console-tree');
@@ -11370,6 +11496,757 @@ try {{
     throw new Error('the success notice should confirm the removal: ' + flash.slice(0, 200));
   }}
   ok('F3 remove succeeds immediately, beta leaves the sidebar, alpha stays');
+
+  // -- webui-navigation-density-and-theme: one table, shared columns --------
+  // Back to the dashboard at 1440: a single table for every app group, and
+  // every group shares one column grid (tasks 1.2 / 2.1).
+  await page.setViewportSize({{ width: 1440, height: 900 }});
+  await page.evaluate(() => {{
+    history.pushState({{}}, '', '/');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }});
+  await page.waitForFunction(() => {{
+    const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
+    const tables = [...(dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? [])];
+    return tables.length > 0 &&
+      (tables[0].shadowRoot?.querySelectorAll('tbody[data-group]')?.length ?? 0) >= 2;
+  }});
+  const grid = await page.evaluate(() => {{
+    const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
+    const tables = [...dash.shadowRoot.querySelectorAll('ak-program-table')];
+    const root = tables[0].shadowRoot;
+    const groups = [...root.querySelectorAll('tbody[data-group]')];
+    const groupColumns = groups.map((body) => {{
+      const tr = body.querySelector('tr[data-program]');
+      return tr
+        ? [...tr.querySelectorAll('td')].map((td) => Math.round(td.getBoundingClientRect().left))
+        : null;
+    }});
+    const headers = [...root.querySelectorAll('thead th')].map((th) =>
+      Math.round(th.getBoundingClientRect().left),
+    );
+    const statusHeader = root.querySelector('thead th[data-col="status"]');
+    const cs = getComputedStyle(document.documentElement);
+    const rootFont = parseFloat(cs.fontSize);
+    // Resolve the token the column actually reads (design D2 caps it at
+    // 22rem). A hard-coded 22rem would track any token edit, so cap and column
+    // would move together and `statusWidth <= cap` could never fail.
+    const statusCapRaw = cs.getPropertyValue('--ak-col-status').trim();
+    const statusCapNum = parseFloat(statusCapRaw);
+    const statusCap = statusCapRaw.endsWith('rem') ? statusCapNum * rootFont : statusCapNum;
+    return {{
+      tableCount: tables.length,
+      groupCount: groups.length,
+      groupColumns,
+      headers,
+      statusWidth: statusHeader ? statusHeader.getBoundingClientRect().width : null,
+      statusCap,
+      statusCapRaw,
+      designCap: 22 * rootFont,
+      tableLayout: getComputedStyle(root.querySelector('table')).tableLayout,
+      colCount: root.querySelectorAll('colgroup col').length,
+    }};
+  }});
+  if (grid.tableCount !== 1) {{
+    throw new Error('the dashboard must render one table, got ' + grid.tableCount);
+  }}
+  if (grid.tableLayout !== 'fixed') {{
+    throw new Error('the table must use table-layout: fixed, got ' + grid.tableLayout);
+  }}
+  if (grid.colCount !== 9) {{
+    throw new Error('the shared column grid must define 9 columns, got ' + grid.colCount);
+  }}
+  // Every group's cells for one column share one left edge (the shared
+  // <colgroup>), and that edge matches the header. 1px tolerance for
+  // sub-pixel rounding.
+  const base = grid.groupColumns.find((cols) => !!cols);
+  if (!base) throw new Error('no group rendered a program row');
+  for (const cols of grid.groupColumns) {{
+    if (!cols) continue;
+    if (cols.length !== base.length) {{
+      throw new Error('a group rows a different cell count: ' + JSON.stringify(grid.groupColumns));
+    }}
+    for (let i = 0; i < cols.length; i++) {{
+      if (Math.abs(cols[i] - base[i]) > 1) {{
+        throw new Error('column ' + i + ' boundaries differ across groups: ' + cols[i] + ' vs ' + base[i]);
+      }}
+      if (Math.abs(cols[i] - grid.headers[i]) > 1) {{
+        throw new Error('column ' + i + ' row/header misalign: ' + cols[i] + ' vs ' + grid.headers[i]);
+      }}
+    }}
+  }}
+  if (grid.statusWidth === null) throw new Error('the status header is missing');
+  if (!(grid.statusCap > 0)) {{
+    throw new Error('could not resolve --ak-col-status: ' + JSON.stringify(grid.statusCapRaw));
+  }}
+  // Positive constraint: the token itself must stay within the 22rem design
+  // cap, so widening it is a failure rather than a self-consistent new normal.
+  if (grid.statusCap > grid.designCap + 1) {{
+    throw new Error(
+      '--ak-col-status (' + grid.statusCapRaw + ' = ' + grid.statusCap.toFixed(1) +
+        'px) must not exceed the 22rem design cap (' + grid.designCap.toFixed(1) + 'px)',
+    );
+  }}
+  if (grid.statusWidth > grid.statusCap + 1) {{
+    throw new Error(
+      'the status column must stay within --ak-col-status (' +
+        grid.statusCap.toFixed(1) + 'px), got ' + grid.statusWidth.toFixed(1) + 'px',
+    );
+  }}
+  ok(
+    '2.1: --ak-col-status resolves to ' + grid.statusCapRaw + ' (' + grid.statusCap.toFixed(1) +
+      'px), within the ' + grid.designCap.toFixed(1) + 'px design cap',
+  );
+  ok(
+    '1440: one table, ' + grid.groupCount + ' groups share the column grid, status column ' +
+      grid.statusWidth.toFixed(1) + 'px ≤ ' + grid.statusCap.toFixed(1) + 'px',
+  );
+
+  // A long status reason must wrap inside the capped column instead of
+  // widening it and squeezing the rest (task 2.1).
+  const stability = await page.evaluate(() => {{
+    const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
+    const root = dash.shadowRoot.querySelector('ak-program-table').shadowRoot;
+    const widths = () =>
+      [...root.querySelectorAll('thead th')].map((th) => Math.round(th.getBoundingClientRect().width));
+    const before = widths();
+    const cell = root.querySelector('tbody tr[data-program] td.status');
+    if (!cell) return null;
+    const reason = 'long-reason-'.repeat(40);
+    // Render the reason the way renderRow does: a `.note` inside the capped
+    // status cell, with the full text in `title`.
+    const note = document.createElement('span');
+    note.className = 'note';
+    note.textContent = reason;
+    note.title = reason;
+    cell.appendChild(note);
+    const after = widths();
+    const clamp = getComputedStyle(note);
+    const seen = {{
+      before,
+      after,
+      reason,
+      title: note.title,
+      lineClamp: (clamp.webkitLineClamp || clamp.getPropertyValue('-webkit-line-clamp') || '').trim(),
+      scrollHeight: note.scrollHeight,
+      clientHeight: note.clientHeight,
+      noteWidth: note.getBoundingClientRect().width,
+      statusWidth: root
+        .querySelector('thead th[data-col="status"]')
+        .getBoundingClientRect().width,
+    }};
+    note.remove();
+    return seen;
+  }});
+  if (!stability) throw new Error('no status cell to probe');
+  for (let i = 0; i < stability.before.length; i++) {{
+    if (Math.abs(stability.before[i] - stability.after[i]) > 1) {{
+      throw new Error(
+        'a long status reason must not resize column ' + i + ': ' + JSON.stringify(stability),
+      );
+    }}
+  }}
+  // Truncation properties, each failing on its own single-point regression
+  // (webui-visual-system: 长文本与溢出).
+  if (stability.lineClamp !== '2') {{
+    throw new Error(
+      'the status reason must clamp at two lines, got ' + JSON.stringify(stability.lineClamp),
+    );
+  }}
+  if (!(stability.scrollHeight > stability.clientHeight)) {{
+    throw new Error(
+      'the status reason must overflow its clamped box: scroll ' + stability.scrollHeight +
+        'px vs client ' + stability.clientHeight + 'px',
+    );
+  }}
+  if (stability.title !== stability.reason) {{
+    throw new Error('the status reason must keep the full text in title: ' + stability.title);
+  }}
+  if (stability.noteWidth > stability.statusWidth + 1) {{
+    throw new Error(
+      'the status reason must not exceed the status column: ' +
+        stability.noteWidth.toFixed(1) + 'px > ' + stability.statusWidth.toFixed(1) + 'px',
+    );
+  }}
+  ok(
+    '2.1: a long status reason clamps at ' + stability.lineClamp + ' lines inside the ' +
+      stability.statusWidth.toFixed(1) + 'px column, title keeps the full text, no boundary moves',
+  );
+
+  // 1440 keeps the resident two-column frame: a 220px sticky sidebar beside
+  // the content, with the narrow drawer chrome fully hidden (task 3.3).
+  const wideNav = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app').shadowRoot;
+    const nav = root.querySelector('nav');
+    const main = root.querySelector('main');
+    const toggle = root.querySelector('.nav-toggle');
+    const navRect = nav.getBoundingClientRect();
+    const mainRect = main.getBoundingClientRect();
+    return {{
+      navWidth: navRect.width,
+      navPosition: getComputedStyle(nav).position,
+      navRight: navRect.right,
+      mainLeft: mainRect.left,
+      mainWidth: mainRect.width,
+      toggleDisplay: getComputedStyle(toggle).display,
+      scrim: !!root.querySelector('.nav-scrim'),
+      innerWidth: window.innerWidth,
+    }};
+  }});
+  if (Math.abs(wideNav.navWidth - 220) > 1) {{
+    throw new Error('1440: the sidebar must be the 220px column: ' + JSON.stringify(wideNav));
+  }}
+  if (wideNav.navPosition !== 'sticky') {{
+    throw new Error('1440: the sidebar must stay resident (sticky): ' + wideNav.navPosition);
+  }}
+  if (Math.abs(wideNav.navRight - wideNav.mainLeft) > 1) {{
+    throw new Error('1440: the content column must sit beside the sidebar: ' + JSON.stringify(wideNav));
+  }}
+  if (wideNav.toggleDisplay !== 'none' || wideNav.scrim) {{
+    throw new Error('1440: the narrow drawer chrome must not render: ' + JSON.stringify(wideNav));
+  }}
+  ok('3.3: 1440 keeps the resident two-column layout (220px sidebar, no drawer chrome)');
+
+  // -- theme three-way switch + fixed log palette (tasks 4.x / 6.3) ---------
+  // A program detail page owns the log viewer; its palette must not follow
+  // the console theme.
+  await page.evaluate(() => {{
+    history.pushState({{}}, '', '/app/alpha/program/web');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }});
+  await page.waitForFunction(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-program-detail');
+    return !!view?.shadowRoot?.querySelector('ak-log-viewer');
+  }});
+  const clickTheme = async (mode) => {{
+    await page.evaluate((m) => {{
+      document
+        .querySelector('ak-app')
+        ?.shadowRoot?.querySelector('.theme-btn[data-mode="' + m + '"]')
+        ?.click();
+    }}, mode);
+    await page.waitForFunction(
+      (m) =>
+        document
+          .querySelector('ak-app')
+          ?.shadowRoot?.querySelector('.theme-btn[data-mode="' + m + '"]')
+          ?.getAttribute('aria-pressed') === 'true',
+      mode,
+    );
+  }};
+  const readTheme = () =>
+    page.evaluate(() => {{
+      const app = document.querySelector('ak-app');
+      const viewer = app?.shadowRoot
+        ?.querySelector('ak-program-detail')
+        ?.shadowRoot?.querySelector('ak-log-viewer');
+      return {{
+        pressed: [...(app?.shadowRoot?.querySelectorAll('.theme-btn') ?? [])]
+          .filter((b) => b.getAttribute('aria-pressed') === 'true')
+          .map((b) => b.dataset.mode),
+        darkClass: document.documentElement.classList.contains('wa-dark'),
+        stored: localStorage.getItem('ak:theme'),
+        palette: viewer?.getAttribute('data-log-palette') ?? null,
+        viewerBg: viewer ? getComputedStyle(viewer).backgroundColor : null,
+      }};
+    }});
+  const themeInitial = await readTheme();
+  await clickTheme('dark');
+  const themeDark = await readTheme();
+  if (!themeDark.darkClass) throw new Error('dark mode must set the wa-dark class');
+  if (themeDark.stored !== 'dark') throw new Error('the dark choice must persist: ' + themeDark.stored);
+  await clickTheme('light');
+  const themeLight = await readTheme();
+  if (themeLight.darkClass) throw new Error('light mode must clear the wa-dark class');
+  if (themeLight.stored !== 'light') throw new Error('the light choice must persist: ' + themeLight.stored);
+  if (!themeInitial.palette) throw new Error('the program detail rendered no log viewer');
+  if (themeLight.palette !== themeInitial.palette) {{
+    throw new Error(
+      'the log palette must not follow the console theme: ' +
+        themeLight.palette + ' vs ' + themeInitial.palette,
+    );
+  }}
+  if (themeLight.viewerBg !== themeInitial.viewerBg) {{
+    throw new Error(
+      'the log surface colour must not follow the console theme: ' +
+        themeLight.viewerBg + ' vs ' + themeInitial.viewerBg,
+    );
+  }}
+  ok('theme: dark/light apply instantly, persist, and leave the log palette fixed');
+
+  // Reload: the persisted choice survives a fresh page (pre-paint re-applies
+  // it, so the shell mounts already in light mode).
+  await page.reload();
+  await page.waitForFunction(() => {{
+    return !!document
+      .querySelector('ak-app')
+      ?.shadowRoot?.querySelector('.theme-btn[data-mode="light"]');
+  }});
+  const afterReload = await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    return {{
+      pressed: [...(app?.shadowRoot?.querySelectorAll('.theme-btn') ?? [])]
+        .filter((b) => b.getAttribute('aria-pressed') === 'true')
+        .map((b) => b.dataset.mode),
+      darkClass: document.documentElement.classList.contains('wa-dark'),
+      stored: localStorage.getItem('ak:theme'),
+    }};
+  }});
+  if (
+    JSON.stringify(afterReload.pressed) !== JSON.stringify(['light']) ||
+    afterReload.darkClass ||
+    afterReload.stored !== 'light'
+  ) {{
+    throw new Error('the theme choice must survive a reload: ' + JSON.stringify(afterReload));
+  }}
+  await clickTheme('system');
+  ok('theme: the choice survives a reload and system mode follows the OS again');
+
+  // -- narrow navigation drawer (tasks 3.1 / 3.3 / 6.3) --------------------
+  await page.setViewportSize({{ width: 390, height: 800 }});
+  await page.evaluate(() => {{
+    history.pushState({{}}, '', '/');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }});
+  await page.waitForFunction(() => {{
+    const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
+    return !!dash?.shadowRoot?.querySelector('ak-program-table');
+  }});
+  const narrowNav = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app').shadowRoot;
+    const nav = root.querySelector('nav');
+    const main = root.querySelector('main');
+    const toggle = root.querySelector('.nav-toggle');
+    const bar = root.querySelector('ak-overview-bar')?.shadowRoot?.querySelector('.bar');
+    const items = [...(bar?.querySelectorAll('.item') ?? [])].map((el) => {{
+      const value = el.querySelector('.v');
+      return {{
+        cls: el.className,
+        text: value?.textContent?.trim() ?? '',
+        valueScrollWidth: value?.scrollWidth ?? 0,
+        valueClientWidth: value?.clientWidth ?? 0,
+      }};
+    }});
+    return {{
+      innerWidth: window.innerWidth,
+      docScrollWidth: document.documentElement.scrollWidth,
+      docClientWidth: document.documentElement.clientWidth,
+      navOpen: nav.getAttribute('data-nav-open'),
+      toggleDisplay: getComputedStyle(toggle).display,
+      toggleHeight: toggle.getBoundingClientRect().height,
+      mainWidth: main.getBoundingClientRect().width,
+      items,
+    }};
+  }});
+  if (narrowNav.navOpen !== 'false') throw new Error('390: the drawer must start collapsed');
+  if (narrowNav.toggleDisplay === 'none' || narrowNav.toggleHeight <= 0) {{
+    throw new Error('390: the drawer toggle must be visible: ' + JSON.stringify(narrowNav));
+  }}
+  if (Math.abs(narrowNav.mainWidth - narrowNav.innerWidth) > 1) {{
+    throw new Error('390: the content column must fill the viewport: ' + JSON.stringify(narrowNav));
+  }}
+  if (narrowNav.docScrollWidth > narrowNav.docClientWidth + 1) {{
+    throw new Error('390: the page must not gain a horizontal scrollbar: ' + JSON.stringify(narrowNav));
+  }}
+  for (const item of narrowNav.items) {{
+    if (!item.text) throw new Error('390: overview bar item ' + item.cls + ' is blank');
+    if (item.valueScrollWidth > item.valueClientWidth + 1) {{
+      throw new Error('390: overview bar value ' + item.cls + ' is truncated');
+    }}
+  }}
+  ok('3.3: 390 full-width content, no horizontal scroll, every overview bar metric whole');
+
+  // The toggle must open on a real Enter key press (task 3.2) exactly once.
+  // The button's keydown handler preventDefaults the native activation, so a
+  // double-trigger regression would open and immediately close the drawer.
+  await page.evaluate(() => {{
+    document.querySelector('ak-app').shadowRoot.querySelector('.nav-toggle')?.focus();
+  }});
+  const toggleFocused = await page.evaluate(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('.nav-toggle')?.matches(':focus'),
+  );
+  if (!toggleFocused) throw new Error('390: the nav toggle must be focusable');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'true',
+  );
+  await new Promise((r) => setTimeout(r, 250));
+  const enterOpen = await page.evaluate(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open'),
+  );
+  if (enterOpen !== 'true') {{
+    throw new Error('390: Enter must not toggle the drawer twice, ended ' + enterOpen);
+  }}
+  ok('3.3: Enter on the focused nav toggle opens the drawer exactly once');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'false',
+  );
+  const enterEscFocus = await page.evaluate(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('.nav-toggle')?.matches(':focus'),
+  );
+  if (!enterEscFocus) throw new Error('390: Esc must return focus to the nav toggle');
+  ok('3.3: the Enter-opened drawer closes on Esc and hands focus back to the toggle');
+
+  const navState = () =>
+    page.evaluate(() => {{
+      const root = document.querySelector('ak-app').shadowRoot;
+      const tree = root.querySelector('ak-console-tree');
+      return {{
+        open: root.querySelector('nav').getAttribute('data-nav-open'),
+        scrim: !!root.querySelector('.nav-scrim'),
+        treeHeight: tree ? tree.getBoundingClientRect().height : 0,
+        hrefs: [...(tree?.shadowRoot?.querySelectorAll('a') ?? [])].map((a) =>
+          a.getAttribute('href'),
+        ),
+      }};
+    }});
+  const clickToggle = () =>
+    page.evaluate(() => {{
+      document.querySelector('ak-app').shadowRoot.querySelector('.nav-toggle')?.click();
+    }});
+  await clickToggle();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'true',
+  );
+  const opened = await navState();
+  if (!opened.scrim || !(opened.treeHeight > 0)) {{
+    throw new Error('the drawer must open as an overlay with a scrim: ' + JSON.stringify(opened));
+  }}
+  if (!opened.hrefs.includes('/app/alpha')) {{
+    throw new Error('the drawer must list every app: ' + JSON.stringify(opened.hrefs));
+  }}
+  ok('the drawer opens over the content and lists every app/program');
+
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'false',
+  );
+  const escToggleFocus = await page.evaluate(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('.nav-toggle')?.matches(':focus'),
+  );
+  if (!escToggleFocus) throw new Error('Esc must return focus to the nav toggle');
+  ok('Esc closes the drawer and returns focus to the toggle');
+
+  await clickToggle();
+  await page.waitForFunction(
+    () => !!document.querySelector('ak-app').shadowRoot.querySelector('.nav-scrim'),
+  );
+  await page.evaluate(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('.nav-scrim')?.click(),
+  );
+  await page.waitForFunction(
+    () => !document.querySelector('ak-app').shadowRoot.querySelector('.nav-scrim'),
+  );
+  ok('clicking the scrim closes the drawer');
+
+  await clickToggle();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'true',
+  );
+  await page.evaluate(() => {{
+    const tree = document.querySelector('ak-app').shadowRoot.querySelector('ak-console-tree');
+    [...(tree?.shadowRoot?.querySelectorAll('a') ?? [])]
+      .find((a) => a.getAttribute('href') === '/app/alpha')
+      ?.click();
+  }});
+  await page.waitForFunction(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'false',
+  );
+  await page.waitForFunction(
+    () => !!document.querySelector('ak-app').shadowRoot.querySelector('ak-app-overview'),
+  );
+  const inter = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app').shadowRoot;
+    const outlet = root.querySelector('.outlet');
+    const rect = outlet.getBoundingClientRect();
+    return {{
+      scrim: !!root.querySelector('.nav-scrim'),
+      outletVisible: rect.width > 0 && rect.height > 0,
+      pointerEvents: getComputedStyle(outlet).pointerEvents,
+    }};
+  }});
+  if (inter.scrim || !inter.outletVisible || inter.pointerEvents === 'none') {{
+    throw new Error('the content column must be interactive after the drawer closes: ' + JSON.stringify(inter));
+  }}
+  // A real click on a program row still navigates (the drawer left no blocker).
+  const selected = await page.evaluate(() => {{
+    const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview');
+    const td = view?.shadowRoot
+      ?.querySelector('ak-program-table')
+      ?.shadowRoot?.querySelector('tbody tr[data-program] td.status');
+    const tr = td?.closest('tr');
+    td?.click();
+    return tr?.getAttribute('data-program') ?? null;
+  }});
+  if (!selected) throw new Error('the app overview rendered no program row to click');
+  await page.waitForFunction(
+    (p) => location.pathname.includes('/program/') && location.pathname.endsWith('/' + p),
+    selected,
+  );
+  ok('selecting a node navigates, closes the drawer and leaves the content interactive');
+
+  // -- independent review: cross-route grid, resolved cap, drawer coverage ---
+  // Read-only integration assertions added by the 3c review. They measure the
+  // live DOM and the same /api/overview projection the console consumes.
+  await page.setViewportSize({{ width: 1440, height: 900 }});
+  await page.evaluate(() => {{
+    history.pushState({{}}, '', '/');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }});
+  await page.waitForFunction(() => {{
+    const t = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard')
+      ?.shadowRoot?.querySelector('ak-program-table');
+    return (t?.shadowRoot?.querySelectorAll('tbody[data-group]')?.length ?? 0) >= 2;
+  }});
+  const readGrid = () =>
+    page.evaluate(() => {{
+      const app = document.querySelector('ak-app');
+      const view =
+        app.shadowRoot.querySelector('ak-dashboard') ||
+        app.shadowRoot.querySelector('ak-app-overview');
+      const root = view.shadowRoot.querySelector('ak-program-table').shadowRoot;
+      const cs = getComputedStyle(document.documentElement);
+      // Resolve the token the component actually reads, not a hard-coded rem.
+      const raw = cs.getPropertyValue('--ak-col-status').trim();
+      const rootFont = parseFloat(cs.fontSize);
+      const num = parseFloat(raw);
+      const cap = raw.endsWith('rem') ? num * rootFont : num;
+      return {{
+        lefts: [...root.querySelectorAll('thead th')].map((th) =>
+          Math.round(th.getBoundingClientRect().left),
+        ),
+        widths: [...root.querySelectorAll('thead th')].map((th) =>
+          Math.round(th.getBoundingClientRect().width),
+        ),
+        labels: [...root.querySelectorAll('thead th')].map((th) =>
+          (th.textContent ?? '').trim(),
+        ),
+        // Column identity, so a positional comparison below is provably
+        // between the same-named columns rather than two unrelated indices.
+        cols: [...root.querySelectorAll('thead th')].map((th) =>
+          th.getAttribute('data-col'),
+        ),
+        statusWidth: root
+          .querySelector('thead th[data-col="status"]')
+          .getBoundingClientRect().width,
+        capRaw: raw,
+        cap: cap,
+        rateSelects: root.querySelectorAll('.table-head select.rate-select').length,
+        groups: root.querySelectorAll('tbody[data-group]').length,
+        tableCount: view.shadowRoot.querySelectorAll('ak-program-table').length,
+      }};
+    }});
+  const dashGrid = await readGrid();
+  if (dashGrid.tableCount !== 1) {{
+    throw new Error('the dashboard must render exactly one program table: ' + dashGrid.tableCount);
+  }}
+  if (dashGrid.rateSelects !== 1) {{
+    throw new Error(
+      'the single table must carry exactly one title-bar rate control covering every group, saw ' +
+        dashGrid.rateSelects,
+    );
+  }}
+  if (!(dashGrid.cap > 0)) {{
+    throw new Error('could not resolve --ak-col-status: ' + JSON.stringify(dashGrid.capRaw));
+  }}
+  if (dashGrid.statusWidth > dashGrid.cap + 1) {{
+    throw new Error(
+      'the status column must stay within the resolved --ak-col-status (' +
+        dashGrid.cap.toFixed(1) + 'px from ' + dashGrid.capRaw + '), got ' +
+        dashGrid.statusWidth.toFixed(1) + 'px',
+    );
+  }}
+  if (dashGrid.labels.includes('应用')) {{
+    throw new Error('the dashboard must not render an 应用 column: ' + JSON.stringify(dashGrid.labels));
+  }}
+  ok(
+    'review: one table, one title-bar rate control for all ' + dashGrid.groups +
+      ' groups, status column ' + dashGrid.statusWidth.toFixed(1) + 'px ≤ resolved ' +
+      dashGrid.capRaw + ' (' + dashGrid.cap.toFixed(1) + 'px), no 应用 column',
+  );
+
+  // The same-named columns must not move between the dashboard and an app
+  // overview (webui-visual-system: 程序表列宽跨路由一致).
+  const compareApp = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app').shadowRoot.querySelector('ak-dashboard')
+      .shadowRoot.querySelector('ak-program-table').shadowRoot;
+    const body = root.querySelector('tbody[data-group]:not([data-group="standalone"])');
+    return body ? body.getAttribute('data-group') : null;
+  }});
+  if (!compareApp) throw new Error('the dashboard rendered no app group to compare against');
+  await page.evaluate((app) => {{
+    history.pushState({{}}, '', '/app/' + encodeURIComponent(app));
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }}, compareApp);
+  await page.waitForFunction(() =>
+    !!document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview')
+      ?.shadowRoot?.querySelector('ak-program-table'),
+  );
+  const appGrid = await readGrid();
+  if (JSON.stringify(dashGrid.cols) !== JSON.stringify(appGrid.cols)) {{
+    throw new Error(
+      'the two routes must render the same columns in the same order: ' +
+        JSON.stringify(dashGrid.cols) + ' vs ' + JSON.stringify(appGrid.cols),
+    );
+  }}
+  if (appGrid.lefts.length !== dashGrid.lefts.length) {{
+    throw new Error(
+      'the two routes must render the same column count: ' +
+        dashGrid.lefts.length + ' vs ' + appGrid.lefts.length,
+    );
+  }}
+  for (let i = 0; i < dashGrid.lefts.length; i++) {{
+    if (Math.abs(dashGrid.lefts[i] - appGrid.lefts[i]) > 1) {{
+      throw new Error(
+        'column ' + i + ' boundary moves between the dashboard and the app overview: ' +
+          dashGrid.lefts[i] + ' vs ' + appGrid.lefts[i],
+      );
+    }}
+    if (Math.abs(dashGrid.widths[i] - appGrid.widths[i]) > 1) {{
+      throw new Error(
+        'column ' + i + ' width moves between the dashboard and the app overview: ' +
+          dashGrid.widths[i] + ' vs ' + appGrid.widths[i],
+      );
+    }}
+  }}
+  if (appGrid.labels.includes('应用')) {{
+    throw new Error('the app overview must not render an 应用 column: ' + JSON.stringify(appGrid.labels));
+  }}
+  ok('review: dashboard and app overview resolve identical column boundaries and widths (≤1px)');
+
+  // The narrow drawer must cover every node the projection knows about,
+  // standalone records included (webui-ui: 窄屏折叠后仍可达).
+  await page.setViewportSize({{ width: 390, height: 800 }});
+  await page.evaluate(() => {{
+    history.pushState({{}}, '', '/');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }});
+  await page.waitForFunction(() =>
+    !!document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard')
+      ?.shadowRoot?.querySelector('ak-program-table'),
+  );
+  const projectedNodes = await page.evaluate(async () => {{
+    const res = await fetch('/api/overview');
+    if (!res.ok) throw new Error('/api/overview answered ' + res.status);
+    const doc = await res.json();
+    const out = [];
+    const apps = new Set();
+    for (const p of doc.programs ?? []) {{
+      if (p.standalone || !p.app) {{
+        out.push('/program/' + encodeURIComponent(p.name));
+      }} else {{
+        apps.add(p.app);
+        out.push('/app/' + encodeURIComponent(p.app) + '/program/' + encodeURIComponent(p.name));
+      }}
+    }}
+    for (const a of apps) out.push('/app/' + encodeURIComponent(a));
+    return out;
+  }});
+  if (projectedNodes.length === 0) {{
+    throw new Error('the projection lists no node, so the drawer coverage would be vacuous');
+  }}
+  await page.evaluate(() => {{
+    document.querySelector('ak-app').shadowRoot.querySelector('.nav-toggle')?.click();
+  }});
+  await page.waitForFunction(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'true',
+  );
+  const drawerHrefs = await page.evaluate(() => {{
+    const tree = document.querySelector('ak-app').shadowRoot.querySelector('ak-console-tree');
+    return [...(tree?.shadowRoot?.querySelectorAll('a') ?? [])].map((a) => a.getAttribute('href'));
+  }});
+  const missingNodes = projectedNodes.filter((h) => !drawerHrefs.includes(h));
+  if (missingNodes.length > 0) {{
+    throw new Error(
+      'the narrow drawer is missing projected nodes: ' + JSON.stringify(missingNodes) +
+        ' (it has ' + JSON.stringify(drawerHrefs) + ')',
+    );
+  }}
+  ok('review: the narrow drawer covers all ' + projectedNodes.length + ' projected app/program/standalone nodes');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() =>
+    document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-nav-open') ===
+      'false',
+  );
+
+  // The removal must be one daemon action: confirming it must not smuggle a
+  // stop request in front of the remove (webui-ui: 不以先 stop 再 remove 伪装).
+  // A live app is used so the daemon answers 409 and nothing is removed.
+  const liveApp = await page.evaluate(async () => {{
+    const res = await fetch('/api/overview');
+    if (!res.ok) throw new Error('/api/overview answered ' + res.status);
+    const doc = await res.json();
+    const live = new Set(['running', 'starting', 'backoff']);
+    for (const p of doc.programs ?? []) {{
+      if (!p.standalone && p.app && live.has(p.state)) return p.app;
+    }}
+    return null;
+  }});
+  if (!liveApp) {{
+    throw new Error('no app with a live program: the remove/no-stop assertion would be vacuous');
+  }}
+  await page.setViewportSize({{ width: 1440, height: 900 }});
+  await page.evaluate((app) => {{
+    history.pushState({{}}, '', '/app/' + encodeURIComponent(app));
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }}, liveApp);
+  await page.waitForFunction(() =>
+    !!document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview')
+      ?.shadowRoot?.querySelector('button[data-kind="remove"]'),
+  );
+  let reviewRemove = 0;
+  let reviewStop = 0;
+  const reviewCount = (r) => {{
+    if (r.method() !== 'POST') return;
+    if (r.url().includes('/remove')) reviewRemove++;
+    if (r.url().includes('/actions/stop')) reviewStop++;
+  }};
+  page.on('request', reviewCount);
+  await page.evaluate(() => {{
+    document.querySelector('ak-app').shadowRoot.querySelector('ak-app-overview')
+      .shadowRoot.querySelector('button[data-kind="remove"]')?.click();
+  }});
+  await page.waitForFunction(() =>
+    !!document.querySelector('ak-app').shadowRoot.querySelector('ak-app-overview')
+      .shadowRoot.querySelector('ak-confirm').shadowRoot.querySelector('.confirm-action'),
+  );
+  await page.evaluate(() => {{
+    document.querySelector('ak-app').shadowRoot.querySelector('ak-app-overview')
+      .shadowRoot.querySelector('ak-confirm').shadowRoot.querySelector('.confirm-action')?.click();
+  }});
+  await page.waitForFunction(() =>
+    !!document.querySelector('ak-app').shadowRoot.querySelector('ak-app-overview')
+      .shadowRoot.querySelector('.remove-strip'),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  page.removeListener('request', reviewCount);
+  if (reviewRemove !== 1) {{
+    throw new Error('the confirmed remove must issue exactly one request, saw ' + reviewRemove);
+  }}
+  if (reviewStop !== 0) {{
+    throw new Error('the remove flow must not smuggle a stop request, saw ' + reviewStop);
+  }}
+  ok('review: the confirmed remove issued one remove request and no stop request');
+
+  // Nothing in this run may have raised a browser-native dialog.
+  if (nativeDialogs !== 0) {{
+    throw new Error('the console raised ' + nativeDialogs + ' browser-native dialog(s)');
+  }}
+  ok('review: zero browser-native dialogs across the whole run');
 }} finally {{
   await browser.close();
 }}
