@@ -62,6 +62,20 @@ const SURFACE_TOKENS = [
   '--ak-well',
 ] as const
 
+/**
+ * Foregrounds used by icon-only / shape-only controls (the row-tail ⋯ trigger,
+ * menu triggers, dialog close). The weakened default is the dim step; hover
+ * and keyboard focus escalate through text/bright/accent. Non-text UI must
+ * clear 3:1, not 4.5:1 (webui-visual-system: 图标与控件的非文字对比度).
+ */
+const ICON_FOREGROUNDS = [
+  '--ak-text-dim',
+  '--ak-text',
+  '--ak-text-bright',
+  '--ak-accent',
+  '--ak-accent-hover',
+] as const
+
 function channel(v: number): number {
   const c = v / 255
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
@@ -152,5 +166,56 @@ describe('text contrast (webui-visual-system: 文字对比度与标签语言)', 
     expect(measured['dark --ak-text-faint / --ak-surface-3']).toBeCloseTo(4.9, 1)
     expect(measured['light --ak-text-dim / --ak-surface']).toBeCloseTo(7.61, 2)
     expect(measured['light --ak-text-faint / --ak-surface-3']).toBeCloseTo(4.89, 2)
+  })
+})
+
+describe('non-text contrast (webui-visual-system: 图标与控件的非文字对比度)', () => {
+  for (const [theme, map] of [
+    ['dark', dark],
+    ['light', light],
+  ] as const) {
+    it(`${theme}: every icon/control foreground clears 3:1 on every surface`, () => {
+      const failures: string[] = []
+      for (const fg of ICON_FOREGROUNDS) {
+        for (const surface of SURFACE_TOKENS) {
+          const ratio = contrastRatio(token(map, fg), token(map, surface))
+          if (ratio < 3) {
+            failures.push(`${theme} ${fg} on ${surface} = ${ratio.toFixed(2)}:1 (needs 3)`)
+          }
+        }
+      }
+      expect(failures).toEqual([])
+    })
+  }
+
+  it('records the weakest icon/control pairs, dim included (design D5)', () => {
+    const measured: Record<string, number> = {}
+    for (const [theme, map] of [
+      ['dark', dark],
+      ['light', light],
+    ] as const) {
+      for (const fg of ICON_FOREGROUNDS) {
+        for (const surface of SURFACE_TOKENS) {
+          measured[`${theme} ${fg} / ${surface}`] = Number(
+            contrastRatio(token(map, fg), token(map, surface)).toFixed(2),
+          )
+        }
+      }
+    }
+    // The row-tail ⋯ default: dim glyph on its surface-2 background.
+    expect(measured['dark --ak-text-dim / --ak-surface-2']).toBeCloseTo(6.32, 2)
+    expect(measured['light --ak-text-dim / --ak-surface-2']).toBeCloseTo(6.8, 1)
+    // The dim weakened state never drops below the 3:1 non-text floor on any
+    // surface — the point of moving weakening out of `opacity`.
+    for (const theme of ['dark', 'light'] as const) {
+      for (const surface of SURFACE_TOKENS) {
+        expect(measured[`${theme} --ak-text-dim / ${surface}`]).toBeGreaterThanOrEqual(3)
+      }
+    }
+    // Global weakest pair across the icon/control foreground set (spot-locked
+    // so a re-tuned hex cannot silently cross the floor).
+    const weakest = Math.min(...Object.values(measured))
+    expect(weakest).toBeGreaterThanOrEqual(3)
+    expect(measured['light --ak-accent / --ak-surface-3']).toBeCloseTo(5.12, 2)
   })
 })

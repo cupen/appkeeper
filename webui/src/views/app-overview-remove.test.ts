@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '../views/app-overview.js'
 import { AkAppOverview } from './app-overview.js'
 import type { AkProgramTable } from '../components/program-table.js'
+import { PROGRAM_COLUMNS } from '../components/program-columns.js'
 import { ConsoleStore } from '../lib/store.js'
 import { MSG, type ProgramInfo, type StatusDoc } from '../lib/types.js'
 import { encode } from '@msgpack/msgpack'
@@ -85,6 +86,7 @@ function baseDoc(programs: ProgramInfo[]): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 10,
       config_source: '/t',
+      log_buffer_lines: 1000,
     },
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
     programs,
@@ -152,23 +154,57 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
     return b!
   }
 
+  /** The shared confirmation layer's shadow root inside the view. */
+  function confirmShadow(el: AkAppOverview): ShadowRoot {
+    const layer = el.shadowRoot!.querySelector('ak-confirm') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    expect(layer).not.toBeNull()
+    return layer.shadowRoot
+  }
+
   it('confirming cancel sends no request and changes nothing', async () => {
     const view = await mountOverview('alpha')
-    const confirm = vi.fn().mockReturnValue(false)
-    vi.stubGlobal('confirm', confirm)
+    const nativeConfirm = vi.fn()
+    vi.stubGlobal('confirm', nativeConfirm)
     removeButton(view).click()
     await new Promise((r) => setTimeout(r, 0))
     await view.updateComplete
 
-    expect(confirm).toHaveBeenCalledTimes(1)
-    // The confirm text names the configuration boundary and the no-auto-stop rule.
-    const text = String(confirm.mock.calls[0]![0])
+    // The console's own layer names the app and the configuration boundary.
+    const layer = confirmShadow(view)
+    const text = layer.textContent!
+    expect(text).toContain('移除 app「alpha」')
     expect(text).toContain('app_dir')
     expect(text).toContain('外部部署配置')
     expect(text).toContain('不会自动停止')
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    layer.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await view.updateComplete
     expect(fetchMock).not.toHaveBeenCalled()
     expect(view.shadowRoot!.querySelector('.remove-strip')).toBeNull()
     expect(store.getSnapshot().doc!.programs.map((p) => p.name)).toEqual(['web', 'worker', 'job'])
+    view.remove()
+  })
+
+  it('Escape cancels the removal layer, sends nothing and returns focus to the trigger', async () => {
+    const view = await mountOverview('alpha')
+    const trigger = removeButton(view)
+    trigger.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await view.updateComplete
+    expect(confirmShadow(view).querySelector('.overlay')).not.toBeNull()
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await new Promise((r) => setTimeout(r, 0))
+    await view.updateComplete
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(view.shadowRoot!.querySelector('ak-confirm')!.shadowRoot!.querySelector('.overlay')).toBeNull()
+    expect(view.shadowRoot!.activeElement).toBe(trigger)
     view.remove()
   })
 
@@ -182,8 +218,9 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
           'app "alpha" still has live program(s): web (running); run `ak stop alpha` first, then remove',
       }),
     })
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
     removeButton(view).click()
+    await new Promise((r) => setTimeout(r, 0))
+    confirmShadow(view).querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await new Promise((r) => setTimeout(r, 0))
     await view.updateComplete
 
@@ -207,8 +244,9 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
   it('success reports no-apply-needed, drops the app and navigates to a live overview', async () => {
     const view = await mountOverview('alpha')
     fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => REMOVED_RESULT })
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
     removeButton(view).click()
+    await new Promise((r) => setTimeout(r, 0))
+    confirmShadow(view).querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await new Promise((r) => setTimeout(r, 0))
     await view.updateComplete
 
@@ -237,6 +275,8 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
     })
     vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
     removeButton(solo).click()
+    await new Promise((r) => setTimeout(r, 0))
+    confirmShadow(solo).querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await new Promise((r) => setTimeout(r, 0))
     expect(location.pathname).toBe('/')
     solo.remove()
@@ -316,6 +356,12 @@ describe('app overview program table (redesign)', () => {
     expect(view.shadowRoot!.querySelector('table')).toBeNull()
     expect(view.shadowRoot!.querySelector('.window-switch')).toBeNull()
     expect(table.shadowRoot!.querySelector('.table-head .rate-select')).not.toBeNull()
+    // App ownership is the page title here: no redundant app column
+    // (webui-ui: 不渲染冗余应用列).
+    expect(
+      [...table.shadowRoot!.querySelectorAll('thead th')].map((th) => th.textContent?.trim()),
+    ).not.toContain('应用')
+    expect(table.shadowRoot!.querySelectorAll('td.app-cell')).toHaveLength(0)
 
     const rows = [...table.shadowRoot!.querySelectorAll('tbody tr[data-program]')]
     expect(rows.map((r) => r.getAttribute('data-program'))).toEqual(['sick', 'web', 'worker'])
@@ -328,6 +374,16 @@ describe('app overview program table (redesign)', () => {
     expect(table.shadowRoot!.textContent).toContain('restart budget exhausted')
     // Page-level summary alert so a fatal program is not only a tinted row.
     expect(view.shadowRoot!.querySelector('.callout-error')!.textContent).toContain('sick')
+    view.remove()
+  })
+
+  it('shares the dashboard column grid (same widths for every column)', async () => {
+    const { view, table } = await mount()
+    const widths = [...table.shadowRoot!.querySelectorAll('colgroup col')].map((c) => [
+      c.getAttribute('data-col'),
+      c.getAttribute('style'),
+    ])
+    expect(widths).toEqual(PROGRAM_COLUMNS.map((c) => [c.key, c.width ? `width: ${c.width}` : null]))
     view.remove()
   })
 
@@ -362,11 +418,18 @@ describe('app overview program table (redesign)', () => {
     expect(styleText).toContain('white-space: pre-wrap')
 
     // Routing/actions keep the app name.
-    const confirm = vi.fn().mockReturnValue(false)
-    vi.stubGlobal('confirm', confirm)
+    const nativeConfirm = vi.fn()
+    vi.stubGlobal('confirm', nativeConfirm)
     view.shadowRoot!.querySelector<HTMLButtonElement>('button[data-kind="remove"]')!.click()
     await new Promise((r) => setTimeout(r, 0))
-    expect(String(confirm.mock.calls[0]![0])).toContain('移除 app「alpha」')
+    await view.updateComplete
+    const layer = view.shadowRoot!.querySelector('ak-confirm') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    expect(layer.shadowRoot.textContent).toContain('移除 app「alpha」')
+    layer.shadowRoot.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(nativeConfirm).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
     view.remove()
   })

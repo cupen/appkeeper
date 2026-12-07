@@ -110,6 +110,7 @@ function baseDoc(): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 10,
       config_source: '/t',
+      log_buffer_lines: 1000,
     },
     pending: emptyPending(),
     programs: [program('alpha', 'web'), program('alpha', 'worker'), program('beta', 'job')],
@@ -169,6 +170,15 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
     return tableOf(view).shadowRoot!
   }
 
+  /** The shared confirmation layer's shadow root inside one surface. */
+  function confirmShadow(host: AkOverviewBar | AkAppOverview): ShadowRoot {
+    const layer = host.shadowRoot!.querySelector('ak-confirm') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    expect(layer).not.toBeNull()
+    return layer.shadowRoot
+  }
+
   function flushFrames(): Promise<void> {
     return new Promise((r) => setTimeout(r, 0))
   }
@@ -191,13 +201,24 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
     expect(strip!.textContent).toContain('待应用变更')
     expect(strip!.textContent).toContain('1 个程序配置有变化')
 
-    // Apply posts, the server clears pending in a STATUS delta → strip gone.
+    // Apply opens the console's own layer: nothing is sent before the
+    // confirm button, and the request names the scope and --restart state.
+    const nativeConfirm = vi.fn()
+    vi.stubGlobal('confirm', nativeConfirm)
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ result: 'changed:\n  alpha.worker -> update-and-restart' }),
     })
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
     bar.shadowRoot!.querySelector<HTMLButtonElement>('.pending button')!.click()
+    await flushFrames()
+    const layer = confirmShadow(bar)
+    expect(layer.querySelector('.confirm-text')!.textContent).toContain('应用全部待应用变更')
+    expect(layer.textContent).toContain('范围：全部应用')
+    expect(layer.textContent).toContain('--restart 状态：关')
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/apply', expect.anything())
+
+    layer.querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await flushFrames()
     await bar.updateComplete
 
@@ -205,6 +226,7 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
     expect(url).toBe('/api/apply')
     expect(JSON.parse(String(init.body))).toEqual({ restart: false })
     expect(bar.shadowRoot!.textContent).toContain('update-and-restart')
+    expect(nativeConfirm).not.toHaveBeenCalled()
 
     ws.serverFrame(statusFrame([], emptyPending()))
     await flushFrames()
@@ -227,10 +249,35 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
     await bar.updateComplete
     await bar.updateComplete
 
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(false))
     bar.shadowRoot!.querySelector<HTMLButtonElement>('.pending button')!.click()
     await flushFrames()
+    confirmShadow(bar).querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    await flushFrames()
     expect(fetchMock).not.toHaveBeenCalledWith('/api/apply', expect.anything())
+    bar.remove()
+  })
+
+  it('Esc cancels the apply layer with no request and returns focus to the trigger', async () => {
+    const bar = await mountBar()
+    ws.serverFrame(statusFrame([], {
+      ...emptyPending(),
+      programs: [{ app: 'alpha', program: 'web', running: true }],
+    }))
+    await flushFrames()
+    await bar.updateComplete
+    await bar.updateComplete
+
+    const trigger = bar.shadowRoot!.querySelector<HTMLButtonElement>('.pending button')!
+    trigger.click()
+    await flushFrames()
+    expect(confirmShadow(bar).querySelector('.overlay')).not.toBeNull()
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushFrames()
+
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/apply', expect.anything())
+    expect(bar.shadowRoot!.querySelector('ak-confirm')!.shadowRoot!.querySelector('.overlay')).toBeNull()
+    expect(bar.shadowRoot!.activeElement).toBe(trigger)
     bar.remove()
   })
 
@@ -255,13 +302,22 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
     expect(marks).toHaveLength(1)
     expect(marks[0]!.closest('tr')!.textContent).toContain('worker')
 
-    // App-scope apply sends only this app.
+    // App-scope apply: the layer names the app and the scope, then sends
+    // only this app.
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ result: 'changed:\n  alpha.worker -> update-and-restart' }),
     })
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
+    const nativeConfirm = vi.fn()
+    vi.stubGlobal('confirm', nativeConfirm)
     view.shadowRoot!.querySelector<HTMLButtonElement>('.apply-strip button')!.click()
+    await flushFrames()
+    const layer = confirmShadow(view)
+    expect(layer.querySelector('.confirm-text')!.textContent).toContain('app「alpha」')
+    expect(layer.textContent).toContain('范围：仅此应用')
+    expect(layer.textContent).toContain('--restart 状态：关')
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/apply', expect.anything())
+    layer.querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await flushFrames()
     await view.updateComplete
 
@@ -269,6 +325,7 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
     expect(url).toBe('/api/apply')
     expect(JSON.parse(String(init.body))).toEqual({ restart: false, app: 'alpha' })
     expect(view.shadowRoot!.textContent).toContain('update-and-restart')
+    expect(nativeConfirm).not.toHaveBeenCalled()
 
     // Server applies alpha only → beta stays pending; the strip is still up
     // for the other app's change even though alpha's rows cleared.
@@ -298,8 +355,9 @@ describe('pending + apply UI (webui-ui: pending 变更提示与 apply 操作)', 
       ok: false,
       json: async () => ({ error: 'apply aborted, daemon config invalid' }),
     })
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
     view.shadowRoot!.querySelector<HTMLButtonElement>('.apply-strip button')!.click()
+    await flushFrames()
+    confirmShadow(view).querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await flushFrames()
     await view.updateComplete
 

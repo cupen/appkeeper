@@ -12,10 +12,11 @@
  * and no browser dialog. Action feedback rides the page's notice strip via
  * the menu's `program-action-result` event.
  *
- * A standalone record (`ak run` product, `app === ''`) shows `-` in place of
- * the app breadcrumb and gains the removal entry for its `adhoc/` record
- * (add-standalone-programs D6/D7); app-internal programs keep the plain
- * breadcrumb and have no per-program removal (their boundary is the app).
+ * A standalone record (`ak run` product, `app === ''`) shows 「散装程序」 in
+ * place of the app breadcrumb and gains the removal entry for its `adhoc/`
+ * record (add-standalone-programs D6/D7); app-internal programs keep the
+ * plain breadcrumb and have no per-program removal (their boundary is the
+ * app).
  */
 
 import { LitElement, css, html, nothing } from 'lit'
@@ -36,8 +37,10 @@ import {
   type ProgramActionResultDetail,
 } from '../components/action-menu.js'
 import '../components/action-menu.js'
+import '../components/confirm.js'
 import '../components/status-badge.js'
 import '../components/log-viewer.js'
+import type { AkConfirm, ConfirmOutcomeDetail } from '../components/confirm.js'
 import { scrollbarStyles } from '../styles/shared.js'
 
 interface HealthView {
@@ -61,6 +64,8 @@ export class AkProgramDetail extends LitElement {
 
   /** The shared floating action menu rendered at the end of the template. */
   @query('ak-action-menu') private menu!: AkActionMenu
+  /** The shared confirmation layer for standalone-program removal (D5). */
+  @query('ak-confirm') private confirm!: AkConfirm
   @state() private notice: { ok: boolean; text: string } | null = null
   @state() private removing = false
 
@@ -407,10 +412,21 @@ export class AkProgramDetail extends LitElement {
       font-size: var(--ak-fs-sm);
       color: var(--ak-accent);
     }
-    /* The log viewer takes whatever height the blocks above leave over
-       (design D8); 260px is the floor before the page starts scrolling. */
-    ak-log-viewer {
-      flex: 1 1 auto;
+    /* Only the log viewer participates in shrinking: every other block keeps
+       the height its content needs (webui-ui: 指标条不被压缩). The metrics
+       strip has overflow: hidden, which zeroes its automatic minimum size in
+       a flex column — without this it becomes the one block that gets
+       clipped. Specificity note (design D1): ":host > *" is (0,1,0) and
+       would beat "ak-log-viewer" (0,0,1), so the log viewer's
+       remaining-height rule is spelled with ":host >" as well; otherwise it
+       grows to its content height instead of filling the rest of the page. */
+    :host > *:not(ak-log-viewer) {
+      flex: 0 0 auto;
+    }
+    :host > ak-log-viewer {
+      /* flex-basis 0: the viewer does not size to its content; 260px is the
+         floor before the page itself scrolls (webui-ui: 日志占满剩余高度). */
+      flex: 1 1 0;
       min-height: 260px;
       min-width: 0;
     }
@@ -529,7 +545,7 @@ export class AkProgramDetail extends LitElement {
               data-kind="remove"
               ?disabled=${this.removing}
               title="移除散装程序（不会自动停止程序；运行中的程序会阻止移除）"
-              @click=${() => void this.onRemoveProgram()}
+              @click=${(e: Event) => this.onRemoveProgram(e.currentTarget as HTMLElement)}
             >
               ${this.removing ? '移除中…' : '移除程序'}
             </button>`
@@ -557,18 +573,33 @@ export class AkProgramDetail extends LitElement {
    * On success the record is gone immediately (no apply) and the page leaves
    * for the dashboard.
    */
-  private async onRemoveProgram(): Promise<void> {
+  private onRemoveProgram(trigger: HTMLElement): void {
     const p = this.info
     if (!p || p.app !== '' || this.removing) return
-    if (
-      !window.confirm(
-        `移除散装程序「${p.name}」？\n` +
-          `将删除其注册记录（app_dir/adhoc/${p.name}.toml）；日志文件不受影响。\n` +
-          `移除不会自动停止任何程序；运行中的程序会阻止移除（请先执行 ak stop ${p.name}）。`,
-      )
-    ) {
-      return
-    }
+    const rect = trigger.getBoundingClientRect()
+    this.confirm.open({
+      kind: 'remove-program',
+      title: `移除散装程序「${p.name}」？`,
+      details: [
+        `将删除其注册记录（app_dir/adhoc/${p.name}.toml）；日志文件不受影响。`,
+        `移除不会自动停止任何程序；运行中的程序会阻止移除（请先执行 ak stop ${p.name}）。`,
+      ],
+      confirmLabel: '移除程序',
+      tone: 'danger',
+      x: rect.left,
+      y: rect.bottom + 4,
+      trigger,
+    })
+  }
+
+  private onConfirm = (e: Event): void => {
+    const { request } = (e as CustomEvent<ConfirmOutcomeDetail>).detail
+    if (request.kind === 'remove-program') void this.runRemoveProgram()
+  }
+
+  private async runRemoveProgram(): Promise<void> {
+    const p = this.info
+    if (!p || p.app !== '' || this.removing) return
     this.removing = true
     this.notice = null
     try {
@@ -691,7 +722,7 @@ export class AkProgramDetail extends LitElement {
               @click=${this.onCrumbClick}
               >${this.app}</a
             >`
-          : html`<span class="crumb" title="散装程序（无应用归属）">-</span>`}
+          : html`<span class="crumb" title="散装程序（无应用归属）">散装程序</span>`}
         <span class="crumb-sep" aria-hidden="true">/</span>
         <h1>${p.name}</h1>
         <ak-status-badge slug=${p.state} label=${stateLabel(p.state)}></ak-status-badge>
@@ -722,6 +753,7 @@ export class AkProgramDetail extends LitElement {
         .store=${this.store}
         @program-action-result=${this.onActionResult}
       ></ak-action-menu>
+      <ak-confirm @ak-confirm=${this.onConfirm}></ak-confirm>
     `
   }
 }

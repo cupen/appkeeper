@@ -15,6 +15,16 @@
  *   terminal black (default) / paper white / cream, chosen in the toolbar and
  *   persisted per-browser. The palette lives in component-local variables —
  *   it never joins tokens.css and never flips with the app's `wa-dark` theme.
+ * - Manual refresh (webui-ui: 暂停跟随时手动刷新): while following is paused,
+ *   the toolbar's refresh control re-fetches the stream's current tail through
+ *   the existing subscribe channel (the server replays the tail on a fresh
+ *   subscribe), keeping following off and the reading position in place. While
+ *   following, the control is inert and issues no request.
+ * - Copy / download (webui-ui: 复制为纯文本、下载保留原始字节): both cover the
+ *   retained buffer only and the toolbar says so; copy strips ANSI, download
+ *   keeps it under `<program>-<stdout|stderr>-<timestamp>.log`.
+ * - The line-count note names the effective cap: the daemon's
+ *   `log_buffer_lines` when it is the smaller bound (webui-ui: 缓冲上限标注).
  */
 
 import { LitElement, css, html } from 'lit'
@@ -22,10 +32,33 @@ import { customElement, property, state } from 'lit/decorators.js'
 import { consoleStore, type ConsoleStore, type LogListener } from '../lib/store.js'
 import type { LogEntry, StreamId } from '../lib/types.js'
 import { LOG_STYLE_CHOICES, loadLogStyle, saveLogStyle, type LogStyle } from '../lib/prefs.js'
+import {
+  parseAnsi,
+  readableForeground,
+  stripAnsi,
+  type AnsiSegment,
+} from '../lib/ansi.js'
 import { scrollbarStyles } from '../styles/shared.js'
 
 const MAX_ENTRIES = 5000
 const MAX_RENDER_FPS_MS = 100
+
+/**
+ * Palette text/background values, mirrored from the component-local --log-*
+ * variables below. The viewer needs them in JS to run the contrast fallback
+ * (design D2) without reading computed styles on every row.
+ */
+const LOG_PALETTES: Record<LogStyle, { fg: string; bg: string; err: string }> = {
+  black: { fg: '#e6e9ef', bg: '#0f1115', err: '#f47174' },
+  white: { fg: '#1f2328', bg: '#ffffff', err: '#b42318' },
+  cream: { fg: '#4a4234', bg: '#f2eddf', err: '#a63d40' },
+}
+
+interface SpanStyle {
+  color?: string
+  background?: string
+  fontWeight?: string
+}
 
 @customElement('ak-log-viewer')
 export class AkLogViewer extends LitElement {
@@ -44,6 +77,13 @@ export class AkLogViewer extends LitElement {
   @state() private stream: StreamId = 0
   @state() following = true
   @state() entryCount = 0
+  /**
+   * The daemon's ring-buffer cap (`daemon.log_buffer_lines`, design D5), `null`
+   * while the projection has not arrived. When it is lower than `MAX_ENTRIES`
+   * the daemon buffer is the effective bound and `.meta` says so.
+   */
+  @state() private daemonCap: number | null = null
+  private storeUnsub: (() => void) | null = null
   private entries: LogEntry[] = []
   /** Partial line carried between frames (frames split mid-line). */
   private carry: string[] = []
@@ -56,6 +96,30 @@ export class AkLogViewer extends LitElement {
   private logListener: LogListener | null = null
   private unsubscribeGap: (() => void) | null = null
   private scroller: HTMLElement | null = null
+  /**
+   * Manual refresh clears the view, which clamps the scroll offset and fires
+   * a scroll event; that event must not be read as "user reached the bottom"
+   * (webui-ui: 暂停跟随时手动刷新 — following stays off). Each programmatic
+   * scroll below (clearing, then re-anchoring) produces at most one event, so
+   * exactly one is swallowed per move.
+   */
+  private swallowNextScroll = false
+  /**
+   * Reading position captured before a manual refresh, as a fraction of the
+   * scrollable range (`scrollTop / (scrollHeight - clientHeight)`). An
+   * absolute offset cannot survive the clear (the browser clamps it to 0), so
+   * `paint` re-applies this ratio against the tail's new range. `null` when no
+   * restore is pending.
+   */
+  private pendingScrollRatio: number | null = null
+  /** Per-entry parse cache: only newly appended lines are parsed (design D2). */
+  private readonly segmentCache = new WeakMap<LogEntry, AnsiSegment[]>()
+  /** Current in-buffer search term (design D3: never leaves the client). */
+  private query = ''
+  /** `<mark>` elements in DOM order, collected after every (re)render. */
+  private highlights: HTMLElement[] = []
+  /** Index into `matches` of the active jump target, `-1` when none. */
+  private activeIndex = -1
 
   static styles = css`
     /* Inner scrollers share the page's scrollbar look (控件同源). */
@@ -78,6 +142,11 @@ export class AkLogViewer extends LitElement {
       --log-fg: #e6e9ef;
       --log-err: #f47174;
       --log-gap: #ff9457;
+      /* Search highlight tints: semi-transparent amber works on all three
+         palettes without forcing a foreground colour, so ANSI colours survive
+         in a marked run (webui-ui: 搜索高亮与跳转). */
+      --log-mark: rgba(242, 193, 78, 0.32);
+      --log-mark-active: rgba(242, 193, 78, 0.72);
       background: var(--log-bg);
     }
     :host([data-log-palette='white']) {
@@ -197,6 +266,88 @@ export class AkLogViewer extends LitElement {
       font-size: var(--ak-fs-xs);
       cursor: pointer;
     }
+    /* Manual refresh (webui-ui: 暂停跟随时手动刷新) and the copy/download
+       pair (webui-ui: 复制 / 下载当前缓冲) share one control look, so the
+       toolbar stays on a single baseline. */
+    .refresh,
+    .copy,
+    .download {
+      height: var(--ak-control-h);
+      padding: 0 var(--ak-space-2);
+      box-sizing: border-box;
+      background: var(--ak-surface-2);
+      color: var(--ak-text);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-sm, 6px);
+      font: inherit;
+      font-size: var(--ak-fs-xs);
+      cursor: pointer;
+    }
+    .refresh:hover:not(:disabled),
+    .copy:hover:not(:disabled),
+    .download:hover:not(:disabled) {
+      border-color: var(--ak-border-strong);
+      color: var(--ak-text-bright);
+    }
+    .refresh:focus-visible,
+    .copy:focus-visible,
+    .download:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
+    }
+    /* Scope marker: copy/download cover the retained buffer only. */
+    .buffer-note {
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-xs);
+      white-space: nowrap;
+    }
+    /* In-buffer search (webui-ui: 当前缓冲内的文本搜索). Same control height
+       and surface as the other toolbar controls. */
+    .search-input {
+      height: var(--ak-control-h);
+      padding: 0 var(--ak-space-2);
+      box-sizing: border-box;
+      width: 168px;
+      max-width: 40vw;
+      background: var(--ak-surface-2);
+      color: var(--ak-text);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-sm, 6px);
+      font: inherit;
+      font-size: var(--ak-fs-xs);
+    }
+    .search-input:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
+      border-color: var(--ak-border-strong);
+    }
+    .search-nav {
+      height: var(--ak-control-h);
+      padding: 0 var(--ak-space-2);
+      box-sizing: border-box;
+      background: var(--ak-surface-2);
+      color: var(--ak-text);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-sm, 6px);
+      font: inherit;
+      font-size: var(--ak-fs-xs);
+      cursor: pointer;
+    }
+    .search-nav:hover:not(:disabled) {
+      border-color: var(--ak-border-strong);
+      color: var(--ak-text-bright);
+    }
+    .search-nav:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
+    }
+    .search-count {
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-xs);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      min-width: 3.5em;
+    }
     .spacer {
       flex: 1;
     }
@@ -210,6 +361,9 @@ export class AkLogViewer extends LitElement {
       flex: 1;
       overflow-y: auto;
       min-height: 0;
+      /* offsetParent for the rows: search jumps read row.offsetTop, which is
+         only relative to the scroller's own content when it is positioned. */
+      position: relative;
       padding: var(--ak-space-2) var(--ak-space-3);
       font-family: var(--ak-font-mono, monospace);
       font-size: var(--ak-fs-sm);
@@ -224,6 +378,17 @@ export class AkLogViewer extends LitElement {
     .row[data-stream='1'] {
       /* stderr stays in the red family on every palette. */
       color: var(--log-err);
+    }
+    /* Search highlights: text stays a text node inside the <mark>; only the
+       tint changes (webui-ui: 搜索高亮与跳转 — 不得以 innerHTML 承载日志). */
+    .row mark {
+      background: var(--log-mark);
+      color: inherit;
+      border-radius: 2px;
+    }
+    .row mark[data-active] {
+      background: var(--log-mark-active);
+      outline: 1px solid var(--log-mark-active);
     }
     .gap-row {
       display: flex;
@@ -244,10 +409,15 @@ export class AkLogViewer extends LitElement {
   connectedCallback(): void {
     super.connectedCallback()
     this.attachLogRouting()
+    // The effective buffer cap rides the daemon projection (design D5).
+    this.storeUnsub = this.store.subscribe(() => this.syncDaemonCap())
+    this.syncDaemonCap()
   }
 
   disconnectedCallback(): void {
     this.detachLogRouting()
+    this.storeUnsub?.()
+    this.storeUnsub = null
     if (this.renderTimer) clearTimeout(this.renderTimer)
     super.disconnectedCallback()
   }
@@ -260,13 +430,8 @@ export class AkLogViewer extends LitElement {
     }
     if (changed.has('program')) {
       // Program switched: drop the old stream's content and resubscribe.
-      this.entries = []
-      this.pending = []
-      this.carry = []
-      this.evicted = 0
-      this.evictedHeight = 0
-      this.entryCount = 0
-      this.scroller?.querySelectorAll('.row, .gap-row').forEach((n) => n.remove())
+      this.clearContent()
+      this.resetSearch()
       this.resubscribe()
       if (this.following) this.scrollToBottom()
     }
@@ -302,17 +467,85 @@ export class AkLogViewer extends LitElement {
     this.store.subscribeLogs(this.program, this.stream)
   }
 
+  /** Mirror `daemon.log_buffer_lines`; missing / malformed values mean "no projection". */
+  private syncDaemonCap(): void {
+    const raw = this.store.getSnapshot().doc?.daemon?.log_buffer_lines
+    const next = typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null
+    if (next !== this.daemonCap) this.daemonCap = next
+  }
+
+  /**
+   * Toolbar line-count text (webui-ui: 工具栏的行数说明): the retained line
+   * count plus the effective cap — the daemon ring when it is the smaller
+   * bound (design D5), the viewer's own `MAX_ENTRIES` otherwise.
+   */
+  private metaText(): string {
+    const cap = this.daemonCap
+    const capText =
+      cap !== null && cap < MAX_ENTRIES
+        ? `生效上限 ${cap} 行（守护缓冲）`
+        : `缓冲上限 ${MAX_ENTRIES} 行`
+    return `${this.entryCount} 行 · ${capText}`
+  }
+
   private setStream(s: StreamId): void {
     if (this.stream === s) return
     this.store.unsubscribeLogs(this.program, this.stream)
     this.stream = s
+    this.clearContent()
+    this.resetSearch()
+    this.resubscribe()
+  }
+
+  /** Drop the retained snapshot: entries, partial carry and painted rows. */
+  private clearContent(): void {
     this.entries = []
     this.pending = []
     this.carry = []
     this.evicted = 0
     this.evictedHeight = 0
     this.entryCount = 0
+    this.pendingScrollRatio = null
+    this.highlights = []
+    this.activeIndex = -1
     this.scroller?.querySelectorAll('.row, .gap-row').forEach((n) => n.remove())
+    this.updateSearchState()
+  }
+
+  /** Clear the search term (program / stream switch) and its highlight. */
+  private resetSearch(): void {
+    this.query = ''
+    const input = this.renderRoot.querySelector<HTMLInputElement>('input.search-input')
+    if (input) input.value = ''
+    this.highlights = []
+    this.activeIndex = -1
+    this.updateSearchState()
+  }
+
+  /**
+   * Manual refresh while following is paused (webui-ui: 暂停跟随时手动刷新).
+   * A fresh subscribe makes the server replay the stream's current tail, so
+   * the stale snapshot is dropped first (no duplicated rows). Following stays
+   * off and the user's reading position is not yanked to the bottom: because
+   * clearing collapses the content (the browser clamps `scrollTop` to 0), the
+   * position is captured as a ratio of the scrollable range and re-applied to
+   * the tail's range once it is painted. A bottom-anchored view stays at the
+   * bottom. While following the stream is already live, so the control is
+   * inert and issues no request.
+   */
+  private onRefresh(): void {
+    if (this.following || !this.program) return
+    const scroller = this.scroller
+    const range = scroller ? scroller.scrollHeight - scroller.clientHeight : 0
+    const ratio =
+      scroller && range > 0
+        ? Math.min(1, Math.max(0, scroller.scrollTop / range))
+        : null
+    this.swallowNextScroll = true
+    this.store.unsubscribeLogs(this.program, this.stream)
+    // Clears the snapshot (and any stale pending ratio) before re-arming it.
+    this.clearContent()
+    this.pendingScrollRatio = ratio
     this.resubscribe()
   }
 
@@ -358,20 +591,7 @@ export class AkLogViewer extends LitElement {
     const wasFollowing = this.following
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40
     const frag = document.createDocumentFragment()
-    for (const e of batch) {
-      if (e.kind === 'line') {
-        const row = document.createElement('div')
-        row.className = 'row'
-        row.dataset.stream = String(this.stream)
-        row.textContent = e.text
-        frag.appendChild(row)
-      } else {
-        const row = document.createElement('div')
-        row.className = 'gap-row'
-        row.textContent = `⏭ 跳过 ${e.skipped.toLocaleString()} 行（输出过快，实时流已截断；文件与缓冲完整）`
-        frag.appendChild(row)
-      }
-    }
+    for (const e of batch) frag.appendChild(this.buildRow(e))
     // Compensate scroll when the user is reading history and old rows were
     // evicted (webui-ui: 翻阅时高流量不拉回).
     if (!wasFollowing && this.evicted > 0) {
@@ -384,8 +604,184 @@ export class AkLogViewer extends LitElement {
     const rows = scroller.querySelectorAll('.row, .gap-row')
     const overflow = rows.length - MAX_ENTRIES
     for (let i = 0; i < overflow; i++) rows[i]?.remove()
-    if (wasFollowing && atBottom) this.scrollToBottom()
+    // Re-anchor the reading position captured by a manual refresh against the
+    // tail's own range (webui-ui: 暂停跟随时手动刷新). The programmatic move
+    // fires a scroll event, which must not re-enable following — swallow it.
+    const restoreRatio = this.pendingScrollRatio
+    if (restoreRatio !== null) {
+      this.pendingScrollRatio = null
+      const range = scroller.scrollHeight - scroller.clientHeight
+      this.swallowNextScroll = true
+      scroller.scrollTop = range > 0 ? Math.round(restoreRatio * range) : 0
+    }
+    // While searching the viewport belongs to the user (webui-ui: 搜索不打断
+    // 浏览) — never pull it back to the newest line.
+    if (wasFollowing && atBottom && this.query === '') this.scrollToBottom()
+    if (this.query !== '') this.refreshMatches()
     this.entryCount = this.entries.length
+  }
+
+  /**
+   * Build one painted row with controlled DOM: text always goes through
+   * `textContent`, colours through `style.*`, never `innerHTML` (design D2).
+   */
+  private buildRow(e: LogEntry): HTMLElement {
+    const row = document.createElement('div')
+    if (e.kind === 'gap') {
+      row.className = 'gap-row'
+      row.textContent = `⏭ 跳过 ${e.skipped.toLocaleString()} 行（输出过快，实时流已截断；文件与缓冲完整）`
+      return row
+    }
+    row.className = 'row'
+    row.dataset.stream = String(this.stream)
+    for (const seg of this.segmentsFor(e)) {
+      this.appendSegment(row, seg)
+    }
+    return row
+  }
+
+  private segmentsFor(e: Extract<LogEntry, { kind: 'line' }>): AnsiSegment[] {
+    let segments = this.segmentCache.get(e)
+    if (!segments) {
+      segments = parseAnsi(e.text)
+      this.segmentCache.set(e, segments)
+    }
+    return segments
+  }
+
+  /** Resolve one segment to render style, applying the contrast fallback. */
+  private segmentStyle(seg: AnsiSegment): SpanStyle {
+    const palette = LOG_PALETTES[this.palette]
+    const base = this.stream === 1 ? palette.err : palette.fg
+    const background = seg.bg ?? palette.bg
+    return {
+      color: readableForeground(seg.fg, background, base),
+      background: seg.bg,
+      fontWeight: seg.bold ? '700' : undefined,
+    }
+  }
+
+  private appendSegment(parent: HTMLElement, seg: AnsiSegment): void {
+    const style = this.segmentStyle(seg)
+    const query = this.query
+    if (query === '' || seg.text === '') {
+      parent.appendChild(this.styledText(seg.text, style, false))
+      return
+    }
+    const haystack = seg.text.toLowerCase()
+    const needle = query.toLowerCase()
+    let from = 0
+    let idx = haystack.indexOf(needle, from)
+    if (idx === -1) {
+      parent.appendChild(this.styledText(seg.text, style, false))
+      return
+    }
+    while (idx !== -1) {
+      if (idx > from) parent.appendChild(this.styledText(seg.text.slice(from, idx), style, false))
+      parent.appendChild(
+        this.styledText(seg.text.slice(idx, idx + needle.length), style, true),
+      )
+      from = idx + needle.length
+      idx = haystack.indexOf(needle, from)
+    }
+    if (from < seg.text.length) parent.appendChild(this.styledText(seg.text.slice(from), style, false))
+  }
+
+  private styledText(text: string, style: SpanStyle, highlight: boolean): HTMLElement {
+    // Matches become <mark>; both carry only a text node. Highlights keep the
+    // ANSI background out of the tint so the mark stays readable.
+    const el = document.createElement(highlight ? 'mark' : 'span')
+    if (style.color) el.style.color = style.color
+    if (style.background && !highlight) el.style.backgroundColor = style.background
+    if (style.fontWeight) el.style.fontWeight = style.fontWeight
+    el.textContent = text
+    return el
+  }
+
+  /** Re-render every row from `entries` (search term changed, unchanged text). */
+  private renderAll(): void {
+    const scroller = this.scroller
+    if (!scroller) return
+    const prevTop = scroller.scrollTop
+    this.pending = []
+    this.evicted = 0
+    this.evictedHeight = 0
+    scroller.querySelectorAll('.row, .gap-row').forEach((n) => n.remove())
+    const frag = document.createDocumentFragment()
+    for (const e of this.entries) frag.appendChild(this.buildRow(e))
+    this.swallowNextScroll = true
+    scroller.appendChild(frag)
+    scroller.scrollTop = prevTop
+    this.refreshMatches()
+  }
+
+  /** Recollect highlight targets after a paint / full re-render. */
+  private refreshMatches(): void {
+    const scroller = this.scroller
+    this.highlights = scroller ? [...scroller.querySelectorAll<HTMLElement>('mark')] : []
+    if (this.activeIndex >= this.highlights.length) this.activeIndex = this.highlights.length - 1
+    this.applyActive()
+    this.updateSearchState()
+  }
+
+  private applyActive(): void {
+    this.highlights.forEach((mark, i) => mark.toggleAttribute('data-active', i === this.activeIndex))
+  }
+
+  private onSearchInput = (e: Event): void => {
+    this.query = (e.target as HTMLInputElement).value
+    // Searching is browsing: following yields so incoming lines cannot yank
+    // the viewport to the bottom (webui-ui: 搜索不打断浏览).
+    if (this.query !== '' && this.following) this.following = false
+    this.renderAll()
+  }
+
+  private onSearchKeydown = (e: KeyboardEvent): void => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      this.jump(e.shiftKey ? -1 : 1)
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      this.query = ''
+      ;(e.target as HTMLInputElement).value = ''
+      this.renderAll()
+    }
+  }
+
+  /** Cycle to the next (+1) / previous (-1) match, then scroll it into view. */
+  private jump(dir: 1 | -1): void {
+    const total = this.highlights.length
+    if (total === 0) return
+    this.activeIndex =
+      this.activeIndex < 0
+        ? dir > 0
+          ? 0
+          : total - 1
+        : (this.activeIndex + dir + total) % total
+    this.applyActive()
+    this.scrollToActive()
+    this.updateSearchState()
+  }
+
+  private scrollToActive(): void {
+    const scroller = this.scroller
+    const mark = this.highlights[this.activeIndex]
+    const row = mark?.closest<HTMLElement>('.row')
+    if (!scroller || !row) return
+    // Position the target near the top third of the viewport; never at the
+    // bottom (webui-ui: 搜索与跳转不把视口拉回底部).
+    const margin = Math.max(0, scroller.clientHeight / 3)
+    scroller.scrollTop = Math.max(0, row.offsetTop - margin)
+  }
+
+  private updateSearchState(): void {
+    const count = this.renderRoot.querySelector('.search-count')
+    if (!count) return
+    const total = this.highlights.length
+    if (this.query === '') count.textContent = ''
+    else if (total === 0) count.textContent = '无匹配'
+    else if (this.activeIndex >= 0) count.textContent = `${this.activeIndex + 1}/${total}`
+    else count.textContent = `${total} 处`
   }
 
   private scrollToBottom(): void {
@@ -394,6 +790,11 @@ export class AkLogViewer extends LitElement {
   }
 
   private onScroll = (): void => {
+    // Ignore the scroll event produced by a manual refresh clearing the view.
+    if (this.swallowNextScroll) {
+      this.swallowNextScroll = false
+      return
+    }
     const scroller = this.scroller
     if (!scroller) return
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40
@@ -417,6 +818,28 @@ export class AkLogViewer extends LitElement {
     // and persists for the next visit (webui-ui: 档位切换即时生效且持久).
     this.palette = value
     saveLogStyle(value)
+  }
+
+  /** Copy the buffer as plain text (webui-ui: 复制结果 MUST 为纯文本). */
+  private onCopy = (): void => {
+    void writeClipboard(bufferedPlainText(this.entries))
+  }
+
+  /** Download the buffer as raw bytes with ANSI preserved (webui-ui: 下载结果 MUST 为原始字节). */
+  private onDownload = (): void => {
+    const blob = new Blob([bufferedRawText(this.entries)], {
+      type: 'text/plain;charset=utf-8',
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = logDownloadName(this.program, this.stream, new Date())
+    link.rel = 'noopener'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    // Release the blob URL after the download manager has taken it.
+    setTimeout(() => URL.revokeObjectURL(url), 0)
   }
 
   render() {
@@ -452,8 +875,64 @@ export class AkLogViewer extends LitElement {
             )}
           </select>
         </label>
+        <button
+          class="refresh"
+          type="button"
+          title=${this.following ? '跟随中自动更新' : '重新获取最新日志'}
+          aria-label="刷新日志"
+          @click=${this.onRefresh}
+        >
+          刷新
+        </button>
+        <button
+          class="copy"
+          type="button"
+          title="仅复制当前缓冲（纯文本，不含 ANSI 控制序列）"
+          aria-label="复制当前缓冲为纯文本"
+          @click=${this.onCopy}
+        >
+          复制
+        </button>
+        <button
+          class="download"
+          type="button"
+          title="仅下载当前缓冲（原始字节，保留 ANSI 控制序列）"
+          aria-label="下载当前缓冲为原始字节"
+          @click=${this.onDownload}
+        >
+          下载
+        </button>
+        <span class="buffer-note">仅当前缓冲</span>
+        <input
+          class="search-input"
+          type="search"
+          placeholder="搜索缓冲"
+          aria-label="搜索日志缓冲"
+          .value=${this.query}
+          @input=${this.onSearchInput}
+          @keydown=${this.onSearchKeydown}
+        />
+        <button
+          class="search-nav prev"
+          type="button"
+          title="上一处"
+          aria-label="上一处匹配"
+          @click=${() => this.jump(-1)}
+        >
+          ↑
+        </button>
+        <button
+          class="search-nav next"
+          type="button"
+          title="下一处"
+          aria-label="下一处匹配"
+          @click=${() => this.jump(1)}
+        >
+          ↓
+        </button>
+        <span class="search-count" aria-live="polite"></span>
         <span class="spacer"></span>
-        <span class="meta">${this.entryCount} 行 · 缓冲上限 ${MAX_ENTRIES} 行</span>
+        <span class="meta">${this.metaText()}</span>
       </div>
       <div
         class="scroller"
@@ -462,6 +941,62 @@ export class AkLogViewer extends LitElement {
         aria-live=${this.following ? 'polite' : 'off'}
       ></div>
     `
+  }
+}
+
+/** Real log lines in the retained buffer (gap markers carry no source text). */
+function bufferedLines(entries: LogEntry[]): string[] {
+  return entries.flatMap((e) => (e.kind === 'line' ? [e.text] : []))
+}
+
+/** Clipboard text for the current buffer: plain lines, ANSI stripped (design D4). */
+export function bufferedPlainText(entries: LogEntry[]): string {
+  return bufferedLines(entries).map(stripAnsi).join('\n')
+}
+
+/** Download text for the current buffer: raw lines, ANSI preserved (design D4). */
+export function bufferedRawText(entries: LogEntry[]): string {
+  const lines = bufferedLines(entries)
+  return lines.length === 0 ? '' : `${lines.join('\n')}\n`
+}
+
+/** Download filename `<program>-<stdout|stderr>-<YYYYMMDD-HHmmss>.log` (design D4). */
+export function logDownloadName(program: string, stream: StreamId, at: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp =
+    `${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}` +
+    `-${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`
+  const name = program.replace(/[^\w.-]+/g, '_') || 'program'
+  return `${name}-${stream === 0 ? 'stdout' : 'stderr'}-${stamp}.log`
+}
+
+/**
+ * Clipboard write with a legacy fallback: the async Clipboard API exists only
+ * in secure contexts (localhost counts), while the console may be reached over
+ * plain HTTP on a LAN address.
+ */
+async function writeClipboard(text: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return
+    }
+  } catch {
+    // Fall through to the selection-based copy.
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.top = '-1000px'
+  document.body.appendChild(area)
+  area.select()
+  try {
+    document.execCommand('copy')
+  } catch {
+    // Nothing else to try; the user can still select the text by hand.
+  } finally {
+    area.remove()
   }
 }
 

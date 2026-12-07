@@ -15,6 +15,7 @@ import { customElement, state } from 'lit/decorators.js'
 import { matchRoute, navigate, type RouteDef } from './router.js'
 import { ConsoleController, consoleStore } from './lib/store.js'
 import { isStandalone, type ProgramInfo } from './lib/types.js'
+import { getThemeMode, setThemeMode, type ThemeMode } from './theme.js'
 import { scrollbarStyles } from './styles/shared.js'
 
 // Views (side-effect imports register the custom elements).
@@ -38,6 +39,14 @@ export const ROUTES: RouteDef[] = [
   { id: 'standalone', pattern: '/program/:program' },
 ]
 
+/** Theme-mode labels: the brand slot's three-way switch (design D4). */
+const THEME_LABELS: Record<ThemeMode, string> = {
+  system: '跟随系统',
+  dark: '暗',
+  light: '亮',
+}
+const THEME_MODES: ThemeMode[] = ['system', 'dark', 'light']
+
 @customElement('ak-app')
 export class AkApp extends LitElement {
   private console = new ConsoleController(this, consoleStore)
@@ -45,12 +54,21 @@ export class AkApp extends LitElement {
   @state() private routeId: string = 'dashboard'
   /** About dialog visibility (show-build-version D3/D4). */
   @state() private versionDialogOpen = false
+  /** Narrow-screen drawer state: collapsed by default (design D3). */
+  @state() private navOpen = false
+  /** Current theme mode, mirrored into the brand slot's switch (design D4). */
+  @state() private themeMode: ThemeMode = getThemeMode()
 
   private params: Record<string, string> = {}
   /** Set while a removal-driven redirect is queued (one shot). */
   private redirecting = false
   private onNavigateBound: () => void = () => {}
   private onClick: (e: MouseEvent) => void = () => {}
+  /** Esc closes the narrow-screen drawer and returns focus to its toggle. */
+  private onKeydown: (e: KeyboardEvent) => void = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || !this.navOpen) return
+    this.closeNav()
+  }
 
   static styles = css`
     /* Inner scrollers share the page's scrollbar look (控件同源). */
@@ -136,14 +154,62 @@ export class AkApp extends LitElement {
       font-size: var(--ak-fs-xs, 12px);
       color: var(--ak-text-dim);
       cursor: pointer;
+      border-radius: var(--ak-radius-sm);
+      /* Discoverability (design D4): it is a double-click target, so the
+         pointer cursor and a hover/focus underline say so — hover/focus
+         brighten, never dim. */
     }
-    .version:hover {
-      color: var(--ak-text-dim);
+    .version:hover,
+    .version:focus-visible {
+      color: var(--ak-text);
+      text-decoration: underline;
+      text-underline-offset: 3px;
     }
     .version:focus-visible {
       outline: var(--ak-focus-ring, 1px solid #7c86ff);
       outline-offset: 2px;
-      border-radius: var(--ak-radius-sm);
+    }
+    /* Three-way theme switch in the brand slot; visible on narrow, unlike version. */
+    .theme-switch {
+      display: inline-flex;
+      gap: 2px;
+      margin-left: calc(var(--ak-space-2) + 28px + var(--ak-space-3));
+      padding: 2px;
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-full);
+      background: var(--ak-surface-2);
+      box-sizing: border-box;
+    }
+    .theme-btn {
+      appearance: none;
+      border: none;
+      background: none;
+      color: var(--ak-text-dim);
+      font: inherit;
+      font-size: var(--ak-fs-xs, 12px);
+      line-height: 1;
+      padding: 0 var(--ak-space-2);
+      min-height: calc(var(--ak-control-h, 32px) - 8px);
+      border-radius: var(--ak-radius-full);
+      cursor: pointer;
+    }
+    .theme-btn:hover {
+      color: var(--ak-text);
+    }
+    .theme-btn[aria-pressed='true'] {
+      background: var(--ak-accent-soft);
+      color: var(--ak-accent-hover);
+    }
+    .theme-btn:focus-visible {
+      outline: var(--ak-focus-ring, 1px solid #7c86ff);
+      outline-offset: 2px;
+    }
+    /* Narrow-screen top bar: the toggle replaces the always-on tree. */
+    .nav-toggle {
+      display: none;
+    }
+    .nav-scrim {
+      display: none;
     }
     main {
       flex: 1;
@@ -160,6 +226,24 @@ export class AkApp extends LitElement {
     }
     ak-overview-bar {
       flex: 0 0 auto;
+    }
+    /* Degraded-transport banners (webui-ui: 状态实时刷新 / 后端不可达降级).
+       Shell-level so every route shares the same single prompt; tone lives in
+       the border, explanatory text on the regular token for 4.5:1. */
+    .banner {
+      flex: 0 0 auto;
+      padding: var(--ak-space-2) var(--ak-space-3);
+      border-radius: var(--ak-radius-sm);
+      font-size: var(--ak-fs-sm);
+      background: var(--ak-surface);
+      color: var(--ak-text);
+      border: 1px solid var(--ak-border);
+    }
+    .banner[data-mode='poll'] {
+      border-color: var(--ak-status-working-border, var(--ak-border));
+    }
+    .banner[data-mode='offline'] {
+      border-color: var(--ak-status-failed-border);
     }
     .outlet {
       flex: 1;
@@ -193,13 +277,16 @@ export class AkApp extends LitElement {
       :host {
         flex-direction: column;
       }
+      /* Nav is the top bar; the tree returns as an overlay drawer (design D3). */
       nav {
-        position: static;
+        position: relative;
+        z-index: 20;
         height: auto;
         width: auto;
+        overflow: visible;
         border-right: none;
         border-bottom: 1px solid var(--ak-border);
-        padding: var(--ak-space-3) var(--ak-space-4);
+        padding: var(--ak-space-2) var(--ak-space-4) var(--ak-space-3);
       }
       main {
         /* Still the only horizontal padding, just tighter on narrow screens. */
@@ -207,6 +294,77 @@ export class AkApp extends LitElement {
       }
       .version {
         display: none;
+      }
+      /* Brand row keeps the theme switch beside it (4.3: never hidden). */
+      .brand-block {
+        flex-direction: row;
+        align-items: center;
+        gap: var(--ak-space-2);
+        flex-wrap: wrap;
+        position: relative;
+        z-index: 22;
+      }
+      .theme-switch {
+        margin-left: auto;
+      }
+      .nav-toggle {
+        display: flex;
+        position: relative;
+        z-index: 22;
+        align-items: center;
+        gap: var(--ak-space-2);
+        width: 100%;
+        margin-top: var(--ak-space-2);
+        min-height: var(--ak-control-h, 32px);
+        padding: 0 var(--ak-space-2);
+        border: 1px solid var(--ak-border);
+        border-radius: var(--ak-radius-md);
+        background: var(--ak-surface-2);
+        color: var(--ak-text);
+        font: inherit;
+        font-size: var(--ak-fs-md, 14px);
+        text-align: left;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .nav-toggle .chevron {
+        flex: 0 0 auto;
+        color: var(--ak-text-dim);
+      }
+      .nav-current {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--ak-text-dim);
+      }
+      /* Collapsed: the tree leaves the flow; open: an overlay drawer below the bar. */
+      .tree {
+        display: none;
+        margin-top: 0;
+      }
+      nav[data-nav-open='true'] .tree {
+        display: block;
+        position: absolute;
+        top: 100%;
+        left: 0;
+        right: 0;
+        z-index: 21;
+        max-height: 70vh;
+        overflow-y: auto;
+        padding: var(--ak-space-3) var(--ak-space-3) var(--ak-space-4);
+        background: var(--ak-surface);
+        border-bottom: 1px solid var(--ak-border);
+        box-shadow: var(--ak-shadow-2);
+        box-sizing: border-box;
+      }
+      nav[data-nav-open='true'] .nav-scrim {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: 19;
+        background: rgba(0, 0, 0, 0.42);
       }
     }
   `
@@ -229,12 +387,14 @@ export class AkApp extends LitElement {
     }
     window.addEventListener('popstate', this.onNavigateBound)
     document.addEventListener('click', this.onClick)
+    document.addEventListener('keydown', this.onKeydown)
     this.onNavigate()
   }
 
   disconnectedCallback(): void {
     window.removeEventListener('popstate', this.onNavigateBound)
     document.removeEventListener('click', this.onClick)
+    document.removeEventListener('keydown', this.onKeydown)
     super.disconnectedCallback()
   }
 
@@ -297,6 +457,39 @@ export class AkApp extends LitElement {
     return this.console.snapshot.doc?.programs.filter((p) => p.app === app) ?? []
   }
 
+  /** Human label for the collapsed top bar: the currently selected node. */
+  private currentNavLabel(): string {
+    const app = decodeURIComponent(this.params['app'] ?? '')
+    const program = decodeURIComponent(this.params['program'] ?? '')
+    if (this.routeId === 'program') return app ? `${app} / ${program}` : program
+    if (this.routeId === 'app') return app
+    if (this.routeId === 'standalone') return program
+    return '总览'
+  }
+
+  private toggleNav(): void {
+    this.navOpen = !this.navOpen
+  }
+
+  /** Close the narrow-screen drawer; return focus to the control that opened it. */
+  private closeNav(): void {
+    if (!this.navOpen) return
+    this.navOpen = false
+    this.renderRoot.querySelector<HTMLButtonElement>('.nav-toggle')?.focus()
+  }
+
+  /** A native button already fires `click` on Enter/Space; prevent the double. */
+  private onNavToggleKeydown(e: KeyboardEvent): void {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    e.preventDefault()
+    this.toggleNav()
+  }
+
+  private selectTheme(mode: ThemeMode): void {
+    setThemeMode(mode)
+    this.themeMode = getThemeMode()
+  }
+
   /** Version slot label: the projected daemon version, `v—` before any projection. */
   private versionLabel(): string {
     const version = this.console.snapshot.doc?.daemon.version
@@ -326,7 +519,7 @@ export class AkApp extends LitElement {
   }
 
   protected render(): unknown {
-    const { doc } = this.console.snapshot
+    const { doc, transport } = this.console.snapshot
     const all = doc?.programs ?? []
     // Standalone records belong to no app: they never create an app node (and
     // must never forge one) — the sidebar lists them as top-level programs.
@@ -345,7 +538,7 @@ export class AkApp extends LitElement {
         ? decodeURIComponent(this.params['program'] ?? '')
         : ''
     return html`
-      <nav aria-label="Primary">
+      <nav aria-label="Primary" data-nav-open=${this.navOpen ? 'true' : 'false'}>
         <div class="brand-block">
           <a class="brand" href="/">
             <span class="mark" aria-hidden="true">ak</span>
@@ -363,16 +556,61 @@ export class AkApp extends LitElement {
           >
             ${this.versionLabel()}
           </button>
+          <div class="theme-switch" role="group" aria-label="明暗主题">
+            ${THEME_MODES.map(
+              (mode) => html`
+                <button
+                  type="button"
+                  class="theme-btn"
+                  data-mode=${mode}
+                  aria-pressed=${String(this.themeMode === mode)}
+                  aria-label=${`主题：${THEME_LABELS[mode]}`}
+                  title=${THEME_LABELS[mode]}
+                  @click=${() => this.selectTheme(mode)}
+                >
+                  ${THEME_LABELS[mode]}
+                </button>
+              `,
+            )}
+          </div>
         </div>
+        <button
+          class="nav-toggle"
+          type="button"
+          aria-expanded=${String(this.navOpen)}
+          aria-controls="ak-nav-tree"
+          aria-label=${`导航菜单，当前：${this.currentNavLabel()}`}
+          @click=${() => this.toggleNav()}
+          @keydown=${(e: KeyboardEvent) => this.onNavToggleKeydown(e)}
+        >
+          <span class="chevron" aria-hidden="true">${this.navOpen ? '▾' : '▸'}</span>
+          <span class="nav-current">${this.currentNavLabel()}</span>
+        </button>
+        ${this.navOpen
+          ? html`<div class="nav-scrim" @click=${() => this.closeNav()}></div>`
+          : nothing}
         <ak-console-tree
+          class="tree"
+          id="ak-nav-tree"
           .apps=${apps}
           .standalonePrograms=${standalonePrograms}
           selectedApp=${selectedApp}
           selectedProgram=${selectedProgram}
+          @click=${() => this.closeNav()}
         ></ak-console-tree>
       </nav>
       <main>
         <ak-overview-bar></ak-overview-bar>
+        ${transport === 'poll'
+          ? html`<div class="banner" data-mode="poll" role="status">
+              实时连接已断开 — 正以轮询方式刷新（数据可能略有延迟）
+            </div>`
+          : nothing}
+        ${transport === 'offline'
+          ? html`<div class="banner" data-mode="offline" role="alert">
+              后端不可达 — 显示的是最后已知数据（已过期）；恢复后将自动更新
+            </div>`
+          : nothing}
         <div class="outlet" data-route=${this.routeId}>
           ${this.routeId === 'standalone'
             ? html`<ak-program-detail

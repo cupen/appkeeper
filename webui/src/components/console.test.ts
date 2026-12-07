@@ -99,6 +99,7 @@ function doc(): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 90,
       config_source: '/tmp/appkeeper.toml',
+      log_buffer_lines: 1000,
     },
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
     programs: [

@@ -104,6 +104,24 @@
    * edges cannot diverge (webui-visual-system: 单一内容列与对齐). */
   --ak-gutter: var(--ak-space-5);
 
+  /* Program-table column widths. The single table uses `table-layout: fixed`
+   * and reads every width from here, so the dashboard and an app overview
+   * share one column grid (webui-visual-system: 程序表列宽跨路由一致). The
+   * status column is capped: a long reason wraps inside it instead of
+   * widening the column and squeezing the rest (design D2). The name column
+   * is left auto so it absorbs the leftover width; every other column is
+   * fixed, which is what keeps the cap honest at any viewport. */
+  --ak-col-status: 22rem;
+  --ak-col-count: 72px;
+  --ak-col-uptime: 96px;
+  --ak-col-cpu: 80px;
+  --ak-col-mem: 96px;
+  --ak-col-rate: 88px;
+  --ak-col-ops: 56px;
+  /* Fixed widths above + a readable name column; below this the table
+   * scrolls inside its panel (webui-visual-system: 长文本与溢出). */
+  --ak-table-min: 1100px;
+
   /* Fixed breakpoints (media queries cannot read custom properties — kept
    * here as the written contract): 1120px = overview bar collapses from one
    * row to two; 720px = sidebar collapses above the content column. */

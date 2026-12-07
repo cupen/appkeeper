@@ -57,6 +57,7 @@ function doc(p: ProgramInfo): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 90,
       config_source: '/tmp/appkeeper.toml',
+      log_buffer_lines: 1000,
     },
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
     programs: [p],
@@ -198,5 +199,104 @@ describe('ak-program-detail custom actions', () => {
     )
     const failureNotice = byFailure.el.shadowRoot!.querySelector('.notice[data-tone="info"]')!
     expect(failureNotice.textContent).toBe('上次退出：spawn error: no such file or directory')
+  })
+
+  // -- fix-webui-detail-and-bar-layout 1.1/1.2 -----------------------------
+
+  it('keeps every non-log block at its content height (webui-ui: 指标条不被压缩)', async () => {
+    const { el } = await mount(program())
+    const css = (el.constructor as typeof AkProgramDetail).styles.cssText as string
+    // Every direct child except the log viewer exits the shrink pool. Without
+    // this the metrics strip (`overflow: hidden` → automatic minimum size 0)
+    // is the only block that can be squeezed, and its rows get clipped.
+    expect(css).toMatch(/:host > \*:not\(ak-log-viewer\)\s*\{[^}]*flex:\s*0 0 auto/)
+    // The log viewer then owns the remaining height, spelled with `:host >`
+    // so it out-ranks the (0,1,0) universal selector — otherwise it grows to
+    // its content height instead of filling the rest of the page (design D1).
+    expect(css).toMatch(/:host > ak-log-viewer\s*\{[^}]*flex:\s*1 1 0/)
+    expect(css).toMatch(/:host > ak-log-viewer\s*\{[^}]*min-height:\s*260px/)
+  })
+
+  it('labels a standalone record\'s app segment instead of a `-` placeholder (webui-ui: 散装程序标题行不出现占位符)', async () => {
+    const standalone = await mount(program({ app: '', name: 'adhoc-one' }))
+    const crumb = standalone.el.shadowRoot!.querySelector('.crumb')!
+    expect(crumb.textContent).toBe('散装程序')
+    expect(crumb.textContent).not.toBe('-')
+    expect(standalone.el.shadowRoot!.querySelector('header')!.textContent).not.toMatch(
+      /(^|[\s/])-(?=$|[\s/])/,
+    )
+
+    // App-internal programs keep the breadcrumb link unchanged.
+    document.body.innerHTML = ''
+    const internal = await mount(program({ app: 'demo', name: 'web' }))
+    const link = internal.el.shadowRoot!.querySelector('.crumb')!
+    expect(link.tagName.toLowerCase()).toBe('a')
+    expect(link.textContent).toBe('demo')
+  })
+})
+
+// -- webui-navigation-density-and-theme 5.4: no native dialogs --------------
+
+describe('standalone program removal confirmation (design D5)', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.restoreAllMocks()
+    history.replaceState({}, '', '/')
+  })
+
+  it('confirms through the shared layer and never raises a native dialog', async () => {
+    const p = program({ app: '', name: 'serve', standalone: true })
+    const removeProgram = vi
+      .fn()
+      .mockResolvedValue({ result: 'program[serve] removed; no apply needed' })
+    const setFlash = vi.fn()
+    const store = {
+      getSnapshot: () => ({ doc: doc(p), transport: 'live' as const }),
+      subscribe: () => () => {},
+      start: () => {},
+      isActionRunning: () => false,
+      runAction: vi.fn().mockResolvedValue(null),
+      removeProgram,
+      setFlash,
+    } as unknown as ConsoleStore
+    const nativeConfirm = vi.fn()
+    vi.stubGlobal('confirm', nativeConfirm)
+    history.replaceState({}, '', '/program/serve')
+
+    const el = document.createElement('ak-program-detail') as AkProgramDetail
+    el.store = store
+    el.app = ''
+    el.program = 'serve'
+    document.body.appendChild(el)
+    await el.updateComplete
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+
+    const trigger = el.shadowRoot!.querySelector<HTMLButtonElement>('button[data-kind="remove"]')!
+    expect(trigger.textContent).toContain('移除程序')
+    trigger.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+
+    // The console's own layer names the record and the deletion boundary;
+    // nothing is sent before the confirm button.
+    const layer = el.shadowRoot!.querySelector('ak-confirm') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    const text = layer.shadowRoot.textContent!
+    expect(text).toContain('移除散装程序「serve」')
+    expect(text).toContain('app_dir/adhoc/serve.toml')
+    expect(text).toContain('不会自动停止')
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(removeProgram).not.toHaveBeenCalled()
+
+    layer.shadowRoot.querySelector<HTMLButtonElement>('.confirm-action')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(removeProgram).toHaveBeenCalledTimes(1)
+    expect(removeProgram).toHaveBeenCalledWith('serve')
+    expect(setFlash).toHaveBeenCalledWith('program[serve] removed; no apply needed', true)
+    expect(nativeConfirm).not.toHaveBeenCalled()
+    expect(location.pathname).toBe('/')
   })
 })

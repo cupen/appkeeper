@@ -2,20 +2,22 @@
  * Shared program table (webui-ui: 全局程序总览 / App 概况 / 列表行快捷操作).
  *
  * Presentational and dependency-light: the caller supplies the rows (already
- * scoped/sorted), whether the app column applies and which programs carry a
- * pending change; the component owns the column layout, number alignment,
- * fatal styling, the log-rate window switch in its title bar and the row-tail
- * ⋯ trigger that opens the shared `ak-action-menu` (row right-click opens the
- * same menu — webui-ui: 列表行快捷操作).
+ * scoped/sorted), the optional `groups` view for the dashboard's single
+ * grouped table, and which programs carry a pending change; the component
+ * owns the column grid, number alignment, fatal styling, the log-rate window
+ * switch in its title bar and the row-tail ⋯ trigger that opens the shared
+ * `ak-action-menu` (row right-click opens the same menu — webui-ui: 列表行
+ * 快捷操作).
  *
- * One component for both places is the point (design D6): column widths,
+ * One component for both places is the point (design D6/D1): column widths,
  * placeholders and status rendering cannot drift between the dashboard and
- * an app's overview.
+ * an app's overview. The column grid is shared (`program-columns.ts`), so
+ * both routes resolve the same boundaries.
  *
  * Hooks kept deliberately stable for e2e: rows carry `data-app`,
- * `data-program`, `data-status` and `data-fatal`; the pending marker keeps
- * the `.changed-mark` class; the menu trigger keeps `.op-trigger` +
- * `data-program`.
+ * `data-program`, `data-status` and `data-fatal`; group title rows carry
+ * `.group-row` + `data-group`; the pending marker keeps the `.changed-mark`
+ * class; the menu trigger keeps `.op-trigger` + `data-program`.
  */
 
 import { LitElement, css, html, nothing } from 'lit'
@@ -44,6 +46,7 @@ import {
 } from './action-menu.js'
 import './action-menu.js'
 import './status-badge.js'
+import { PROGRAM_COLUMNS } from './program-columns.js'
 import { scrollbarStyles } from '../styles/shared.js'
 
 export interface ProgramSelectDetail {
@@ -51,12 +54,25 @@ export interface ProgramSelectDetail {
   program: string
 }
 
+/**
+ * One dashboard group: the app's name (empty for the standalone section),
+ * its declared description (hover only) and its rows in display order.
+ */
+export interface ProgramGroup {
+  app: string
+  desc?: string | null
+  programs: ProgramInfo[]
+}
+
 @customElement('ak-program-table')
 export class AkProgramTable extends LitElement {
   /** Rows to render, in the order the caller wants them shown. */
   @property({ type: Array }) programs: ProgramInfo[] = []
-  /** The app column is redundant inside an app view; the dashboard shows it. */
-  @property({ type: Boolean }) showApp = false
+  /**
+   * Grouped mode: one table, one `<tbody>` per group, a title row first
+   * (webui-ui: 全局程序总览). When present, `programs` is ignored.
+   */
+  @property({ type: Array }) groups: ProgramGroup[] = []
   /** Programs carrying a pending (not-yet-applied) config change. */
   @property({ type: Array }) pending: string[] = []
   /** Row-tail quick actions; views may turn them off for a read-only table. */
@@ -80,11 +96,7 @@ export class AkProgramTable extends LitElement {
   @query('ak-action-menu') private menu!: AkActionMenu
   @state() private feedback: { ok: boolean; text: string } | null = null
 
-  /**
-   * The preference is window-wide, but the dashboard renders one table per
-   * app group. Every table exposes the switch, so a change in one must move
-   * the others (webui-ui: 切换即时对全部列表生效).
-   */
+  /** The rate window is window-wide; every surface mirrors the shared choice (webui-ui: 切换即时对全部列表生效). */
   private onExternalRate = (e: Event): void => {
     const value = (e as CustomEvent<RateWindowS>).detail
     if (!RATE_WINDOW_CHOICES_S.includes(value)) return
@@ -190,7 +202,11 @@ export class AkProgramTable extends LitElement {
     }
     table {
       width: 100%;
-      min-width: 680px;
+      min-width: var(--ak-table-min, 1100px);
+      /* Fixed layout + the shared <colgroup> is what keeps every group's
+         column boundaries identical (webui-visual-system: 程序表列宽跨路由
+         一致). Content can no longer widen a column. */
+      table-layout: fixed;
       border-collapse: collapse;
       /* Cell text is body copy: the md step, never below it. */
       font-size: var(--ak-fs-md);
@@ -256,33 +272,53 @@ export class AkProgramTable extends LitElement {
     .name-cell a:hover {
       color: var(--ak-accent-hover);
     }
-    .app-cell {
-      max-width: 20ch;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      color: var(--ak-text-dim);
+    /* Group title row: the app identity lives here, so no row carries a
+       redundant app column (webui-ui: 不渲染冗余应用列). A title row is not
+       a row target — no pointer cursor, no hover fill. */
+    tbody tr.group-row {
+      cursor: default;
     }
-    /* Status column: fixed floor so a word swap never re-flows the table.
-       Badge and reason share one line, so a row with a reason and a row
-       without it have the same height (webui-visual-system: 状态的颜色与形状分工
-       / 行高统一). */
-    .status {
-      min-width: 168px;
-      white-space: nowrap;
+    tbody tr.group-row:hover {
+      background: transparent;
     }
-    /* The reason is ordinary secondary text — never the weakest level, never
-       a smaller step than the row's own type
-       (webui-visual-system: 文字对比度与标签语言 / 状态原因可读). */
-    .status .note {
-      display: inline-block;
-      margin-left: var(--ak-space-2);
-      vertical-align: middle;
+    .group-row th {
+      padding: var(--ak-space-3) var(--ak-space-3);
+      font-size: var(--ak-fs-md);
+      font-weight: 600;
+      color: var(--ak-text-bright);
+      background: var(--ak-surface-2);
+      border-bottom: 1px solid var(--ak-border);
+    }
+    .group-title {
+      margin-right: var(--ak-space-2);
+    }
+    .group-count {
       color: var(--ak-text-dim);
       font-size: var(--ak-fs-sm);
-      white-space: nowrap;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+    /* Status column: a hard cap, so a long reason wraps inside the column
+       instead of pushing every other boundary (design D2 /
+       webui-visual-system: 状态原因不撑宽状态列). */
+    .status {
+      max-width: var(--ak-col-status);
+      white-space: normal;
+    }
+    /* The reason is ordinary secondary text — never the weakest level, never
+       a smaller step than the row's own type. It wraps within the capped
+       column, clamps at two lines and keeps the full text in the title
+       attribute (webui-visual-system: 文字对比度与标签语言 / 长文本与溢出). */
+    .status .note {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      margin-top: var(--ak-space-1);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-sm);
+      white-space: normal;
       overflow: hidden;
-      text-overflow: ellipsis;
-      max-width: 24ch;
+      overflow-wrap: anywhere;
     }
     .changed-mark {
       flex: 0 0 auto;
@@ -302,24 +338,19 @@ export class AkProgramTable extends LitElement {
       padding-left: 0;
       text-align: right;
     }
-    /* The trigger is always visible, weakened by default and strengthened on
-       hover / keyboard focus (design D6). The column width is reserved, so
-       neither state moves the other columns. */
+    /* The trigger is always visible. Its weakened default state is a colour
+       value (dim), never opacity — a translucent glyph would fall below the
+       3:1 non-text contrast floor (webui-visual-system: 图标与控件的非文字
+       对比度). Row hover / keyboard focus strengthen the foreground colour.
+       The column width is reserved, so neither state moves the columns. */
     .row-actions {
       display: inline-flex;
       align-items: center;
       gap: var(--ak-space-1);
-      opacity: 0.45;
-      transition: opacity var(--ak-dur) var(--ak-ease);
     }
-    tbody tr:hover .row-actions,
-    tbody tr:focus-within .row-actions {
-      opacity: 1;
-    }
-    @media (hover: none) {
-      .row-actions {
-        opacity: 1;
-      }
+    tbody tr:hover .op-trigger,
+    tbody tr:focus-within .op-trigger {
+      color: var(--ak-text);
     }
     /* The single ⋯ trigger (webui-ui: 列表行快捷操作) — it opens the shared
        action menu; the destructive confirm lives inside the menu now. */
@@ -331,12 +362,15 @@ export class AkProgramTable extends LitElement {
       border: 1px solid var(--ak-border);
       border-radius: var(--ak-radius-sm);
       background: var(--ak-surface-2);
-      color: var(--ak-text);
+      color: var(--ak-text-dim);
       font: inherit;
       font-size: var(--ak-fs-md);
       line-height: 1;
       letter-spacing: 0.08em;
       cursor: pointer;
+      transition:
+        color var(--ak-dur) var(--ak-ease),
+        border-color var(--ak-dur) var(--ak-ease);
     }
     .op-trigger:hover {
       border-color: var(--ak-border-strong);
@@ -353,11 +387,6 @@ export class AkProgramTable extends LitElement {
       white-space: normal;
     }
   `
-
-  private get columns(): number {
-    // name + (app) + status + restart + uptime + cpu + mem + out + err + ops
-    return this.showApp ? 10 : 9
-  }
 
   /** Log rates only exist while the process runs; stopped rows read "—". */
   private rateOf(p: ProgramInfo, stream: 'out' | 'err'): number | null {
@@ -390,13 +419,6 @@ export class AkProgramTable extends LitElement {
     if (p.state !== 'backoff') return null
     if (!Number.isFinite(p.restart_backoff) || p.restart_backoff <= 0) return null
     return `${p.restart_backoff}s 后重启`
-  }
-
-  /** The APP cell's hover hint: the app name plus the program's fallback
-      description (`program_desc`, else the owning record's `description`). */
-  private appCellTitle(p: ProgramInfo): string {
-    const desc = p.program_desc ?? p.description
-    return desc ? `${p.app} — ${desc}` : p.app
   }
 
   /** A standalone record has no app segment in its detail route. */
@@ -519,6 +541,90 @@ export class AkProgramTable extends LitElement {
     </span>`
   }
 
+  /** Total rows, so the caption is right in both modes. */
+  private get rowCount(): number {
+    if (this.groups.length > 0) {
+      return this.groups.reduce((n, g) => n + g.programs.length, 0)
+    }
+    return this.programs.length
+  }
+
+  private renderRow(p: ProgramInfo, pending: Set<string>) {
+    return html`<tr
+      data-app=${p.app}
+      data-program=${p.name}
+      data-status=${p.state}
+      data-fatal=${p.state === 'fatal'}
+      @click=${(e: MouseEvent) => this.onRowClick(e, p)}
+      @contextmenu=${(e: MouseEvent) => this.onRowContextmenu(e, p)}
+    >
+      <td class="name">
+        <span class="name-cell">
+          <a
+            href=${this.detailPath(p)}
+            title=${p.name}
+            @click=${(e: MouseEvent) => this.onNameClick(e, p)}
+            >${p.name}</a
+          >
+          ${pending.has(p.name)
+            ? html`<span class="changed-mark">待应用</span>`
+            : nothing}
+        </span>
+      </td>
+      <td class="status">
+        <ak-status-badge slug=${p.state} label=${stateLabel(p.state)}></ak-status-badge>
+        ${this.backoffNote(p)
+          ? html`<span class="note backoff-note" title=${this.backoffNote(p)!}
+              >${this.backoffNote(p)}</span
+            >`
+          : nothing}
+        ${p.wait_reason
+          ? html`<span class="note" title=${p.wait_reason}>${p.wait_reason}</span>`
+          : nothing}
+        ${p.fatal_reason
+          ? html`<span class="note" title=${p.fatal_reason}>${p.fatal_reason}</span>`
+          : nothing}
+      </td>
+      <td class="num">${p.total_exits}</td>
+      <td class="num">${this.uptimeOf(p)}</td>
+      <td class="num">${formatPercent(p.cpu_percent)}</td>
+      <td class="num">${formatBytes(p.mem_bytes)}</td>
+      <td class="num">${formatRate(this.rateOf(p, 'out'))}</td>
+      <td class="num">${formatRate(this.rateOf(p, 'err'))}</td>
+      <td class="ops">${this.renderActions(p)}</td>
+    </tr>`
+  }
+
+  private renderEmpty() {
+    return html`<tr class="empty-row">
+      <td class="empty-cell" colspan=${PROGRAM_COLUMNS.length}>${this.emptyText}</td>
+    </tr>`
+  }
+
+  /**
+   * Grouped body: one `<tbody>` per app with a title row first; the standalone
+   * section is the group whose `app` is empty (title 「散装程序」, never a
+   * forged app name).
+   */
+  private renderGroups(pending: Set<string>) {
+    if (this.groups.length === 0) return html`<tbody>${this.renderEmpty()}</tbody>`
+    return this.groups.map((g) => {
+      const title = g.app || '散装程序'
+      return html`<tbody data-group=${g.app || 'standalone'}>
+        <tr
+          class="group-row"
+          title=${g.desc ? `${title} — ${g.desc}` : title}
+        >
+          <th colspan=${PROGRAM_COLUMNS.length}>
+            <span class="group-title">${title}</span>
+            <span class="group-count">${g.programs.length} 个程序</span>
+          </th>
+        </tr>
+        ${g.programs.map((p) => this.renderRow(p, pending))}
+      </tbody>`
+    })
+  }
+
   render() {
     const pending = new Set(this.pending)
     return html`<section class="panel">
@@ -531,7 +637,7 @@ export class AkProgramTable extends LitElement {
                   : nothing}
               </h2>`
             : nothing}
-          <span class="caption">${this.caption || `${this.programs.length} 个程序`}</span>
+          <span class="caption">${this.caption || `${this.rowCount} 个程序`}</span>
         </div>
         <div class="tools">
           <label class="rate">
@@ -562,79 +668,34 @@ export class AkProgramTable extends LitElement {
         : nothing}
       <div class="table-scroll">
         <table>
+          <colgroup>
+            ${PROGRAM_COLUMNS.map((c) =>
+              c.width
+                ? html`<col data-col=${c.key} style=${`width: ${c.width}`} />`
+                : html`<col data-col=${c.key} />`,
+            )}
+          </colgroup>
           <thead>
             <tr>
-              <th>程序</th>
-              ${this.showApp ? html`<th>应用</th>` : nothing}
-              <th>状态</th>
-              <th class="num">重启</th>
-              <th class="num">运行时长</th>
-              <th class="num">CPU</th>
-              <th class="num">内存</th>
-              <th class="num">输出/秒</th>
-              <th class="num">错误/秒</th>
-              <th class="ops" aria-label="快捷操作"></th>
+              ${PROGRAM_COLUMNS.map(
+                (c) =>
+                  html`<th
+                    class=${c.ops ? 'ops' : c.num ? 'num' : ''}
+                    aria-label=${c.ops ? '快捷操作' : nothing}
+                    data-col=${c.key}
+                  >
+                    ${c.label}
+                  </th>`,
+              )}
             </tr>
           </thead>
-          <tbody>
-            ${this.programs.length === 0
-              ? html`<tr class="empty-row">
-                  <td class="empty-cell" colspan=${this.columns}>${this.emptyText}</td>
-                </tr>`
-              : this.programs.map(
-                  (p) => html`<tr
-                    data-app=${p.app}
-                    data-program=${p.name}
-                    data-status=${p.state}
-                    data-fatal=${p.state === 'fatal'}
-                    @click=${(e: MouseEvent) => this.onRowClick(e, p)}
-                    @contextmenu=${(e: MouseEvent) => this.onRowContextmenu(e, p)}
-                  >
-                    <td class="name">
-                      <span class="name-cell">
-                        <a
-                          href=${this.detailPath(p)}
-                          title=${p.name}
-                          @click=${(e: MouseEvent) => this.onNameClick(e, p)}
-                          >${p.name}</a
-                        >
-                        ${pending.has(p.name)
-                          ? html`<span class="changed-mark">待应用</span>`
-                          : nothing}
-                      </span>
-                    </td>
-                    ${this.showApp
-                      ? html`<td class="app-cell" title=${this.appCellTitle(p)}>
-                          ${isStandalone(p) ? '-' : p.app}
-                        </td>`
-                      : nothing}
-                    <td class="status">
-                      <ak-status-badge
-                        slug=${p.state}
-                        label=${stateLabel(p.state)}
-                      ></ak-status-badge>
-                      ${this.backoffNote(p)
-                        ? html`<span class="note backoff-note" title=${this.backoffNote(p)!}
-                            >${this.backoffNote(p)}</span
-                          >`
-                        : nothing}
-                      ${p.wait_reason
-                        ? html`<span class="note" title=${p.wait_reason}>${p.wait_reason}</span>`
-                        : nothing}
-                      ${p.fatal_reason
-                        ? html`<span class="note" title=${p.fatal_reason}>${p.fatal_reason}</span>`
-                        : nothing}
-                    </td>
-                    <td class="num">${p.total_exits}</td>
-                    <td class="num">${this.uptimeOf(p)}</td>
-                    <td class="num">${formatPercent(p.cpu_percent)}</td>
-                    <td class="num">${formatBytes(p.mem_bytes)}</td>
-                    <td class="num">${formatRate(this.rateOf(p, 'out'))}</td>
-                    <td class="num">${formatRate(this.rateOf(p, 'err'))}</td>
-                    <td class="ops">${this.renderActions(p)}</td>
-                  </tr>`,
-                )}
-          </tbody>
+          ${this.groups.length > 0
+            ? this.renderGroups(pending)
+            : html`<tbody>
+                ${this.programs.length === 0
+                  ? this.renderEmpty()
+                  : this.programs.map((p) => this.renderRow(p, pending))}
+              </tbody>`}
         </table>
       </div>
       <ak-action-menu
