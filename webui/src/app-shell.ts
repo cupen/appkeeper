@@ -136,14 +136,20 @@ export class AkApp extends LitElement {
       font-size: var(--ak-fs-xs, 12px);
       color: var(--ak-text-dim);
       cursor: pointer;
+      border-radius: var(--ak-radius-sm);
+      /* Discoverability (design D4): it is a double-click target, so the
+         pointer cursor and a hover/focus underline say so — hover/focus
+         brighten, never dim. */
     }
-    .version:hover {
-      color: var(--ak-text-dim);
+    .version:hover,
+    .version:focus-visible {
+      color: var(--ak-text);
+      text-decoration: underline;
+      text-underline-offset: 3px;
     }
     .version:focus-visible {
       outline: var(--ak-focus-ring, 1px solid #7c86ff);
       outline-offset: 2px;
-      border-radius: var(--ak-radius-sm);
     }
     main {
       flex: 1;

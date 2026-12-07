@@ -199,4 +199,37 @@ describe('ak-program-detail custom actions', () => {
     const failureNotice = byFailure.el.shadowRoot!.querySelector('.notice[data-tone="info"]')!
     expect(failureNotice.textContent).toBe('上次退出：spawn error: no such file or directory')
   })
+
+  // -- fix-webui-detail-and-bar-layout 1.1/1.2 -----------------------------
+
+  it('keeps every non-log block at its content height (webui-ui: 指标条不被压缩)', async () => {
+    const { el } = await mount(program())
+    const css = (el.constructor as typeof AkProgramDetail).styles.cssText as string
+    // Every direct child except the log viewer exits the shrink pool. Without
+    // this the metrics strip (`overflow: hidden` → automatic minimum size 0)
+    // is the only block that can be squeezed, and its rows get clipped.
+    expect(css).toMatch(/:host > \*:not\(ak-log-viewer\)\s*\{[^}]*flex:\s*0 0 auto/)
+    // The log viewer then owns the remaining height, spelled with `:host >`
+    // so it out-ranks the (0,1,0) universal selector — otherwise it grows to
+    // its content height instead of filling the rest of the page (design D1).
+    expect(css).toMatch(/:host > ak-log-viewer\s*\{[^}]*flex:\s*1 1 0/)
+    expect(css).toMatch(/:host > ak-log-viewer\s*\{[^}]*min-height:\s*260px/)
+  })
+
+  it('labels a standalone record\'s app segment instead of a `-` placeholder (webui-ui: 散装程序标题行不出现占位符)', async () => {
+    const standalone = await mount(program({ app: '', name: 'adhoc-one' }))
+    const crumb = standalone.el.shadowRoot!.querySelector('.crumb')!
+    expect(crumb.textContent).toBe('散装程序')
+    expect(crumb.textContent).not.toBe('-')
+    expect(standalone.el.shadowRoot!.querySelector('header')!.textContent).not.toMatch(
+      /(^|[\s/])-(?=$|[\s/])/,
+    )
+
+    // App-internal programs keep the breadcrumb link unchanged.
+    document.body.innerHTML = ''
+    const internal = await mount(program({ app: 'demo', name: 'web' }))
+    const link = internal.el.shadowRoot!.querySelector('.crumb')!
+    expect(link.tagName.toLowerCase()).toBe('a')
+    expect(link.textContent).toBe('demo')
+  })
 })

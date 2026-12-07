@@ -15,6 +15,11 @@
  *   terminal black (default) / paper white / cream, chosen in the toolbar and
  *   persisted per-browser. The palette lives in component-local variables —
  *   it never joins tokens.css and never flips with the app's `wa-dark` theme.
+ * - Manual refresh (webui-ui: 暂停跟随时手动刷新): while following is paused,
+ *   the toolbar's refresh control re-fetches the stream's current tail through
+ *   the existing subscribe channel (the server replays the tail on a fresh
+ *   subscribe), keeping following off and the reading position in place. While
+ *   following, the control is inert and issues no request.
  */
 
 import { LitElement, css, html } from 'lit'
@@ -56,6 +61,22 @@ export class AkLogViewer extends LitElement {
   private logListener: LogListener | null = null
   private unsubscribeGap: (() => void) | null = null
   private scroller: HTMLElement | null = null
+  /**
+   * Manual refresh clears the view, which clamps the scroll offset and fires
+   * a scroll event; that event must not be read as "user reached the bottom"
+   * (webui-ui: 暂停跟随时手动刷新 — following stays off). Each programmatic
+   * scroll below (clearing, then re-anchoring) produces at most one event, so
+   * exactly one is swallowed per move.
+   */
+  private swallowNextScroll = false
+  /**
+   * Reading position captured before a manual refresh, as a fraction of the
+   * scrollable range (`scrollTop / (scrollHeight - clientHeight)`). An
+   * absolute offset cannot survive the clear (the browser clamps it to 0), so
+   * `paint` re-applies this ratio against the tail's new range. `null` when no
+   * restore is pending.
+   */
+  private pendingScrollRatio: number | null = null
 
   static styles = css`
     /* Inner scrollers share the page's scrollbar look (控件同源). */
@@ -197,6 +218,28 @@ export class AkLogViewer extends LitElement {
       font-size: var(--ak-fs-xs);
       cursor: pointer;
     }
+    /* Manual refresh (webui-ui: 暂停跟随时手动刷新) — same control height and
+       surface as the palette select, so the toolbar stays on one baseline. */
+    .refresh {
+      height: var(--ak-control-h);
+      padding: 0 var(--ak-space-2);
+      box-sizing: border-box;
+      background: var(--ak-surface-2);
+      color: var(--ak-text);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-sm, 6px);
+      font: inherit;
+      font-size: var(--ak-fs-xs);
+      cursor: pointer;
+    }
+    .refresh:hover:not(:disabled) {
+      border-color: var(--ak-border-strong);
+      color: var(--ak-text-bright);
+    }
+    .refresh:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
+    }
     .spacer {
       flex: 1;
     }
@@ -260,13 +303,7 @@ export class AkLogViewer extends LitElement {
     }
     if (changed.has('program')) {
       // Program switched: drop the old stream's content and resubscribe.
-      this.entries = []
-      this.pending = []
-      this.carry = []
-      this.evicted = 0
-      this.evictedHeight = 0
-      this.entryCount = 0
-      this.scroller?.querySelectorAll('.row, .gap-row').forEach((n) => n.remove())
+      this.clearContent()
       this.resubscribe()
       if (this.following) this.scrollToBottom()
     }
@@ -306,13 +343,46 @@ export class AkLogViewer extends LitElement {
     if (this.stream === s) return
     this.store.unsubscribeLogs(this.program, this.stream)
     this.stream = s
+    this.clearContent()
+    this.resubscribe()
+  }
+
+  /** Drop the retained snapshot: entries, partial carry and painted rows. */
+  private clearContent(): void {
     this.entries = []
     this.pending = []
     this.carry = []
     this.evicted = 0
     this.evictedHeight = 0
     this.entryCount = 0
+    this.pendingScrollRatio = null
     this.scroller?.querySelectorAll('.row, .gap-row').forEach((n) => n.remove())
+  }
+
+  /**
+   * Manual refresh while following is paused (webui-ui: 暂停跟随时手动刷新).
+   * A fresh subscribe makes the server replay the stream's current tail, so
+   * the stale snapshot is dropped first (no duplicated rows). Following stays
+   * off and the user's reading position is not yanked to the bottom: because
+   * clearing collapses the content (the browser clamps `scrollTop` to 0), the
+   * position is captured as a ratio of the scrollable range and re-applied to
+   * the tail's range once it is painted. A bottom-anchored view stays at the
+   * bottom. While following the stream is already live, so the control is
+   * inert and issues no request.
+   */
+  private onRefresh(): void {
+    if (this.following || !this.program) return
+    const scroller = this.scroller
+    const range = scroller ? scroller.scrollHeight - scroller.clientHeight : 0
+    const ratio =
+      scroller && range > 0
+        ? Math.min(1, Math.max(0, scroller.scrollTop / range))
+        : null
+    this.swallowNextScroll = true
+    this.store.unsubscribeLogs(this.program, this.stream)
+    // Clears the snapshot (and any stale pending ratio) before re-arming it.
+    this.clearContent()
+    this.pendingScrollRatio = ratio
     this.resubscribe()
   }
 
@@ -384,6 +454,16 @@ export class AkLogViewer extends LitElement {
     const rows = scroller.querySelectorAll('.row, .gap-row')
     const overflow = rows.length - MAX_ENTRIES
     for (let i = 0; i < overflow; i++) rows[i]?.remove()
+    // Re-anchor the reading position captured by a manual refresh against the
+    // tail's own range (webui-ui: 暂停跟随时手动刷新). The programmatic move
+    // fires a scroll event, which must not re-enable following — swallow it.
+    const restoreRatio = this.pendingScrollRatio
+    if (restoreRatio !== null) {
+      this.pendingScrollRatio = null
+      const range = scroller.scrollHeight - scroller.clientHeight
+      this.swallowNextScroll = true
+      scroller.scrollTop = range > 0 ? Math.round(restoreRatio * range) : 0
+    }
     if (wasFollowing && atBottom) this.scrollToBottom()
     this.entryCount = this.entries.length
   }
@@ -394,6 +474,11 @@ export class AkLogViewer extends LitElement {
   }
 
   private onScroll = (): void => {
+    // Ignore the scroll event produced by a manual refresh clearing the view.
+    if (this.swallowNextScroll) {
+      this.swallowNextScroll = false
+      return
+    }
     const scroller = this.scroller
     if (!scroller) return
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40
@@ -452,6 +537,15 @@ export class AkLogViewer extends LitElement {
             )}
           </select>
         </label>
+        <button
+          class="refresh"
+          type="button"
+          title=${this.following ? '跟随中自动更新' : '重新获取最新日志'}
+          aria-label="刷新日志"
+          @click=${this.onRefresh}
+        >
+          刷新
+        </button>
         <span class="spacer"></span>
         <span class="meta">${this.entryCount} 行 · 缓冲上限 ${MAX_ENTRIES} 行</span>
       </div>

@@ -12,10 +12,11 @@
  * and no browser dialog. Action feedback rides the page's notice strip via
  * the menu's `program-action-result` event.
  *
- * A standalone record (`ak run` product, `app === ''`) shows `-` in place of
- * the app breadcrumb and gains the removal entry for its `adhoc/` record
- * (add-standalone-programs D6/D7); app-internal programs keep the plain
- * breadcrumb and have no per-program removal (their boundary is the app).
+ * A standalone record (`ak run` product, `app === ''`) shows 「散装程序」 in
+ * place of the app breadcrumb and gains the removal entry for its `adhoc/`
+ * record (add-standalone-programs D6/D7); app-internal programs keep the
+ * plain breadcrumb and have no per-program removal (their boundary is the
+ * app).
  */
 
 import { LitElement, css, html, nothing } from 'lit'
@@ -407,10 +408,21 @@ export class AkProgramDetail extends LitElement {
       font-size: var(--ak-fs-sm);
       color: var(--ak-accent);
     }
-    /* The log viewer takes whatever height the blocks above leave over
-       (design D8); 260px is the floor before the page starts scrolling. */
-    ak-log-viewer {
-      flex: 1 1 auto;
+    /* Only the log viewer participates in shrinking: every other block keeps
+       the height its content needs (webui-ui: 指标条不被压缩). The metrics
+       strip has overflow: hidden, which zeroes its automatic minimum size in
+       a flex column — without this it becomes the one block that gets
+       clipped. Specificity note (design D1): ":host > *" is (0,1,0) and
+       would beat "ak-log-viewer" (0,0,1), so the log viewer's
+       remaining-height rule is spelled with ":host >" as well; otherwise it
+       grows to its content height instead of filling the rest of the page. */
+    :host > *:not(ak-log-viewer) {
+      flex: 0 0 auto;
+    }
+    :host > ak-log-viewer {
+      /* flex-basis 0: the viewer does not size to its content; 260px is the
+         floor before the page itself scrolls (webui-ui: 日志占满剩余高度). */
+      flex: 1 1 0;
       min-height: 260px;
       min-width: 0;
     }
@@ -691,7 +703,7 @@ export class AkProgramDetail extends LitElement {
               @click=${this.onCrumbClick}
               >${this.app}</a
             >`
-          : html`<span class="crumb" title="散装程序（无应用归属）">-</span>`}
+          : html`<span class="crumb" title="散装程序（无应用归属）">散装程序</span>`}
         <span class="crumb-sep" aria-hidden="true">/</span>
         <h1>${p.name}</h1>
         <ak-status-badge slug=${p.state} label=${stateLabel(p.state)}></ak-status-badge>

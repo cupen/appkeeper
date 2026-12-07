@@ -302,24 +302,19 @@ export class AkProgramTable extends LitElement {
       padding-left: 0;
       text-align: right;
     }
-    /* The trigger is always visible, weakened by default and strengthened on
-       hover / keyboard focus (design D6). The column width is reserved, so
-       neither state moves the other columns. */
+    /* The trigger is always visible. Its weakened default state is a colour
+       value (dim), never opacity — a translucent glyph would fall below the
+       3:1 non-text contrast floor (webui-visual-system: 图标与控件的非文字
+       对比度). Row hover / keyboard focus strengthen the foreground colour.
+       The column width is reserved, so neither state moves the columns. */
     .row-actions {
       display: inline-flex;
       align-items: center;
       gap: var(--ak-space-1);
-      opacity: 0.45;
-      transition: opacity var(--ak-dur) var(--ak-ease);
     }
-    tbody tr:hover .row-actions,
-    tbody tr:focus-within .row-actions {
-      opacity: 1;
-    }
-    @media (hover: none) {
-      .row-actions {
-        opacity: 1;
-      }
+    tbody tr:hover .op-trigger,
+    tbody tr:focus-within .op-trigger {
+      color: var(--ak-text);
     }
     /* The single ⋯ trigger (webui-ui: 列表行快捷操作) — it opens the shared
        action menu; the destructive confirm lives inside the menu now. */
@@ -331,12 +326,15 @@ export class AkProgramTable extends LitElement {
       border: 1px solid var(--ak-border);
       border-radius: var(--ak-radius-sm);
       background: var(--ak-surface-2);
-      color: var(--ak-text);
+      color: var(--ak-text-dim);
       font: inherit;
       font-size: var(--ak-fs-md);
       line-height: 1;
       letter-spacing: 0.08em;
       cursor: pointer;
+      transition:
+        color var(--ak-dur) var(--ak-ease),
+        border-color var(--ak-dur) var(--ak-ease);
     }
     .op-trigger:hover {
       border-color: var(--ak-border-strong);

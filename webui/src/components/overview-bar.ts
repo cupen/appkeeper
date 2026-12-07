@@ -184,10 +184,14 @@ export class AkOverviewBar extends LitElement {
         display: none;
       }
     }
+    /* Two columns, five rows. Every row must declare exactly as many cells as
+       there are tracks: a ragged row (the old one-cell 'config' first row)
+       makes the browser drop the whole grid-template-areas declaration,
+       silently falling back to the wide three-column layout (design D2). */
     @media (max-width: 719.98px) {
       .bar {
         grid-template-areas:
-          'config'
+          'config config'
           'uptime monitor'
           'cpu cpu'
           'mem mem'

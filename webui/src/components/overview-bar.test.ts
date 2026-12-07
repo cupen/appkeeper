@@ -56,4 +56,32 @@ describe('overview bar layout (webui-visual-system: 顶栏指标完整显示)', 
     expect(text).toMatch(/\.item \.k\s*\{[^}]*font-size:\s*var\(--ak-fs-sm/)
     expect(text).toMatch(/\.item \.k\s*\{[^}]*color:\s*var\(--ak-text-dim\)/)
   })
+
+  // -- fix-webui-detail-and-bar-layout 2.1 ---------------------------------
+
+  it('folds to two columns and five complete rows below 720px (webui-visual-system: 窄屏指标完整)', () => {
+    const text = css()
+    // Every row declares exactly the two cells the template defines, so the
+    // declaration is valid (the old one-cell `'config'` first row was dropped
+    // wholesale, silently falling back to the wide three-column layout).
+    expect(text).toMatch(
+      /@media \(max-width: 719\.98px\)[\s\S]{0,400}grid-template-areas:\s*'config config'\s*'uptime monitor'\s*'cpu cpu'\s*'mem mem'\s*'refresh refresh'/,
+    )
+    expect(text).toMatch(
+      /@media \(max-width: 719\.98px\)[\s\S]{0,500}grid-template-columns:\s*minmax\(0, 1fr\) max-content/,
+    )
+  })
+
+  it('never declares ragged grid-template-areas at any breakpoint (design D2)', () => {
+    // A row whose cell count differs from its siblings invalidates the whole
+    // declaration; assert every block is rectangular.
+    const blocks = [...css().matchAll(/grid-template-areas:\s*((?:'[^']*'\s*)+)/g)]
+    expect(blocks.length).toBeGreaterThanOrEqual(3)
+    for (const [, raw] of blocks) {
+      const rows = [...raw.matchAll(/'([^']*)'/g)].map(
+        (m) => m[1]!.trim().split(/\s+/).length,
+      )
+      expect(new Set(rows).size).toBe(1)
+    }
+  })
 })

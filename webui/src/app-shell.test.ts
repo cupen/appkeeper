@@ -276,6 +276,18 @@ describe('brand version slot and about dialog (show-build-version 3.1/3.3)', () 
     // Alignment to the app name: mark width + brand gap.
     expect(cssText).toContain('margin-left: calc(var(--ak-space-2) + 28px + var(--ak-space-3))')
   })
+
+  // -- fix-webui-detail-and-bar-layout 4.2 ---------------------------------
+
+  it('gives the version slot a double-click affordance (design D4)', () => {
+    const cssText = (AkApp.styles as unknown as { cssText: string }).cssText
+    // It is a control: pointer cursor, and hover/focus brighten + underline.
+    expect(cssText).toMatch(/\.version\s*\{[^}]*cursor:\s*pointer/)
+    expect(cssText).toMatch(/\.version:hover,[\s\S]{0,140}color:\s*var\(--ak-text\)/)
+    expect(cssText).toMatch(/\.version:hover,[\s\S]{0,180}text-decoration:\s*underline/)
+    // The old dim-on-hover rule (which read as "disabled") is gone.
+    expect(cssText).not.toMatch(/\.version:hover\s*\{[^}]*color:\s*var\(--ak-text-dim\)/)
+  })
 })
 
 describe('shell convergence after a removal (guard-remove-until-stopped 4.3)', () => {
@@ -471,9 +483,10 @@ describe('standalone records in the sidebar and router', () => {
     expect(detail.program).toBe('npx')
     await detail.updateComplete
 
-    // No forged app affiliation: the breadcrumb is an explicit `-`.
+    // No forged app affiliation: the app segment reads 「散装程序」 (never a
+    // bare `-` placeholder) and is not a link.
     const crumb = detail.shadowRoot.querySelector('.crumb')!
-    expect(crumb.textContent?.trim()).toBe('-')
+    expect(crumb.textContent?.trim()).toBe('散装程序')
     expect(crumb.getAttribute('href')).toBeNull()
     // The standalone record gets its own removal entry.
     const remove = detail.shadowRoot.querySelector<HTMLButtonElement>(

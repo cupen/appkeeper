@@ -204,4 +204,19 @@ describe('ak-console-tree', () => {
     el.remove()
     bare.remove()
   })
+
+  // -- fix-webui-detail-and-bar-layout 4.1 ---------------------------------
+
+  it('names the current registration commands in the empty state (design D6)', async () => {
+    const el = document.createElement('ak-console-tree') as AkConsoleTree
+    document.body.appendChild(el)
+    await el.updateComplete
+    const empty = el.shadowRoot!.querySelector('.empty')!
+    const text = empty.textContent!.replace(/\s+/g, ' ')
+    // The removed `ak add` command is gone; both current commands are shown.
+    expect(text).toContain('ak compose <目录>')
+    expect(text).toContain('ak run -- <命令>')
+    expect(text).not.toContain('ak add')
+    el.remove()
+  })
 })

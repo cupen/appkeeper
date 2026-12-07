@@ -479,12 +479,17 @@ describe('program-table', () => {
 
   // -- refine-webui-visual-actions 4.5 / 4.1: row tail + custom actions -----
 
-  it('keeps the ⋯ visible but weak by default and strengthens on hover/focus', () => {
+  it('weakens the ⋯ by colour, never opacity, and strengthens on hover/focus', () => {
     const cssText = (AkProgramTable.styles as unknown as { cssText: string }).cssText
-    // Not zero opacity anymore: the trigger is resident.
-    expect(cssText).toMatch(/\.row-actions\s*\{[^}]*opacity:\s*0\.45/)
-    expect(cssText).toMatch(/tbody tr:hover \.row-actions,[\s\S]{0,80}opacity:\s*1/)
-    expect(cssText).toMatch(/tbody tr:focus-within \.row-actions[\s\S]{0,80}opacity:\s*1/)
+    // Weakening is a colour value; no translucent glyph (design D5 /
+    // webui-visual-system: 弱化不靠透明度).
+    expect(cssText).not.toMatch(/\.row-actions\s*\{[^}]*opacity/)
+    expect(cssText).not.toMatch(/\.op-trigger\s*\{[^}]*opacity/)
+    // Default foreground is the dim step…
+    expect(cssText).toMatch(/\.op-trigger\s*\{[^}]*color:\s*var\(--ak-text-dim\)/)
+    // …and row hover / keyboard focus strengthen it to the regular text step.
+    expect(cssText).toMatch(/tbody tr:hover \.op-trigger,[\s\S]{0,80}color:\s*var\(--ak-text\)/)
+    expect(cssText).toMatch(/tbody tr:focus-within \.op-trigger[\s\S]{0,80}color:\s*var\(--ak-text\)/)
     // The action column width is reserved in both states → no column shift.
     expect(cssText).toMatch(/th\.ops,[\s\S]{0,40}td\.ops\s*\{[^}]*width:\s*56px/)
   })

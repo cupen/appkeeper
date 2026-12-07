@@ -154,6 +154,12 @@ export class AkConsoleTree extends LitElement {
       color: var(--ak-text-dim);
       font-size: var(--ak-fs-sm, 13px);
     }
+    /* The empty state names the current registration commands — a path is
+       shown in the mono face, like the dashboard's empty hint (design D6). */
+    .empty code {
+      font-family: var(--ak-font-mono, monospace);
+      color: var(--ak-text);
+    }
     /* Standalone records: a small section label, then top-level program rows
        (same node style as an app's programs, without the app indent). */
     .standalone {
@@ -243,7 +249,10 @@ export class AkConsoleTree extends LitElement {
 
   render() {
     if (this.apps.length === 0 && this.standalonePrograms.length === 0) {
-      return html`<div class="empty">没有已注册的应用或散装程序（ak add / ak run 注册后出现在这里）</div>`
+      return html`<div class="empty">
+        没有已注册的应用或散装程序（<code>ak compose &lt;目录&gt;</code> /
+        <code>ak run -- &lt;命令&gt;</code> 注册后出现在这里）
+      </div>`
     }
     return html`
       ${this.apps.map((app) => this.renderApp(app))}

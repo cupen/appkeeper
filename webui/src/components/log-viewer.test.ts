@@ -265,4 +265,74 @@ describe('ak-log-viewer', () => {
     expect(css).toMatch(/scrollbar-color:\s*var\(--ak-border-strong\)/)
     expect(css).toMatch(/::-webkit-scrollbar-thumb/)
   })
+
+  // -- fix-webui-detail-and-bar-layout 3.1/3.2 -----------------------------
+
+  it('manual refresh re-fetches the tail while paused and re-anchors by ratio (webui-ui: 暂停跟随时手动刷新)', async () => {
+    // Simulate real layout: each painted row is 24px and the viewport is
+    // 200px, so scrollHeight tracks the painted rows and scrollTop clamps to 0
+    // when they are cleared. happy-dom does neither on its own — the getters
+    // stand in for the browser's geometry so the assertion reflects the
+    // clamping semantics instead of an absolute offset jsdom would keep.
+    const ROW = 24
+    const scroller = el.shadowRoot!.querySelector('.scroller') as HTMLElement
+    Object.defineProperty(scroller, 'scrollHeight', {
+      configurable: true,
+      get: () => scroller.querySelectorAll('.row, .gap-row').length * ROW,
+    })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 200 })
+
+    const oldLines = Array.from({ length: 250 }, (_, i) => `old-${i}`).join('\n')
+    ws.serverFrame(logFrame('p', 0, `${oldLines}\n`))
+    await vi.advanceTimersByTimeAsync(120)
+    expect(scroller.scrollHeight).toBe(250 * ROW)
+
+    // Pause following mid-history (not at the bottom).
+    scroller.scrollTop = 1000
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(el.following).toBe(false)
+    const savedRatio = scroller.scrollTop / (scroller.scrollHeight - scroller.clientHeight)
+
+    const before = ws.sent.length
+    el.shadowRoot!.querySelector<HTMLButtonElement>('button.refresh')!.click()
+    await vi.advanceTimersByTimeAsync(10)
+    // Exactly one refresh cycle: drop the stale view, then re-subscribe (the
+    // server replays the stream's current tail on a fresh subscribe).
+    expect(ws.sent.length).toBe(before + 2)
+    expect(JSON.parse(new TextDecoder().decode(ws.sent.at(-2)!))).toEqual({
+      action: 'unsubscribe',
+      program: 'p',
+      stream: 'out',
+    })
+    expect(JSON.parse(new TextDecoder().decode(ws.sent.at(-1)!))).toEqual({
+      action: 'subscribe',
+      program: 'p',
+      stream: 'out',
+    })
+
+    // The replayed tail replaces the stale snapshot (no duplicate rows). It is
+    // taller than the old view, so an absolute restore would land elsewhere.
+    const tail = Array.from({ length: 300 }, (_, i) => `fresh-${i}`).join('\n')
+    ws.serverFrame(logFrame('p', 0, `${tail}\n`))
+    await vi.advanceTimersByTimeAsync(120)
+    expect(rows()).toHaveLength(300)
+    expect(rows()[0]!.textContent).toBe('fresh-0')
+    expect(rows().at(-1)!.textContent).toBe('fresh-299')
+
+    // The position is re-anchored by the SAME fraction of the new scrollable
+    // range; the old absolute offset (clamped to 0 on clear) is not restored.
+    const newRange = scroller.scrollHeight - scroller.clientHeight
+    expect(scroller.scrollTop).toBe(Math.round(savedRatio * newRange))
+    expect(scroller.scrollTop / newRange).toBeCloseTo(savedRatio, 4)
+    // Following stays off.
+    expect(el.following).toBe(false)
+  })
+
+  it('produces no request when following is on (webui-ui: 暂停跟随时手动刷新)', async () => {
+    expect(el.following).toBe(true)
+    const before = ws.sent.length
+    el.shadowRoot!.querySelector<HTMLButtonElement>('button.refresh')!.click()
+    await vi.advanceTimersByTimeAsync(10)
+    expect(ws.sent.length).toBe(before)
+  })
 })
