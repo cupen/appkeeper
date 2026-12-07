@@ -28,4 +28,5 @@
 ## 6. 验收
 
 - [x] 6.1 前端三连 + 重新嵌入：`pnpm exec tsc --noEmit && pnpm test && pnpm build` 后 `cargo build`；验证：命令全绿，启动后控制台加载无 console error
-- [ ] 6.2 全量回归：`cargo test --workspace` 与 `cargo run -p xtask -- e2e`；验证：全绿，浏览器段包含本变更新增的 1440×900 与 390×800 几何断言
+- [x] 6.2 全量回归：`cargo test --workspace` 与 `cargo run -p xtask -- e2e`；验证：全绿，浏览器段包含本变更新增的 1440×900 与 390×800 几何断言
+  - 实测：`cargo test --workspace` 780 passed / 0 failed；`cargo run -p xtask -- e2e` → `ACCEPTANCE E2E PASSED (237.3s)`，1288 项断言 0 失败，`BROWSER PASS OK` / `BROWSER LAYOUT PASS OK` / `BROWSER LOG READING PASS OK`，无残留临时 workspace。
