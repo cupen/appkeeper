@@ -370,6 +370,23 @@ Web 控制台 SHALL 保留 TCP 监听并继续经 `webui.listen` 的绑定地址
 - **WHEN** 构建环境没有 git 仓库或无法取得编译器版本
 - **THEN** 二进制仍能构建成功，对应字段返回 `unknown`
 
+### Requirement: 守护概况携带日志缓冲上限
+
+`/v1/status`、`/api/overview` 与 `/ws` 快照中的守护进程概况 SHALL 携带只读的
+`log_buffer_lines`：守护配置 `daemon.log_buffer_lines` 的生效值（正整数，缺省 1000），
+供控制台标明日志 tail 的实际上限。三处投影 MUST 取自同一结构体、同源同构；该字段对
+旧消费者 MUST 可安全忽略。
+
+#### Scenario: 控制面投影含缓冲上限
+
+- **WHEN** 请求 `GET /v1/status`
+- **THEN** `daemon.log_buffer_lines` 为守护配置的生效值（未配置时为 1000）
+
+#### Scenario: 控制台投影与 WS 同构
+
+- **WHEN** 同一时刻读取 `GET /api/overview` 与收到 `/ws` 快照帧
+- **THEN** 两者的 `daemon.log_buffer_lines` 与 `/v1/status` 完全一致
+
 ### Requirement: Web 自定义动作端点
 
 控制台 SHALL 提供 `POST /api/programs/{name}/actions/{action}`，经与控制面 `POST /v1/programs/{name}/actions/{action}` 相同的执行路径运行程序声明的自定义动作：同步等待至完成或超时，同一程序的同一名动作互斥、不排队，结果结构与错误语义（未知程序或动作 404、动作已在运行 409、超时在结果体中标记）与控制面端点同构。Web 端点 MUST NOT 自行拼装命令、改写超时或绕过互斥。配置了 Web 凭据时，该端点 SHALL 与既有 `/api` 写操作一样要求有效会话。程序投影 SHALL 携带动作清单与结构化的上次退出信息（定义见 `control-plane`「程序投影的动作清单与退出信息」），`/api/overview`、`/api/programs*` 与 WS 帧同源。
