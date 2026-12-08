@@ -9727,6 +9727,56 @@ try {{
     throw new Error('390x800: the refresh control leaves the viewport: ' + JSON.stringify(bar));
   }}
   ok('390x800: every overview bar item fits (no horizontal overflow, no ellipsised value)');
+
+  // -- theme switch at 320px: inside the viewport, clear of its neighbours ---
+  await page.setViewportSize({{ width: 320, height: 800 }});
+  await sleep(300);
+  const theme = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app')?.shadowRoot;
+    const sw = root?.querySelector('.theme-switch');
+    if (!sw) return null;
+    const box = (el) => {{
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {{ x: r.x, y: r.y, right: r.right, bottom: r.bottom }};
+    }};
+    return {{
+      innerWidth: window.innerWidth,
+      docScrollWidth: document.documentElement.scrollWidth,
+      docClientWidth: document.documentElement.clientWidth,
+      switch: box(sw),
+      navToggle: box(root.querySelector('.nav-toggle')),
+      name: box(root.querySelector('.brand-block .name')),
+      version: box(root.querySelector('.version')),
+      modes: [...sw.querySelectorAll('.theme-btn')].map((el) => el.dataset.mode),
+    }};
+  }});
+  if (!theme) throw new Error('320x800: the theme switch is missing');
+  if (theme.docScrollWidth > theme.docClientWidth + 1) {{
+    throw new Error('320x800: the page must not gain a horizontal scrollbar: ' + JSON.stringify(theme));
+  }}
+  if (theme.switch.right > theme.innerWidth + 1) {{
+    throw new Error('320x800: the theme switch leaves the viewport: ' + JSON.stringify(theme));
+  }}
+  const hits = (a, b) => !!a && !!b && a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
+  for (const [label, other] of [
+    ['drawer toggle', theme.navToggle],
+    ['brand name', theme.name],
+    ['version slot', theme.version],
+  ]) {{
+    if (hits(theme.switch, other)) {{
+      throw new Error('320x800: the theme switch overlaps the ' + label + ': ' + JSON.stringify(theme));
+    }}
+  }}
+  if (theme.modes.length !== 3 || !['system', 'dark', 'light'].every((m) => theme.modes.includes(m))) {{
+    throw new Error('320x800: unexpected theme modes: ' + JSON.stringify(theme));
+  }}
+  // Trial clicks prove each mode is reachable at this width: playwright pierces
+  // the shadow root and checks the element actually receives the pointer event.
+  for (const mode of theme.modes) {{
+    await page.locator('.theme-btn[data-mode="' + mode + '"]').click({{ trial: true, timeout: 3000 }});
+  }}
+  ok('320x800: the theme switch fits, clears its neighbours, and every mode is clickable');
 }} finally {{
   await browser.close();
 }}
@@ -12048,6 +12098,81 @@ try {{
   }}
   await clickTheme('system');
   ok('theme: the choice survives a reload and system mode follows the OS again');
+
+  // -- first paint: a persisted mode is applied before the first paint -------
+  // A fresh context has no session and no shell state, so this is the only
+  // place the pre-paint class decision is observable; a flip after the first
+  // paint is exactly the flash the requirement forbids.
+  for (const [mode, scheme] of [
+    ['light', 'light'],
+    ['dark', 'light'],
+    ['system', 'dark'],
+  ]) {{
+    const ctx = await browser.newContext({{
+      colorScheme: scheme,
+      viewport: {{ width: 1280, height: 800 }},
+    }});
+    await ctx.addInitScript((m) => {{
+      try {{
+        localStorage.setItem('ak:theme', m);
+      }} catch {{}}
+    }}, mode);
+    await ctx.addInitScript(() => {{
+      window.__themeFlips = [];
+      const attach = (el) => {{
+        window.__themeAttached = true;
+        new MutationObserver(() => {{
+          window.__themeFlips.push({{ t: performance.now(), dark: el.classList.contains('wa-dark') }});
+        }}).observe(el, {{ attributes: true, attributeFilter: ['class'] }});
+      }};
+      if (document.documentElement) attach(document.documentElement);
+      else {{
+        const mo = new MutationObserver(() => {{
+          if (document.documentElement) {{
+            mo.disconnect();
+            attach(document.documentElement);
+          }}
+        }});
+        mo.observe(document, {{ childList: true, subtree: true }});
+      }}
+    }});
+    const p = await ctx.newPage();
+    await p.goto(LAUNCH_URL);
+    await p.waitForFunction(() =>
+      !!document.querySelector('ak-app')?.shadowRoot?.querySelector('.theme-btn'),
+    );
+    const paint = await p.evaluate(() => ({{
+      paints: performance.getEntriesByType('paint').map((e) => e.startTime),
+      flips: window.__themeFlips,
+      attached: window.__themeAttached === true,
+      dark: document.documentElement.classList.contains('wa-dark'),
+    }}));
+    await ctx.close();
+    const expectDark = mode === 'dark' || (mode === 'system' && scheme === 'dark');
+    if (!paint.attached) {{
+      throw new Error('first paint: the class observer never attached: ' + JSON.stringify(paint));
+    }}
+    if (paint.dark !== expectDark) {{
+      throw new Error(
+        'first paint: stored ' + mode + ' on a ' + scheme + ' OS must resolve to dark=' +
+          expectDark + ': ' + JSON.stringify(paint),
+      );
+    }}
+    if (paint.paints.length === 0) {{
+      throw new Error(
+        'first paint: no paint entry, the no-flash assertion would be vacuous: ' + JSON.stringify(paint),
+      );
+    }}
+    const firstPaint = Math.min(...paint.paints);
+    const late = paint.flips.filter((f) => f.t > firstPaint);
+    if (late.length > 0) {{
+      throw new Error(
+        'first paint: the theme flipped after the first paint (' + firstPaint.toFixed(1) + 'ms): ' +
+          JSON.stringify(late),
+      );
+    }}
+  }}
+  ok('first paint: a persisted light/dark/system mode lands before the first paint (no flash)');
 
   // -- narrow navigation drawer (tasks 3.1 / 3.3 / 6.3) --------------------
   await page.setViewportSize({{ width: 390, height: 800 }});
