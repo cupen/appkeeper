@@ -15,7 +15,7 @@
 
 ## 4. 集成验证
 
-- [ ] 4.1 运行 `cargo test --workspace` 与 `cargo run -p xtask -- e2e`，确认既有 `restarting` / `fatal` 断言、退出码与零落盘场景无回归；`openspec validate add-dev-verbose-diagnostics --strict` 通过（仅既有长需求块 warning 可接受）。
+- [x] 4.1 运行 `cargo test --workspace` 与 `cargo run -p xtask -- e2e`，确认既有 `restarting` / `fatal` 断言、退出码与零落盘场景无回归；`openspec validate add-dev-verbose-diagnostics` 通过（仅既有长需求块 warning 可接受）。
 
 ## Workflow follow-up
 
