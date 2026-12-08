@@ -9,7 +9,7 @@
 ### Requirement: dev 命令与声明发现
 
 `ak dev [dir]` SHALL 以 app 声明文件为唯一事实源，在当前终端前台运行声明的整组
-程序。`dir` 缺省为 `.`；只在 `dir` 下查找 `.appkeeper.toml`，MUST NOT 向上级目录
+程序。`dir` 缺省为 `.`；只在 `dir` 下查找 `appkeeper.toml`，MUST NOT 向上级目录
 递归。`-f/--file <路径>` SHALL 显式指定声明文件（文件名不限）。找不到声明文件时
 SHALL 以退出码 2 报错并列出查找过的路径，不启动任何进程。
 
@@ -33,18 +33,18 @@ SHALL 以退出码 2 报错并列出查找过的路径，不启动任何进程�
 
 #### Scenario: 缺省目录发现并运行
 
-- **WHEN** 当前目录有含一个 `[program.api]` 的 `.appkeeper.toml`，执行 `ak dev`
+- **WHEN** 当前目录有含一个 `[program.api]` 的 `appkeeper.toml`，执行 `ak dev`
 - **THEN** 该程序被前台启动，其输出出现在当前终端，`ak dev` 持续运行直到程序退出
   或收到信号
 
 #### Scenario: -f 指定任意文件名
 
 - **WHEN** 执行 `ak dev -f /opt/shop/dev.toml`，该文件含合法 app 声明
-- **THEN** 声明被装载并前台运行，MUST NOT 要求文件名为 `.appkeeper.toml`
+- **THEN** 声明被装载并前台运行，MUST NOT 要求文件名为 `appkeeper.toml`
 
 #### Scenario: 找不到声明文件
 
-- **WHEN** 在没有任何 `.appkeeper.toml` 的目录执行 `ak dev` 或 `ak dev ./empty`
+- **WHEN** 在没有任何 `appkeeper.toml` 的目录执行 `ak dev` 或 `ak dev ./empty`
 - **THEN** 以退出码 2 报错并列出查找过的路径，不启动任何进程
 
 #### Scenario: -e 替换声明占位符

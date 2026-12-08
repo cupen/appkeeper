@@ -9,6 +9,7 @@
 //! is skipped instead of failing (the e2e harness covers that path where
 //! privilege escalation is available).
 
+use appkeeper::DECLARATION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -73,7 +74,7 @@ impl Ws {
     }
 
     fn decl(&self, text: &str) -> PathBuf {
-        let path = self.root.join(".appkeeper.toml");
+        let path = self.root.join(DECLARATION_FILE);
         std::fs::write(&path, text).unwrap();
         path
     }
@@ -576,7 +577,7 @@ fn config_and_usage_errors_exit_2() {
     let out = ws.run(&[]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(".appkeeper.toml"),
+        String::from_utf8_lossy(&out.stderr).contains(DECLARATION_FILE),
         "the error names the searched path: {out:?}"
     );
 
@@ -775,7 +776,7 @@ fn declared_name_may_differ_from_directory() {
     let root = parent.path("shop-dev");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
-        root.join(".appkeeper.toml"),
+        root.join(DECLARATION_FILE),
         "[app]\nname = \"shop\"\n\n[program.api]\ncommand = \"sh\"\n\
          args = [\"-c\", \"echo ok\"]\nstartsecs = 0.0\nrestart = \"no\"\n",
     )
@@ -869,5 +870,5 @@ fn ignored_log_and_action_features_are_announced_once() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, [".appkeeper.toml"], "no log file was created");
+    assert_eq!(entries, [DECLARATION_FILE], "no log file was created");
 }

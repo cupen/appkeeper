@@ -5,7 +5,7 @@
   两者都要求先有一个常驻 daemon。在开发机上这个前提很重：系统 daemon 以 root
   运行、控制 socket 普通用户够不着，用户级的默认落点也归 root 所有，于是要么
   sudo，要么手写一份用户级 daemon 配置并另开终端常驻。动机见 proposal.md。
-- app 声明（`.appkeeper.toml` / 任意 `-f` 文件）已经承载全部运行信息：
+- app 声明（`appkeeper.toml` / 任意 `-f` 文件）已经承载全部运行信息：
   `command`/`args`、`work_dir`、`env`、`user`/`group`/`umask`、`restart`/
   `exit_codes`/退避、`priority`/`depends_on`、`startsecs`/`startretries`、
   `stop_timeout`、`health_check` 系列、`[app]` 默认值。
@@ -167,7 +167,7 @@
 
 ### D8 声明发现、渲染与 `name` 处理复用 `compose up`
 
-- `dir` 缺省 `.`；只在该目录找 `.appkeeper.toml`，不向上递归；`-f/--file`
+- `dir` 缺省 `.`；只在该目录找 `appkeeper.toml`，不向上递归；`-f/--file`
   显式指定任意文件名。找不到时列出查找过的路径，退出 2。
 - `-e/--env NAME=VALUE` 可重复，替换规则与 `compose up` 相同：
   `${NAME}` / `${NAME:-default}` / `$$`；未知占位符（含运行期动作变量）原样

@@ -254,7 +254,7 @@ enum Cmd {
     Compose {
         /// App dir, config file, or executable to scaffold from. `up` is
         /// reserved for the `compose up` subcommand — a project directory
-        /// named `up` needs the file form (`compose up -f up/.appkeeper.toml`
+        /// named `up` needs the file form (`compose up -f up/appkeeper.toml`
         /// or `compose ./up`)
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -301,18 +301,12 @@ enum Cmd {
     /// registers the app with the daemon for long-running use, `ak dev` starts
     /// every declared program (even `restart = "no"`) and exits with the
     /// programs; no daemon or daemon config is required
-    #[command(
-        after_help = "Discovery: <DIR>/.appkeeper.toml only — no upward search, or \
-`-f <file>` for any file name. The declaration file is the single source of truth; \
-content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
-unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
-\"do not restart after an exit\"; the program is still started."
-    )]
+    #[command(after_help = dev_after_help())]
     Dev {
         /// Project directory holding the declaration (default: `.`)
         #[arg(value_name = "DIR", default_value = ".")]
         dir: PathBuf,
-        /// Declaration file (any name; default: <DIR>/.appkeeper.toml)
+        /// Declaration file (any name; default: <DIR>/appkeeper.toml)
         #[arg(short = 'f', long = "file", value_name = "FILE")]
         file: Option<PathBuf>,
         /// Value for a `${NAME}` placeholder in the declaration (repeatable,
@@ -341,23 +335,17 @@ unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here on
 
 /// The `compose up` subcommand family (add-compose-up D6). `up` is a reserved
 /// first argument of `compose`: `ak compose up [dir]` brings a whole
-/// `.appkeeper.toml` declaration up through the daemon in one command.
+/// `appkeeper.toml` declaration up through the daemon in one command.
 #[derive(Subcommand, Debug)]
 enum ComposeSub {
-    /// Register and start every program of a `.appkeeper.toml` via the daemon
+    /// Register and start every program of a `appkeeper.toml` via the daemon
     /// (daemon-first; the record lands at the app_dir top level)
-    #[command(
-        after_help = "Lookup: <DIR>/.appkeeper.toml only — no upward search. The word `up` \
-is reserved, so a project directory named `up` cannot be the positional: pass \
-`-f up/.appkeeper.toml` (or register it with `ak compose ./up`).\n\nContent \
-tuning flags (--restart/--priority/...) are refused here — the declaration file \
-is the single source of truth."
-    )]
+    #[command(after_help = compose_up_after_help())]
     Up {
         /// Project directory holding the declaration (default: `.`)
         #[arg(value_name = "DIR")]
         dir: Option<PathBuf>,
-        /// Declaration file (any name; default: <DIR>/.appkeeper.toml)
+        /// Declaration file (any name; default: <DIR>/appkeeper.toml)
         #[arg(short = 'f', long = "file", value_name = "FILE")]
         file: Option<PathBuf>,
         /// App name (default: the declared `[app] name`, else the declaration
@@ -885,8 +873,34 @@ fn compose_up_tweak_flags(args: &[String]) -> Vec<String> {
 fn compose_up_tweak_error(flags: &[String]) -> String {
     format!(
         "`compose up` does not accept content-tuning flags ({}) — the declaration file \
-         (.appkeeper.toml) is the single source of truth: edit it and run `compose up` again",
-        flags.join(", ")
+         ({}) is the single source of truth: edit it and run `compose up` again",
+        flags.join(", "),
+        config::DECLARATION_FILE
+    )
+}
+
+/// after-help for `ak dev` (discovery rule names the declaration file).
+fn dev_after_help() -> String {
+    format!(
+        "Discovery: <DIR>/{} only — no upward search, or \
+`-f <file>` for any file name. The declaration file is the single source of truth; \
+content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
+unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
+\"do not restart after an exit\"; the program is still started.",
+        config::DECLARATION_FILE
+    )
+}
+
+/// after-help for `compose up` (discovery rule names the declaration file).
+fn compose_up_after_help() -> String {
+    format!(
+        "Lookup: <DIR>/{} only — no upward search. The word `up` \
+is reserved, so a project directory named `up` cannot be the positional: pass \
+`-f up/{}` (or register it with `ak compose ./up`).\n\nContent \
+tuning flags (--restart/--priority/...) are refused here — the declaration file \
+is the single source of truth.",
+        config::DECLARATION_FILE,
+        config::DECLARATION_FILE
     )
 }
 
@@ -3011,7 +3025,7 @@ fn compose_up_body(
 }
 
 /// The declaration file `compose up` reads: `-f` wins (the name is
-/// unrestricted); otherwise the ONLY candidate is `<dir>/.appkeeper.toml` —
+/// unrestricted); otherwise the ONLY candidate is `<dir>/appkeeper.toml` —
 /// no upward recursion (add-compose-up spec). The error names the searched
 /// location(s).
 fn compose_up_declaration_path(
@@ -5891,10 +5905,10 @@ mod compose_up_tests {
         match up_of(&cli) {
             ComposeSub::Up { dir, .. } => assert_eq!(dir.as_deref(), Some(Path::new("proj"))),
         }
-        let cli = parse(&["compose", "up", "-f", "up/.appkeeper.toml", "--name", "x"]);
+        let cli = parse(&["compose", "up", "-f", "up/appkeeper.toml", "--name", "x"]);
         match up_of(&cli) {
             ComposeSub::Up { file, name, .. } => {
-                assert_eq!(file.as_deref(), Some(Path::new("up/.appkeeper.toml")));
+                assert_eq!(file.as_deref(), Some(Path::new("up/appkeeper.toml")));
                 assert_eq!(name.as_deref(), Some("x"));
             }
         }
@@ -6014,7 +6028,7 @@ mod compose_up_tests {
         let up = compose.find_subcommand_mut("up").expect("up exists");
         let help = up.render_help().to_string();
         assert!(
-            help.contains("`up`") && help.contains("-f up/.appkeeper.toml"),
+            help.contains("`up`") && help.contains("-f up/appkeeper.toml"),
             "the help names the reserved word and the -f form: {help}"
         );
     }
@@ -6054,10 +6068,10 @@ mod compose_up_tests {
         let tmp = std::env::temp_dir().join(format!("ak-compose-up-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        // Empty dir: the error names <dir>/.appkeeper.toml.
+        // Empty dir: the error names <dir>/<DECLARATION_FILE>.
         let err = compose_up_declaration_path(Some(&tmp), None).unwrap_err();
         assert!(
-            err.contains(&tmp.join(".appkeeper.toml").display().to_string()),
+            err.contains(&tmp.join(config::DECLARATION_FILE).display().to_string()),
             "{err}"
         );
         assert!(err.contains("does not search parent directories"), "{err}");

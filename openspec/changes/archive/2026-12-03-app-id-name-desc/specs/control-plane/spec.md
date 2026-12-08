@@ -500,7 +500,7 @@ CLI 的目标文法 `<program>` / `<app>/<program>` / `<app>/all` SHALL 由客�
 #### Scenario: 远程客户端按内容提交
 
 - **WHEN** TCP 形态控制端点下，CLI 从另一台机器提交声明内容与基准目录
-- **THEN** 渲染与注册成功，全程不依赖守护进程侧存在 `.appkeeper.toml` 文件路径
+- **THEN** 渲染与注册成功，全程不依赖守护进程侧存在 `appkeeper.toml` 文件路径
 
 #### Scenario: 预览携带非致命警告
 

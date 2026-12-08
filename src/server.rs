@@ -4191,7 +4191,7 @@ mod tests {
             "/v1/compose/up/preview",
             &serde_json::json!({
                 "name": "shop",
-                "content": "/opt/shop/.appkeeper.toml",
+                "content": "/opt/shop/appkeeper.toml",
                 "base_dir": "/opt/shop"
             }),
         );

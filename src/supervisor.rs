@@ -4780,7 +4780,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let app_file = dir.join("appkeeper.toml");
+        let app_file = dir.join(config::DECLARATION_FILE);
         std::fs::write(&app_file, toml_text).unwrap();
         link_for_test(
             &app_file,
@@ -6882,7 +6882,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let app_file = dir.join("appkeeper.toml");
+        let app_file = dir.join(config::DECLARATION_FILE);
         std::fs::write(
             &app_file,
             "[program.unless]\ncommand = 'sleep 30'\nstartsecs = 0.0\nrestart = 'unless-stopped'\n\
@@ -6963,7 +6963,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let app_file = dir.join("appkeeper.toml");
+        let app_file = dir.join(config::DECLARATION_FILE);
         std::fs::write(
             &app_file,
             "[program.unless]\ncommand = 'sleep 30'\nstartsecs = 0.0\nrestart = 'unless-stopped'\n",
@@ -7046,12 +7046,12 @@ mod tests {
         );
         sup.set_config_path(&cfg_path);
         std::fs::write(
-            &dir.join("appkeeper.toml"),
+            &dir.join(config::DECLARATION_FILE),
             "[program.unless]\ncommand = 'sleep 30'\nstartsecs = 0.0\nrestart = 'unless-stopped'\n",
         )
         .unwrap();
         link_for_test(
-            &dir.join("appkeeper.toml"),
+            &dir.join(config::DECLARATION_FILE),
             &dir.join("app.d").join("demo.toml"),
         );
         sup.bootstrap().unwrap();
@@ -7150,7 +7150,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let app_file = dir.join("appkeeper.toml");
+        let app_file = dir.join(config::DECLARATION_FILE);
         std::fs::write(
             &app_file,
             "[program.unless]\ncommand = 'sleep 30'\nstartsecs = 0.0\nrestart = 'unless-stopped'\n\

@@ -6,9 +6,9 @@ appkeeper 目前没有「声明式编排」入口：`ak run --` 只能单程序�
 
 ## What Changes
 
-- **新增 `.appkeeper.toml` 声明文件与 `ak compose up [dir]` 子命令**：
+- **新增 `appkeeper.toml` 声明文件与 `ak compose up [dir]` 子命令**：
   - 文件格式**零新语法**：完整复用既有 app 配置 schema（`[app]` 可选 + `[program.*]` ≥1、未知字段拒绝；`command` 沿用既有单行带参写法，`args` 可省）；渲染时相对路径以文件所在目录为基准重写为绝对路径、裸命令名按 PATH 解析。
-  - 发现规则：缺省在 `dir`（默认 `.`）找 `.appkeeper.toml`，`-f/--file` 显式指定任意文件名；不向上递归。app 名缺省取文件所在目录名，`--name` 覆盖；`[app]` 表不引入 name 字段；沿用 `NAME_RULE` 与保留字 `all`。
+  - 发现规则：缺省在 `dir`（默认 `.`）找 `appkeeper.toml`，`-f/--file` 显式指定任意文件名；不向上递归。app 名缺省取文件所在目录名，`--name` 覆盖；`[app]` 表不引入 name 字段；沿用 `NAME_RULE` 与保留字 `all`。
   - 执行流水线 daemon-first：守护进程按 priority + depends_on 拉起全部程序（不落盘）→ 逐个过启动判定（startsecs/健康）→ **全部成功才落盘注册**（渲染快照拷贝至 `app_dir` 顶层，非链接）；任一失败 → 停掉本轮已拉起的、零残留、非 0 退出。进度复用 run 的 NDJSON 流式反馈，`--json` 机器可读。
   - 拉起遵循守护启动同款规则：`no` 不拉、`unless-stopped` 有用户停止记录不拉并打印提示；`up` 不清除用户停止记录。
   - 守护离线：隐式后台拉起守护后继续（compose 家族语义），不走 run 的退出码 3。
@@ -38,5 +38,5 @@ appkeeper 目前没有「声明式编排」入口：`ak run --` 只能单程序�
 
 - **代码**：`src/registry.rs`（`adhoc/` 分区、`list` 扫描两处、`remove` 判据扩展、`guard_scaffold_overwrite` 路径化、pending 占位落位）、`src/supervisor.rs`（staged 多程序扩展、渲染比对/收编、启动编排复用）、`src/server.rs`（compose up 预览/提交端点）、`src/client.rs`（预览协议与 NDJSON、TTY 交互）、`src/main.rs`（`compose up` 子命令解析与旗标面）、`src/config.rs`（渲染绝对化与校验复用，无 schema 改动）。
 - **测试**：`registry`/`supervisor` 单测更新（分区、收窄后的 run --force、收编）；`xtask` e2e 新增 compose up 段（全新注册、五分支撞名、非 TTY 拒绝、失败 abort 零残留、离线拉起、来源标注、与既有顶层 run 文件共存）。
-- **文档**：README 命令速查（`compose up`、`.appkeeper.toml`、`app_dir/adhoc/` 分区、run --force 收窄的迁移提示）与「开发场景速览」（`compose up` 即 dev 一条命令：离线自动拉起、`unless-stopped`/`ak stop` 防复活、Windows 前台形态提示、webui 一次性配置）——原独立 dev 会话方案已合并入本变更（规划工件已删，探索结论沉淀于本条与任务 5.2）。
+- **文档**：README 命令速查（`compose up`、`appkeeper.toml`、`app_dir/adhoc/` 分区、run --force 收窄的迁移提示）与「开发场景速览」（`compose up` 即 dev 一条命令：离线自动拉起、`unless-stopped`/`ak stop` 防复活、Windows 前台形态提示、webui 一次性配置）——原独立 dev 会话方案已合并入本变更（规划工件已删，探索结论沉淀于本条与任务 5.2）。
 - **不影响**：app 配置 schema 与四层默认级联、apply/pending 语义、webui、控制面既有端点与准入、bench。

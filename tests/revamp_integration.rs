@@ -19,6 +19,7 @@
 //! isolation contract (the latter conditionally: it needs root + a second
 //! account, which CI and developer machines usually lack).
 
+use appkeeper::DECLARATION_FILE;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -616,7 +617,7 @@ fn run_daemon_first_failures_leave_no_residue() {
     let owner = ws.root.join("owner-app");
     std::fs::create_dir_all(&owner).unwrap();
     std::fs::write(
-        owner.join("appkeeper.toml"),
+        owner.join(DECLARATION_FILE),
         format!("[program.clash]\ncommand = \"{sleep}\"\nargs = [\"300\"]\nstartsecs = 0.2\n"),
     )
     .unwrap();
@@ -1180,7 +1181,7 @@ fn add_restart_over_legacy_app_table_stays_valid() {
     let deploy = ws.root.join("deploy");
     std::fs::create_dir_all(&deploy).unwrap();
     std::fs::write(
-        deploy.join("appkeeper.toml"),
+        deploy.join(DECLARATION_FILE),
         "[app]\nautorestart = \"always\"\n\n[program.p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )
     .unwrap();
@@ -1196,13 +1197,13 @@ fn add_restart_over_legacy_app_table_stays_valid() {
     assert!(ok, "compose must succeed (exit {code}): {out}");
 
     // The written file must not mix the new and deprecated fields in one layer.
-    let text = std::fs::read_to_string(deploy.join("appkeeper.toml")).unwrap();
+    let text = std::fs::read_to_string(deploy.join(DECLARATION_FILE)).unwrap();
     assert!(
         !(text.contains("restart =")
             && (text.contains("autorestart") || text.contains("autostart"))),
         "compose must migrate the legacy fields, not mix them: {text}"
     );
-    let (ok, _code, out) = ws.cli(&["validate", deploy.join("appkeeper.toml").to_str().unwrap()]);
+    let (ok, _code, out) = ws.cli(&["validate", deploy.join(DECLARATION_FILE).to_str().unwrap()]);
     assert!(ok, "the migrated app must still validate: {out}");
 
     // And the daemon must actually load it.

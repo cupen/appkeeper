@@ -339,12 +339,12 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 ### Requirement: 声明式编排（compose up）
 
-`ak compose up [dir]` SHALL 以项目声明文件 `.appkeeper.toml` 为唯一事实源，把其中声明的整组程序交由守护进程启动并注册（daemon-first，端点族与流式进度见 `control-plane` 能力规范）。
+`ak compose up [dir]` SHALL 以项目声明文件 `appkeeper.toml` 为唯一事实源，把其中声明的整组程序交由守护进程启动并注册（daemon-first，端点族与流式进度见 `control-plane` 能力规范）。
 
 **文件与发现**：
 
-- `.appkeeper.toml` SHALL 为一份合法的 app 部署配置（字段域与校验见 `configuration` 能力）：`[app]` 表可选（承载组级默认值与身份三段元数据 `id` / `name` / `desc`），`[program.<名>]` 表至少一个，未知字段 SHALL 被校验拒绝。本能力不为其新增任何配置字段。
-- `dir` 缺省为 `.`；`compose up` SHALL 只在 `dir` 下寻找 `.appkeeper.toml`，MUST NOT 向上级目录递归查找；找不到时 SHALL 以非零码报错并列出查找过的路径。`-f/--file <路径>` SHALL 显式指定声明文件，此时文件名不受限。
+- `appkeeper.toml` SHALL 为一份合法的 app 部署配置（字段域与校验见 `configuration` 能力）：`[app]` 表可选（承载组级默认值与身份三段元数据 `id` / `name` / `desc`），`[program.<名>]` 表至少一个，未知字段 SHALL 被校验拒绝。本能力不为其新增任何配置字段。
+- `dir` 缺省为 `.`；`compose up` SHALL 只在 `dir` 下寻找 `appkeeper.toml`，MUST NOT 向上级目录递归查找；找不到时 SHALL 以非零码报错并列出查找过的路径。`-f/--file <路径>` SHALL 显式指定声明文件，此时文件名不受限。
 - app id SHALL 按以下优先级确定：`--id` 显式给出时以其为准；否则取声明的 `[app] id`；两者皆无时取声明文件所在目录的目录名（stem）。id SHALL 满足既有命名规则，保留字 `all` MUST 拒绝。声明了 `[app] id` 即固定身份：`--id` 只能与之一致，不一致 SHALL 在预览阶段以校验错误拒绝、零副作用（MUST NOT 停止或改写任何既有程序与注册记录）。未声明 `id` 的声明保持「名字属于调用现场」：同一份声明可以用不同 `--id` 部署多份。声明的 `[app] name`（显示名）与 `desc` 随声明原样进入注册记录。
 - `compose up` SHALL 仅接受 `-f/--file`、`--id`、`--force`、`--json` 与 `-e/--env NAME=VALUE`（可重复）五类旗标；内容微调旗标（`--restart`、`--priority` 等）与显示名 / 描述旗标（`--name`、`--desc`——二者只能写在声明里，出现在 `up` 之前或之后均同）MUST 以用法错误拒绝，MUST NOT 静默忽略——声明文件是唯一内容事实源。`up` 为 `ak compose` 的保留子命令词，MUST NOT 被当作 path 参与形态分派。
 - `-e NAME=VALUE` SHALL 在解析前替换声明文本中的 `${NAME}` 占位符；`${NAME:-default}` 在未传值时才用默认值。未传值且无默认值的 `${NAME}`、以及 `${program.<名>.<字段>}` 等运行期动作变量 SHALL 原样保留（交给 shell / 运行期替换层），MUST NOT 因未知而报错。`$$` SHALL 表示字面 `$`（`$${NAME}` 原样抵达程序）。名字须为环境变量形态（字母或 `_` 开头，仅字母数字与 `_`），否则以校验类错误拒绝。替换仅作用于本次调用的渲染，MUST NOT 持久化变量值（落盘的是替换后的快照）。
@@ -352,7 +352,7 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 **渲染与落盘**：
 
 - 渲染 SHALL 把相对路径以声明文件所在目录为基准重写为绝对路径后写入注册记录；`command` SHALL 沿用既有单行带参写法（按 shell 词法拆分为 argv、不经过 shell、与显式 `args` 互斥，见 `configuration` 能力），拆分后的首 token 为裸命令名时 SHALL 按提交方环境解析为绝对路径（与 run ad-hoc 的命令解析规则一致）。
-- 注册记录 SHALL 为渲染快照的真实文件，落位于 `app_dir` 顶层 `<name>.toml`；MUST NOT 以链接指向 `.appkeeper.toml`。声明文件与注册记录允许漂移，漂移收敛由下述撞名语义完成。
+- 注册记录 SHALL 为渲染快照的真实文件，落位于 `app_dir` 顶层 `<name>.toml`；MUST NOT 以链接指向 `appkeeper.toml`。声明文件与注册记录允许漂移，漂移收敛由下述撞名语义完成。
 
 **执行流水线（daemon-first）**：
 
@@ -372,12 +372,12 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 全新声明注册并按序拉起
 
-- **WHEN** 项目根有含 `web`（priority 10）与 `worker`（depends_on `web`）的 `.appkeeper.toml`，执行 `ak compose up`
+- **WHEN** 项目根有含 `web`（priority 10）与 `worker`（depends_on `web`）的 `appkeeper.toml`，执行 `ak compose up`
 - **THEN** 守护进程先拉起 `web` 再拉起 `worker`，二者均过启动判定后 `app_dir/<目录名>.toml` 落盘，命令以 0 退出并打印逐程序结果
 
 #### Scenario: 找不到声明文件
 
-- **WHEN** 在没有 `.appkeeper.toml` 的目录执行 `ak compose up`
+- **WHEN** 在没有 `appkeeper.toml` 的目录执行 `ak compose up`
 - **THEN** 以非零码报错并列出查找过的路径，不联系守护进程、不产生任何注册产物
 
 #### Scenario: 保留字与非法名拒绝
@@ -397,12 +397,12 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: -e 替换声明占位符
 
-- **WHEN** `.appkeeper.toml` 中写有 `${PORT}`、`${MODE:-dev}` 与 `${HOME}`，执行 `ak compose up -e PORT=8080`
+- **WHEN** `appkeeper.toml` 中写有 `${PORT}`、`${MODE:-dev}` 与 `${HOME}`，执行 `ak compose up -e PORT=8080`
 - **THEN** 注册记录中 `${PORT}` 渲染为 `8080`、`${MODE:-dev}` 渲染为 `dev`，而 `${HOME}` 原样保留（交给程序的 shell）；变量值不落盘
 
 #### Scenario: 单行 command 与相对路径渲染
 
-- **WHEN** `.appkeeper.toml` 位于 `/opt/shop/`，其中 `work_dir = "./data"`、`command = "python -m http.server 8000"`（未写 `args`）
+- **WHEN** `appkeeper.toml` 位于 `/opt/shop/`，其中 `work_dir = "./data"`、`command = "python -m http.server 8000"`（未写 `args`）
 - **THEN** 注册记录中 `work_dir` 渲染为 `/opt/shop/data`，`command` 为按提交方环境解析出的绝对路径、`args` 为 `["-m", "http.server", "8000"]`
 
 #### Scenario: 同名一致且在运行为无操作
@@ -422,7 +422,7 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 #### Scenario: 有差异时交互确认更新
 
-- **WHEN** 已注册的同名 app 与修改后的 `.appkeeper.toml` 渲染结果有差异，TTY 上执行 `ak compose up` 并确认
+- **WHEN** 已注册的同名 app 与修改后的 `appkeeper.toml` 渲染结果有差异，TTY 上执行 `ak compose up` 并确认
 - **THEN** 既有程序被停止、注册记录被原子重写、新配置按序拉起，命令以 0 退出
 
 #### Scenario: 有差异时交互拒绝

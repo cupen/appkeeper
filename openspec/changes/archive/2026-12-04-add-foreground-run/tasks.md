@@ -4,7 +4,7 @@
 - [x] 1.2 在 `src/main.rs` 增加顶层 `Dev` 子命令：位置参数 `dir`（缺省 `.`）、`-f/--file`、可重复 `-e/--env`；其余旗标由 clap 以未知参数拒绝（退出 2）；全局 `-c` 仍可用；验证：`ak dev --restart always`、`ak dev --name web`、`ak dev --desc web` 均退出 2
 - [x] 1.3 root 拒绝：把「euid 为 0 / 提权令牌 → 拒绝」抽成接收 euid 的纯函数，在读取声明之前调用，以 2 退出并提示去掉 sudo；Windows 检查提权令牌；验证：纯函数单测覆盖 0 与非 0；e2e 在可无密码提权时以 root 跑一次断言退出 2 且无文件产生，不可提权时标记跳过
 - [x] 1.4 抽出「只装载 app 声明」的配置入口（`src/config.rs`）：复用 `[program.*]` / `[app]` 解析与字段校验，但不校验 daemon 必需键；显式 `-c` 时只合并 `[app-default]`；验证：无 `/etc/appkeeper/daemon.toml` 时单测可装载，`log_dir` 相对路径不导致拒绝
-- [x] 1.5 复用 `compose up` 的声明发现与 `-e` 替换：`dir/.appkeeper.toml` 不向上查找、`-f` 任意文件名、`${NAME}`/`${NAME:-default}`/`$$` 规则一致；验证：单测覆盖缺省发现、`-f`、找不到文件的错误路径、四种占位符形态
+- [x] 1.5 复用 `compose up` 的声明发现与 `-e` 替换：`dir/appkeeper.toml` 不向上查找、`-f` 任意文件名、`${NAME}`/`${NAME:-default}`/`$$` 规则一致；验证：单测覆盖缺省发现、`-f`、找不到文件的错误路径、四种占位符形态
 - [x] 1.6 内存渲染运行定义与 `name` 处理：相对路径按声明目录转绝对；`command` 按既有词法拆分并解析首 token；把声明的 `[app] name`（有则用）否则目录名作为渲染入口的名称参数，不比对目录名；验证：单测断言渲染结果与 `compose up` 一致且不产生文件；声明 `name = "shop"` 而目录名为 `shop-dev` 时照常运行
 - [x] 1.7 `depends_on` 限定在本次声明内：引用未知程序时以校验错误拒绝；验证：单测断言错误信息点名未知依赖、退出 2
 

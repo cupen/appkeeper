@@ -7,7 +7,7 @@ socket 普通用户够不着。为了在终端里跑一个 debug 二进制，这
 
 ## What Changes
 
-- 新增顶层动词 **`ak dev [dir] [-f FILE] [-e K=V]`**：以 `.appkeeper.toml`（或 `-f`
+- 新增顶层动词 **`ak dev [dir] [-f FILE] [-e K=V]`**：以 `appkeeper.toml`（或 `-f`
   指定文件）为唯一事实源，在**当前终端前台**、以**当前用户**运行整组程序，进程退出
   即结束。名字短、无别名；「前台、无守护、当前用户」由 help 首句说明。
 - **独立入口，模式不由旗标选择**：不是 `compose` / `daemon` 下的子命令或旗标，漏打

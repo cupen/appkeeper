@@ -2739,11 +2739,9 @@ pub fn validate_all(apps: &[ResolvedApp]) -> Result<()> {
 // declaration rendering (add-compose-up D2)
 // ---------------------------------------------------------------------------
 
-/// The project declaration file `ak compose up` reads. Its name is fixed so
-/// the discovery rule is one fact in one place (the CLI passes the file's
-/// CONTENT to the daemon — a tcp:// client and the daemon may live on
-/// different machines).
-pub const DECLARATION_FILE: &str = ".appkeeper.toml";
+// The declaration filename lives in the crate root (lib.rs) so integration
+// tests and xtask share the same fact; re-exported for existing callers.
+pub use appkeeper::DECLARATION_FILE;
 
 /// App names that can never be used because they are CLI keywords. `all` is
 /// the apply-all keyword (apply-workflow spec); defined here so the
@@ -2827,7 +2825,7 @@ fn is_valid_var_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Render a `.appkeeper.toml` declaration into the canonical registration
+/// Render a `appkeeper.toml` declaration into the canonical registration
 /// snapshot (add-compose-up task 2.1/2.2):
 ///
 /// 1. parse (`AppRaw`, unknown fields rejected, at least one `[program.*]`);
@@ -3088,7 +3086,7 @@ pub fn import_legacy(legacy_path: &Path) -> Result<LegacyImport> {
         bail!("legacy config has no [[program]] entries");
     }
     let dir = legacy_path.parent().unwrap_or(Path::new("."));
-    let new_file = dir.join("appkeeper.toml");
+    let new_file = dir.join(DECLARATION_FILE);
     if new_file.exists() {
         bail!(
             "{} already exists; refusing to overwrite during legacy import",
@@ -5728,7 +5726,7 @@ mod tests {
         // Round-trip: the rendered text parses and resolves to the same
         // command/work_dir the resolution computed.
         let raw: AppRaw = toml::from_str(&a).unwrap();
-        let resolved = resolve_app("shop", &dir.join(".appkeeper.toml"), &raw, None).unwrap();
+        let resolved = resolve_app("shop", &dir.join("appkeeper.toml"), &raw, None).unwrap();
         let web = resolved.programs.iter().find(|p| p.name == "web").unwrap();
         assert!(Path::new(&web.command).is_absolute());
         assert_eq!(
