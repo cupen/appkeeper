@@ -2748,7 +2748,9 @@ fn dev_cmd(
         );
         std::process::exit(EXIT_CONFIG);
     }
-    let vars = match parse_envs(envs) {
+    // `-e NAME=VALUE` pairs are validated before any path work; they are
+    // merged over the built-in declaration variables once `base_dir` is known.
+    let env_vars = match parse_envs(envs) {
         Ok(v) => v,
         Err(code) => std::process::exit(code),
     };
@@ -2776,6 +2778,10 @@ fn dev_cmd(
             std::process::exit(EXIT_CONFIG);
         }
     };
+    // Built-in defaults first, then `-e` (explicit values win) — the same
+    // order `compose up` uses, so both entries render identically.
+    let mut vars = config::declaration_builtin_vars(&base_dir);
+    vars.extend(env_vars);
     // The declared `[app] name` (else the directory name) labels the render;
     // it is never compared with the directory name (D8).
     let name = match config::dev_entry_name(declared_name(&content).as_deref(), &base_dir) {
@@ -2850,8 +2856,9 @@ fn compose_up_cmd(
 ) -> Result<()> {
     // `-e NAME=VALUE` pairs feed `${NAME}` in the declaration; malformed pairs
     // are config errors (same rule as `ak run --env`), checked before any
-    // daemon contact or path work.
-    let vars = match parse_envs(envs) {
+    // daemon contact or path work. The built-in variables are merged after
+    // `base_dir` is known (below).
+    let env_vars = match parse_envs(envs) {
         Ok(v) => v,
         Err(code) => std::process::exit(code),
     };
@@ -2874,6 +2881,12 @@ fn compose_up_cmd(
             std::process::exit(EXIT_CONFIG);
         }
     };
+    // Built-in `CURDIR` / `PWD` / `USER` defaults first, then `-e` (explicit
+    // values win). Computed here: the daemon renders, but `PWD` / `USER`
+    // describe the caller (design D1/D2). The existing `vars` field carries
+    // them — no protocol change.
+    let mut vars = config::declaration_builtin_vars(&base_dir);
+    vars.extend(env_vars);
     let app = match compose_up_app_name(&base_dir, name, declared_name(&content)) {
         Ok(n) => n,
         Err(msg) => {

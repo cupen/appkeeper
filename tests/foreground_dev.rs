@@ -765,6 +765,142 @@ fn file_flag_and_env_substitution() {
     assert_eq!(entries.len(), 1, "only dev.toml remains: {entries:?}");
 }
 
+/// The three built-in declaration variables (add-declaration-builtin-vars):
+/// `${CURDIR}` is the declaration file's directory (not the process cwd),
+/// `${PWD}` the invoking cwd (a different directory here) and `${USER}` the
+/// caller; `$${USER}` stays literal for the program's shell.
+#[test]
+fn builtin_vars_curdir_pwd_user() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("builtin");
+    let shop = ws.path("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let script = shop.join("run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"cwd=$(pwd -P)\"\necho \"owner=$OWNER\"\necho \"escaped=$ESCAPED\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let decl = shop.join("dev.toml");
+    std::fs::write(
+        &decl,
+        "[program.api]\n\
+         command = \"${CURDIR}/run.sh\"\n\
+         work_dir = \"${PWD}\"\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n\
+         \n\
+         [program.api.env]\n\
+         OWNER = \"${USER}\"\n\
+         ESCAPED = \"$${USER}\"\n",
+    )
+    .unwrap();
+    // A cwd distinct from the declaration directory: `${PWD}` must be the
+    // caller's, `${CURDIR}` the file's.
+    let caller_cwd = ws.path("caller-cwd");
+    std::fs::create_dir_all(&caller_cwd).unwrap();
+    let out = Command::new(bin())
+        .current_dir(&caller_cwd)
+        .arg("dev")
+        .args(["-f", decl.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let want_cwd = std::fs::canonicalize(&caller_cwd).unwrap();
+    assert!(
+        stdout.contains(&format!("cwd={}", want_cwd.display())),
+        "work_dir = ${{PWD}} is the caller cwd ({}): {stdout}",
+        want_cwd.display()
+    );
+    let want_user = ["USER", "LOGNAME"]
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+        .expect("the test session has a user name");
+    assert!(
+        stdout.contains(&format!("owner={want_user}")),
+        "${{USER}} is the caller ({want_user}): {stdout}"
+    );
+    assert!(
+        stdout.contains("escaped=${USER}"),
+        "$$ escaping keeps the literal for the program: {stdout}"
+    );
+}
+
+/// `-e CURDIR=<other>` beats the built-in default (`-e` 覆盖内置变量). The
+/// declaration directory deliberately has no `web.sh`, so the built-in value
+/// could not have started anything: only the explicit value resolves.
+#[test]
+fn env_flag_overrides_the_builtin_curdir() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("builtin-override");
+    let shop = ws.path("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let alt = ws.path("alt");
+    std::fs::create_dir_all(&alt).unwrap();
+    let script = alt.join("web.sh");
+    std::fs::write(&script, "#!/bin/sh\necho \"override=yes\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let decl = shop.join("dev.toml");
+    std::fs::write(
+        &decl,
+        "[program.api]\ncommand = \"${CURDIR}/web.sh\"\nstartsecs = 0.0\nrestart = \"no\"\n",
+    )
+    .unwrap();
+    let explicit = format!("CURDIR={}", alt.display());
+    let out = ws.run(&["-f", decl.to_str().unwrap(), "-e", &explicit]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("override=yes"),
+        "the explicit -e value wins over the built-in: {stdout}"
+    );
+}
+
+/// No user name in the environment means `${USER}` is NOT injected: it
+/// reaches the program verbatim (取不到时不注入), never as an empty value.
+#[cfg(unix)]
+#[test]
+fn builtin_user_is_omitted_when_the_environment_has_none() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("builtin-nouser");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"echo owner=$OWNER\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\n\
+         [program.api.env]\nOWNER = \"${USER}\"\n",
+    );
+    let out = Command::new(bin())
+        .current_dir(&ws.root)
+        .arg("dev")
+        .env_remove("USER")
+        .env_remove("LOGNAME")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ak dev");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("owner=${USER}"),
+        "an unavailable user keeps the placeholder verbatim: {stdout}"
+    );
+}
+
 /// A declared `[app] name` that differs from the directory name runs
 /// normally; the name is never compared with the directory.
 #[test]

@@ -109,7 +109,12 @@ ak webui --print-url   # 只打印完整 URL，复制到别的机器用
 
 ```bash
 ak dev -f appkeeper.toml    # 本终端前台跑起整组声明，无守护、不落盘
+ak dev -e PORT=8080         # 给声明里的 ${PORT} 占位符传值
 ```
+
+声明里另可用 `${CURDIR}`（声明文件所在目录）、`${PWD}`（运行 `ak` 时的进程
+工作目录）、`${USER}`（调用者用户名）三个内置变量，与 `ak compose up` 同规则
+——内置值作默认，`-e` 同名覆盖，`$${USER}` 留给程序运行期展开。
 
 快速启动和管理开发环境的进程：以当前用户直接起子进程，多程序按
 priority / depends_on 拓扑启动、stdout/stderr 行首带 `[名]`；Ctrl+C / SIGTERM
@@ -127,8 +132,13 @@ CLI 退出码：`0` 成功、`1` 一般错误、`2` 配置/用法错误、`3` �
 ak compose up                   # 当前目录；守护离线时自动后台拉起后继续
 ak compose up ~/proj/web        # 指定目录
 ak compose up -e PORT=9090      # 给声明里的 ${PORT} 占位符传值
+ak compose up -e CURDIR=/srv/other  # 覆盖内置的 ${CURDIR}（缺省取声明目录）
 ak compose up --force           # 有差异时跳过确认，直接停旧启新
 ```
+
+声明里可用的占位符包括 `-e` 显式值与 `${CURDIR}` / `${PWD}` / `${USER}`
+三个内置变量（`-e` 同名覆盖，`$$` 转义；取值规则见
+[doc/compose-up.md](doc/compose-up.md)）。
 
 完整规则见 [doc/compose-up.md](doc/compose-up.md)。
 

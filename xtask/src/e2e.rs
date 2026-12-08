@@ -5401,6 +5401,114 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     )?;
     wait_running(ws, "dp_web")?;
 
+    // Built-in declaration variables (add-declaration-builtin-vars): CURDIR
+    // tracks the declaration directory, PWD the invoking cwd and USER the
+    // caller; `$$` still hands `${USER}` to the program verbatim, and `-e`
+    // overrides the built-in default.
+    let builtin_proj = ws.root.join("builtin-proj");
+    std::fs::create_dir_all(&builtin_proj)?;
+    let caller_pwd = std::env::current_dir()?;
+    let caller_user = ["USER", "LOGNAME"]
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+    let sleep_script = builtin_proj.join("sleep.sh");
+    std::fs::write(
+        &sleep_script,
+        format!("#!/bin/sh\nexec \"{sleep_s}\" 100000\n"),
+    )?;
+    chmod_exec(&sleep_script)?;
+    let builtin_decl = "[program.bv_web]\ncommand = \"${CURDIR}/sleep.sh\"\n\
+                         work_dir = \"${PWD}\"\nstartsecs = 0.2\nrestart = \"always\"\n\n\
+                         [program.bv_web.env]\nOWNER = \"${USER}\"\nESCAPED = \"$${USER}\"\n";
+    std::fs::write(builtin_proj.join(DECLARATION_FILE), builtin_decl)?;
+    let builtin_s = builtin_proj.to_string_lossy().replace('\\', "/");
+    let builtin_record = apps.join("builtin-proj.toml");
+    // TOML basic strings escape `\`; normalize both sides so the path
+    // assertions hold on Windows too.
+    let norm = |s: &str| s.replace("\\\\", "/").replace('\\', "/");
+
+    step("CU1b''. built-in variables substitute CURDIR/PWD/USER; $${USER} stays literal");
+    let out = cli(bin, ws, &["compose", "up", &builtin_s])?;
+    expect(
+        out.contains("app[builtin-proj] registered"),
+        &format!("the declaration using the built-ins registers: {out:?}"),
+    )?;
+    let record = std::fs::read_to_string(&builtin_record)?;
+    let want_command = norm(&format!(
+        "command = \"{}/sleep.sh\"",
+        std::fs::canonicalize(&builtin_proj)?.display()
+    ));
+    expect(
+        norm(&record).contains(&want_command),
+        &format!(
+            "CURDIR resolves the command against the declaration dir (want {want_command:?}): {record:?}"
+        ),
+    )?;
+    let want_wd = norm(&format!("work_dir = \"{}\"", caller_pwd.display()));
+    expect(
+        norm(&record).contains(&want_wd),
+        &format!("PWD renders the caller cwd (want {want_wd:?}): {record:?}"),
+    )?;
+    let want_owner = match &caller_user {
+        Some(u) => format!("OWNER = \"{u}\""),
+        None => "OWNER = \"${USER}\"".to_string(),
+    };
+    expect(
+        record.contains(&want_owner),
+        &format!("USER renders the caller name (want {want_owner:?}): {record:?}"),
+    )?;
+    expect(
+        record.contains("ESCAPED = \"${USER}\""),
+        &format!("$${{USER}} reaches the program verbatim: {record:?}"),
+    )?;
+    wait_running(ws, "bv_web")?;
+
+    // An explicit `-e CURDIR=...` wins over the built-in default.
+    let override_proj = ws.root.join("builtin-override-proj");
+    let alt_dir = ws.root.join("builtin-alt");
+    std::fs::create_dir_all(&override_proj)?;
+    std::fs::create_dir_all(&alt_dir)?;
+    let alt_script = alt_dir.join("sleep.sh");
+    std::fs::write(
+        &alt_script,
+        format!("#!/bin/sh\nexec \"{sleep_s}\" 100000\n"),
+    )?;
+    chmod_exec(&alt_script)?;
+    std::fs::write(
+        override_proj.join(DECLARATION_FILE),
+        "[program.ov_web]\ncommand = \"${CURDIR}/sleep.sh\"\nstartsecs = 0.2\n\
+         restart = \"always\"\n",
+    )?;
+    let override_s = override_proj.to_string_lossy().replace('\\', "/");
+    let alt_s = alt_dir.to_string_lossy().replace('\\', "/");
+
+    step("CU1b'''. `-e CURDIR=...` overrides the built-in default");
+    let out = cli(
+        bin,
+        ws,
+        &[
+            "compose",
+            "up",
+            &override_s,
+            "-e",
+            &format!("CURDIR={alt_s}"),
+        ],
+    )?;
+    expect(
+        out.contains("app[builtin-override-proj] registered"),
+        &format!("the overridden declaration registers: {out:?}"),
+    )?;
+    let record = std::fs::read_to_string(apps.join("builtin-override-proj.toml"))?;
+    let want_command = norm(&format!(
+        "command = \"{}/sleep.sh\"",
+        std::fs::canonicalize(&alt_dir)?.display()
+    ));
+    expect(
+        norm(&record).contains(&want_command),
+        &format!("the explicit -e value wins (want {want_command:?}): {record:?}"),
+    )?;
+    wait_running(ws, "ov_web")?;
+
     // -- identity declarations (add-program-user) ---------------------------
 
     step("CU1c. identity is resolved and judged before anything is written or started");
