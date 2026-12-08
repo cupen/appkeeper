@@ -11,7 +11,7 @@
 
 **Goals:**
 
-- `.appkeeper.toml` → `compose up` 一条命令完成「声明 → daemon 启动 → 注册」，失败零残留。
+- `appkeeper.toml` → `compose up` 一条命令完成「声明 → daemon 启动 → 注册」，失败零残留。
 - run 与 compose 的注册产物从落位即可区分，覆盖权限由路径判据取代 symlink 探测。
 - 撞名交互的确认发生在 CLI（TTY），判定与执行全部在 daemon（防竞态、远程可用）。
 

@@ -102,6 +102,7 @@
 //! exists because these paths span process boundaries (child processes, HTTP,
 //! WS, a browser) and take ~20-40s.
 
+use appkeeper::DECLARATION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -173,19 +174,19 @@ fn setup_workspace(tag: &str) -> Result<Workspace> {
         ),
     )?;
     std::fs::write(
-        root.join("app-alpha/appkeeper.toml"),
+        root.join("app-alpha").join(DECLARATION_FILE),
         "[app]\nrestart = \"always\"\n\n[program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n[program.worker]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
     std::fs::write(
-        root.join("app-beta/appkeeper.toml"),
+        root.join("app-beta").join(DECLARATION_FILE),
         "[app]\ndesc = \"beta app\"\nrestart = \"always\"\n\n[program.job]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
     link_registration(
-        &root.join("app-alpha/appkeeper.toml"),
+        &root.join("app-alpha").join(DECLARATION_FILE),
         &root.join("apps/alpha.toml"),
     )?;
     link_registration(
-        &root.join("app-beta/appkeeper.toml"),
+        &root.join("app-beta").join(DECLARATION_FILE),
         &root.join("apps/beta.toml"),
     )?;
     Ok(Workspace {
@@ -940,7 +941,7 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
             &format!("the offline listing names the registered app {name}: {combined:?}"),
         )?;
     }
-    let alpha_body = ws.root.join("app-alpha/appkeeper.toml");
+    let alpha_body = ws.root.join("app-alpha").join(DECLARATION_FILE);
     expect(
         combined.contains(&alpha_body.display().to_string()),
         "the listing shows each app's config-body path",
@@ -1891,7 +1892,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
 
     step("A. disk edit only enters pending (no process action)");
     std::fs::write(
-        ws.root.join("app-alpha/appkeeper.toml"),
+        ws.root.join("app-alpha").join(DECLARATION_FILE),
         "[app]\nrestart = \"always\"\n\n[program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n[program.worker]\ncommand = \"sleep 200000\"\nstartsecs = 0.2\n",
     )?;
     // Periodic detection window (monitor_interval 0.5s).
@@ -1945,7 +1946,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     // Give beta a pending change too (the description stays so the later
     // `ps` DESCRIPTION assertion has a registry value to read).
     std::fs::write(
-        ws.root.join("app-beta/appkeeper.toml"),
+        ws.root.join("app-beta").join(DECLARATION_FILE),
         "[app]\ndesc = \"beta app\"\nrestart = \"always\"\n\n[program.job]\ncommand = \"sleep 300000\"\nstartsecs = 0.2\n",
     )?;
     let job_pid = pid_of(ws, "job")?.expect("job running");
@@ -2030,7 +2031,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     let gamma = ws.root.join("app-gamma");
     std::fs::create_dir_all(&gamma)?;
     std::fs::write(
-        gamma.join("appkeeper.toml"),
+        gamma.join(DECLARATION_FILE),
         "[app]\nrestart = \"always\"\n\n[program.gamma]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
     let out = cli(
@@ -2097,7 +2098,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("`ps --all` marks the pending-added row new: {gamma_row:?}"),
     )?;
     expect(
-        full.contains(&gamma.join("appkeeper.toml").display().to_string()),
+        full.contains(&gamma.join(DECLARATION_FILE).display().to_string()),
         "the full view carries the app's config-body path",
     )?;
     let all_json = cli(bin, ws, &["ps", "--all", "--out", "json"])?;
@@ -2130,7 +2131,7 @@ fn cli_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     // Re-sync disk with the running definitions so the browser pass starts
     // from a clean slate (worker currently runs sleep 200000 after step B).
     std::fs::write(
-        ws.root.join("app-alpha/appkeeper.toml"),
+        ws.root.join("app-alpha").join(DECLARATION_FILE),
         "[app]\nrestart = \"always\"\n\n[program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n[program.worker]\ncommand = \"sleep 200000\"\nstartsecs = 0.2\n",
     )?;
     wait_pending_empty(ws)
@@ -2305,7 +2306,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     // Give alpha a pending change; delta's app-scoped --apply must not touch it.
     let worker_before = pid_of(ws, "worker")?;
     std::fs::write(
-        ws.root.join("app-alpha/appkeeper.toml"),
+        ws.root.join("app-alpha").join(DECLARATION_FILE),
         "[app]\nrestart = \"always\"\n\n[program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n[program.worker]\ncommand = \"sleep 300000\"\nstartsecs = 0.2\n",
     )?;
     cli(bin, ws, &["config", "--reload"])?; // publish the pending preview
@@ -2341,7 +2342,7 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     )?;
     // Restore alpha's disk to the applied content so no pending leaks on.
     std::fs::write(
-        ws.root.join("app-alpha/appkeeper.toml"),
+        ws.root.join("app-alpha").join(DECLARATION_FILE),
         "[app]\nrestart = \"always\"\n\n[program.web]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n\n[program.worker]\ncommand = \"sleep 200000\"\nstartsecs = 0.2\n",
     )?;
     cli(bin, ws, &["config", "--reload"])?;
@@ -2410,8 +2411,8 @@ fn scaffold_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("gamma's removal names the kept deployment config: {out:?}"),
     )?;
     expect(
-        ws.root.join("app-gamma/appkeeper.toml").is_file(),
-        "gamma's appkeeper.toml still exists",
+        ws.root.join("app-gamma").join(DECLARATION_FILE).is_file(),
+        "gamma's declaration file still exists",
     )?;
     expect(
         pid_of(ws, "gamma")?.is_none(),
@@ -2473,7 +2474,7 @@ fn remove_guard_pass(bin: &Path) -> Result<()> {
 
 fn remove_guard_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     let apps = ws.root.join("apps");
-    let alpha_body = ws.root.join("app-alpha/appkeeper.toml");
+    let alpha_body = ws.root.join("app-alpha").join(DECLARATION_FILE);
     // spawn_daemon waits on the control endpoint; wait for the console too.
     let health = format!("http://127.0.0.1:{}/api/health", ws.webui_port);
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -2740,7 +2741,7 @@ fn remove_guard_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     step("RG5. a program in backoff blocks removal; stop then /v1 remove works");
     let flaky = ws.root.join("app-flaky");
     std::fs::create_dir_all(&flaky)?;
-    let flaky_body = flaky.join("appkeeper.toml");
+    let flaky_body = flaky.join(DECLARATION_FILE);
     std::fs::write(
         &flaky_body,
         "[app]\nrestart = \"always\"\n\n[program.slow]\ncommand = \"sleep 0.5\"\nstartsecs = 0.2\nrestart_backoff = 30\nmax_restart_backoff = 30\n",
@@ -2782,7 +2783,7 @@ fn remove_guard_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     // A fresh app so the shell contract is exercised on its own target.
     let shellapp = ws.root.join("app-shellrm");
     std::fs::create_dir_all(&shellapp)?;
-    let shellapp_body = shellapp.join("appkeeper.toml");
+    let shellapp_body = shellapp.join(DECLARATION_FILE);
     std::fs::write(
         &shellapp_body,
         "[app]\nrestart = \"always\"\n\n[program.svc2]\ncommand = \"sleep 300000\"\nstartsecs = 0.2\n",
@@ -2835,7 +2836,7 @@ fn remove_guard_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     step("RG7. /api/apply refuses the live deletion with the /v1 409 semantics");
     let batchy = ws.root.join("app-batchy");
     std::fs::create_dir_all(&batchy)?;
-    let batchy_body = batchy.join("appkeeper.toml");
+    let batchy_body = batchy.join(DECLARATION_FILE);
     std::fs::write(
         &batchy_body,
         "[app]\nrestart = \"always\"\n\n[program.b2]\ncommand = \"sleep 300000\"\nstartsecs = 0.2\n",
@@ -3241,7 +3242,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     step("R6. legacy field aliases read; same-layer mixing is rejected");
     let alias_dir = ws.root.join("alias-app");
     std::fs::create_dir_all(&alias_dir)?;
-    let alias_file = alias_dir.join("appkeeper.toml");
+    let alias_file = alias_dir.join(DECLARATION_FILE);
     std::fs::write(
         &alias_file,
         "[app]\nautostart = true\nautorestart = \"on-failure\"\n[program.p]\ncommand = 'sleep 100'\n",
@@ -3280,12 +3281,14 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
     expect(
         table.contains(
             &ws.root
-                .join("app-alpha/appkeeper.toml")
+                .join("app-alpha")
+                .join(DECLARATION_FILE)
                 .display()
                 .to_string(),
         ) || table.contains(
             &ws.root
-                .join("app-beta/appkeeper.toml")
+                .join("app-beta")
+                .join(DECLARATION_FILE)
                 .display()
                 .to_string(),
         ),
@@ -3325,7 +3328,7 @@ fn revamp_scenarios(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<(
         // silent). `sh` is unix-only.
         let echo_dir = ws.root.join("echo-app");
         std::fs::create_dir_all(&echo_dir)?;
-        let echo_file = echo_dir.join("appkeeper.toml");
+        let echo_file = echo_dir.join(DECLARATION_FILE);
         std::fs::write(
             &echo_file,
             "[app]\nrestart = \"always\"\n\n[program.echo-a]\ncommand = 'sh'\nargs = ['-c', 'while true; do echo a-line; sleep 0.2; done']\nstartsecs = 0.2\n\n[program.echo-b]\ncommand = 'sh'\nargs = ['-c', 'while true; do echo b-line; sleep 0.2; done']\nstartsecs = 0.2\n",
@@ -3670,7 +3673,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
 
     step("RDF5. `start <app>/all` fans out one line per program; `--json` is an array");
     std::fs::write(
-        ws.root.join("fan-app/appkeeper.toml"),
+        ws.root.join("fan-app").join(DECLARATION_FILE),
         format!(
             "[app]\nrestart = \"always\"\n\n[program.fa]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 0.2\n\n[program.fb]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 0.2\n"
         ),
@@ -3703,7 +3706,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
         // symlink registration that resolves to the source body
         // (appkeeper.toml); the hard-link fallback (unprivileged Windows)
         // reports the link itself (fan.toml) - same file either way.
-        out.contains("appkeeper.toml") || out.contains("fan.toml"),
+        out.contains(DECLARATION_FILE) || out.contains("fan.toml"),
         &format!("the config_path names the app's config body: {out:?}"),
     )?;
     let json = cli(bin, ws, &["start", "fan/all", "--json"])?;
@@ -3721,13 +3724,13 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     // `bad` exits before its (short) startsecs, so the `start <app>` wait sees it
     // as not-running and must report the app as failed.
     std::fs::write(
-        ws.root.join("fan-app/appkeeper.toml"),
+        ws.root.join("fan-app").join(DECLARATION_FILE),
         format!(
             "[app]\nrestart = \"always\"\n\n[program.fa]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 0.2\n\n[program.fb]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 0.2\n"
         ),
     )?;
     std::fs::write(
-        ws.root.join("mixed-app/appkeeper.toml"),
+        ws.root.join("mixed-app").join(DECLARATION_FILE),
         format!(
             "[app]\nrestart = \"no\"\n\n[program.ok]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 0.2\n\n[program.bad]\ncommand = \"{sleep_s}\"\nargs = [\"0.05\"]\nstartsecs = 2.0\n"
         ),
@@ -3759,7 +3762,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
 
     step("RDF6. a single-program `start` blocks until the startup judgement returns");
     std::fs::write(
-        ws.root.join("slow-app/appkeeper.toml"),
+        ws.root.join("slow-app").join(DECLARATION_FILE),
         format!(
             "[app]\nrestart = \"no\"\n\n[program.slow]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 1.5\n"
         ),
@@ -3821,7 +3824,7 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
     // (control-plane spec: 名称冲突被拒绝 — 与其他应用冲突).
     std::fs::create_dir_all(ws.root.join("owner-app"))?;
     std::fs::write(
-        ws.root.join("owner-app/appkeeper.toml"),
+        ws.root.join("owner-app").join(DECLARATION_FILE),
         format!("[program.clash]\ncommand = \"{sleep_s}\"\nargs = [\"300\"]\nstartsecs = 0.2\n"),
     )?;
     cli(
@@ -4648,14 +4651,14 @@ fn runfirst_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<()
 
 // -- compose up scenario group (add-compose-up) -------------------------------
 
-/// A `.appkeeper.toml` declaration for a project directory: `<p>_web`
+/// A `appkeeper.toml` declaration for a project directory: `<p>_web`
 /// (priority 10) → `<p>_worker` (depends_on) → `<p>_opt` (unless-stopped);
 /// everything sleeps, so the startup judgement is startsecs only. Program
 /// names carry the prefix because they are globally unique across apps.
 fn write_compose_declaration(dir: &Path, p: &str, sleep: &str, startsecs: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(
-        dir.join(".appkeeper.toml"),
+        dir.join(DECLARATION_FILE),
         format!(
             "[app]\npriority = 10\n\n\
              [program.{p}_web]\ncommand = \"{sleep}\"\nargs = [\"100000\"]\nstartsecs = {startsecs}\nrestart = \"always\"\n\n\
@@ -5042,7 +5045,7 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     write_compose_declaration(&take_proj, "t", &sleep_s, "0.2")?;
     std::fs::create_dir_all(&fail_proj)?;
     std::fs::write(
-        fail_proj.join(".appkeeper.toml"),
+        fail_proj.join(DECLARATION_FILE),
         format!(
             "[program.f_good]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\nrestart = \"always\"\n\n\
              [program.f_bad]\ncommand = \"{sleep_s}\"\nargs = [\"0.05\"]\nstartsecs = 1.0\nrestart = \"always\"\n"
@@ -5065,7 +5068,7 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("a missing declaration is a config error (exit 2), got {code}: {combined:?}"),
     )?;
     expect(
-        combined.contains(".appkeeper.toml") && combined.contains("does not search parent"),
+        combined.contains(DECLARATION_FILE) && combined.contains("does not search parent"),
         &format!("the error names the searched path and the lookup rule: {combined:?}"),
     )?;
     // Content-tuning flags are refused with the reason (spec scenario
@@ -5094,7 +5097,7 @@ fn compose_up_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     let all_proj = ws.root.join("all");
     std::fs::create_dir_all(&all_proj)?;
     std::fs::write(
-        all_proj.join(".appkeeper.toml"),
+        all_proj.join(DECLARATION_FILE),
         format!("[program.all_web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\n"),
     )?;
     let all_s = all_proj.to_string_lossy().replace('\\', "/");
@@ -5333,7 +5336,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let vars_proj = ws.root.join("vars-proj");
     std::fs::create_dir_all(&vars_proj)?;
     std::fs::write(
-        vars_proj.join(".appkeeper.toml"),
+        vars_proj.join(DECLARATION_FILE),
         format!(
             "[program.vp_web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\n\
              restart = \"always\"\n\n\
@@ -5371,7 +5374,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let defaults_proj = ws.root.join("defaults-proj");
     std::fs::create_dir_all(&defaults_proj)?;
     std::fs::write(
-        defaults_proj.join(".appkeeper.toml"),
+        defaults_proj.join(DECLARATION_FILE),
         format!(
             "[program.dp_web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\n\
              restart = \"always\"\n\n\
@@ -5397,6 +5400,114 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
         &format!("the default-less name reaches the shell verbatim: {record:?}"),
     )?;
     wait_running(ws, "dp_web")?;
+
+    // Built-in declaration variables (add-declaration-builtin-vars): CURDIR
+    // tracks the declaration directory, PWD the invoking cwd and USER the
+    // caller; `$$` still hands `${USER}` to the program verbatim, and `-e`
+    // overrides the built-in default.
+    let builtin_proj = ws.root.join("builtin-proj");
+    std::fs::create_dir_all(&builtin_proj)?;
+    let caller_pwd = std::env::current_dir()?;
+    let caller_user = ["USER", "LOGNAME"]
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+    let sleep_script = builtin_proj.join("sleep.sh");
+    std::fs::write(
+        &sleep_script,
+        format!("#!/bin/sh\nexec \"{sleep_s}\" 100000\n"),
+    )?;
+    chmod_exec(&sleep_script)?;
+    let builtin_decl = "[program.bv_web]\ncommand = \"${CURDIR}/sleep.sh\"\n\
+                         work_dir = \"${PWD}\"\nstartsecs = 0.2\nrestart = \"always\"\n\n\
+                         [program.bv_web.env]\nOWNER = \"${USER}\"\nESCAPED = \"$${USER}\"\n";
+    std::fs::write(builtin_proj.join(DECLARATION_FILE), builtin_decl)?;
+    let builtin_s = builtin_proj.to_string_lossy().replace('\\', "/");
+    let builtin_record = apps.join("builtin-proj.toml");
+    // TOML basic strings escape `\`; normalize both sides so the path
+    // assertions hold on Windows too.
+    let norm = |s: &str| s.replace("\\\\", "/").replace('\\', "/");
+
+    step("CU1b''. built-in variables substitute CURDIR/PWD/USER; $${USER} stays literal");
+    let out = cli(bin, ws, &["compose", "up", &builtin_s])?;
+    expect(
+        out.contains("app[builtin-proj] registered"),
+        &format!("the declaration using the built-ins registers: {out:?}"),
+    )?;
+    let record = std::fs::read_to_string(&builtin_record)?;
+    let want_command = norm(&format!(
+        "command = \"{}/sleep.sh\"",
+        std::fs::canonicalize(&builtin_proj)?.display()
+    ));
+    expect(
+        norm(&record).contains(&want_command),
+        &format!(
+            "CURDIR resolves the command against the declaration dir (want {want_command:?}): {record:?}"
+        ),
+    )?;
+    let want_wd = norm(&format!("work_dir = \"{}\"", caller_pwd.display()));
+    expect(
+        norm(&record).contains(&want_wd),
+        &format!("PWD renders the caller cwd (want {want_wd:?}): {record:?}"),
+    )?;
+    let want_owner = match &caller_user {
+        Some(u) => format!("OWNER = \"{u}\""),
+        None => "OWNER = \"${USER}\"".to_string(),
+    };
+    expect(
+        record.contains(&want_owner),
+        &format!("USER renders the caller name (want {want_owner:?}): {record:?}"),
+    )?;
+    expect(
+        record.contains("ESCAPED = \"${USER}\""),
+        &format!("$${{USER}} reaches the program verbatim: {record:?}"),
+    )?;
+    wait_running(ws, "bv_web")?;
+
+    // An explicit `-e CURDIR=...` wins over the built-in default.
+    let override_proj = ws.root.join("builtin-override-proj");
+    let alt_dir = ws.root.join("builtin-alt");
+    std::fs::create_dir_all(&override_proj)?;
+    std::fs::create_dir_all(&alt_dir)?;
+    let alt_script = alt_dir.join("sleep.sh");
+    std::fs::write(
+        &alt_script,
+        format!("#!/bin/sh\nexec \"{sleep_s}\" 100000\n"),
+    )?;
+    chmod_exec(&alt_script)?;
+    std::fs::write(
+        override_proj.join(DECLARATION_FILE),
+        "[program.ov_web]\ncommand = \"${CURDIR}/sleep.sh\"\nstartsecs = 0.2\n\
+         restart = \"always\"\n",
+    )?;
+    let override_s = override_proj.to_string_lossy().replace('\\', "/");
+    let alt_s = alt_dir.to_string_lossy().replace('\\', "/");
+
+    step("CU1b'''. `-e CURDIR=...` overrides the built-in default");
+    let out = cli(
+        bin,
+        ws,
+        &[
+            "compose",
+            "up",
+            &override_s,
+            "-e",
+            &format!("CURDIR={alt_s}"),
+        ],
+    )?;
+    expect(
+        out.contains("app[builtin-override-proj] registered"),
+        &format!("the overridden declaration registers: {out:?}"),
+    )?;
+    let record = std::fs::read_to_string(apps.join("builtin-override-proj.toml"))?;
+    let want_command = norm(&format!(
+        "command = \"{}/sleep.sh\"",
+        std::fs::canonicalize(&alt_dir)?.display()
+    ));
+    expect(
+        norm(&record).contains(&want_command),
+        &format!("the explicit -e value wins (want {want_command:?}): {record:?}"),
+    )?;
+    wait_running(ws, "ov_web")?;
 
     // -- identity declarations (add-program-user) ---------------------------
 
@@ -5426,7 +5537,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
         ),
         ("a malformed umask", "umask = \"08\"\n", "umask"),
     ] {
-        std::fs::write(id_proj.join(".appkeeper.toml"), decl_with(extra))?;
+        std::fs::write(id_proj.join(DECLARATION_FILE), decl_with(extra))?;
         let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &id_s])?;
         expect(
             !ok && code == 1,
@@ -5450,7 +5561,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
         // A non-root daemon can never switch users (design D3): refused at
         // preview/submit time, never entering the restart loop.
         std::fs::write(
-            id_proj.join(".appkeeper.toml"),
+            id_proj.join(DECLARATION_FILE),
             decl_with("user = \"nobody\"\n"),
         )?;
         let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &id_s])?;
@@ -5472,7 +5583,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
         let mask_file = ws.root.join("identity-umask.txt");
         let uid_file = ws.root.join("identity-uid.txt");
         std::fs::write(
-            id_proj.join(".appkeeper.toml"),
+            id_proj.join(DECLARATION_FILE),
             format!(
                 "[program.id_web]\ncommand = \"sh\"\nargs = [\"-c\", \"umask > {m}; id -u > {u}; sleep 100000\"]\n\
                  startsecs = 0.2\nrestart = \"always\"\nuser = \"nobody\"\numask = \"0077\"\n",
@@ -5562,7 +5673,7 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let exit_proj = ws.root.join("exit-proj");
     std::fs::create_dir_all(&exit_proj)?;
     std::fs::write(
-        exit_proj.join(".appkeeper.toml"),
+        exit_proj.join(DECLARATION_FILE),
         format!(
             "[program.of_web]\ncommand = \"{sleep_s}\"\nargs = [\"2\"]\nstartsecs = 0.2\nrestart = \"on-failure\"\n"
         ),
@@ -5789,12 +5900,12 @@ fn compose_up_online(bin: &Path, ws: &Workspace, daemon: &mut Daemon) -> Result<
     let ext_dir = ws.root.join("ext-app");
     std::fs::create_dir_all(&ext_dir)?;
     std::fs::write(
-        ext_dir.join("appkeeper.toml"),
+        ext_dir.join(DECLARATION_FILE),
         format!(
             "[program.ext_web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nrestart = \"always\"\n"
         ),
     )?;
-    link_registration(&ext_dir.join("appkeeper.toml"), &apps.join("ext.toml"))?;
+    link_registration(&ext_dir.join(DECLARATION_FILE), &apps.join("ext.toml"))?;
     let ext_before = mtime_of(&apps.join("ext.toml"));
     let (ok, code, combined) = cli_try(bin, ws, &["compose", "up", &proj2_s, "--name", "ext"])?;
     expect(
@@ -6040,9 +6151,9 @@ fn setup_pass_workspace(tag: &str, app_name: &str, app_toml: &str) -> Result<Wor
     for d in ["apps", "logs", "logs2", "state", "app-pass"] {
         std::fs::create_dir_all(root.join(d)).context("create pass workspace dirs")?;
     }
-    std::fs::write(root.join("app-pass/appkeeper.toml"), app_toml)?;
+    std::fs::write(root.join("app-pass").join(DECLARATION_FILE), app_toml)?;
     link_registration(
-        &root.join("app-pass/appkeeper.toml"),
+        &root.join("app-pass").join(DECLARATION_FILE),
         &root.join(format!("apps/{app_name}.toml")),
     )?;
     let control_socket = control_socket_in(&root);
@@ -6414,14 +6525,14 @@ fn systemd_smoke_body(bin: &Path, root: &Path) -> Result<()> {
     )?;
     let sleep = find_sleep()?;
     std::fs::write(
-        root.join("app-smoke/appkeeper.toml"),
+        root.join("app-smoke").join(DECLARATION_FILE),
         format!(
             "[app]\n\n[program.smoke]\ncommand = {:?}\nstartsecs = 0.2\nrestart = \"always\"\n",
             sleep.to_string_lossy()
         ),
     )?;
     link_registration(
-        &root.join("app-smoke/appkeeper.toml"),
+        &root.join("app-smoke").join(DECLARATION_FILE),
         &root.join("apps/smoke.toml"),
     )?;
     let ws = Workspace {
@@ -6951,7 +7062,7 @@ fn write_signal_apps(root: &Path) -> Result<()> {
         &format!("trap 'echo stubborn-term >> {f}' TERM", f = stops.display()),
         1.0,
     )?;
-    let file = app_dir.join("appkeeper.toml");
+    let file = app_dir.join(DECLARATION_FILE);
     std::fs::write(&file, text)?;
     link_registration(&file, &root.join("apps/stop.toml"))?;
     Ok(())
@@ -7287,8 +7398,8 @@ restart = "no"
         // prints the native Windows cwd.
         workdir_probe = if cfg!(windows) { "cd" } else { "pwd" },
     );
-    std::fs::write(dir.join("appkeeper.toml"), text)?;
-    link_registration(&dir.join("appkeeper.toml"), &ws.root.join("apps/acts.toml"))?;
+    std::fs::write(dir.join(DECLARATION_FILE), text)?;
+    link_registration(&dir.join(DECLARATION_FILE), &ws.root.join("apps/acts.toml"))?;
     Ok(())
 }
 
@@ -7297,7 +7408,7 @@ restart = "no"
 /// variable, built-in reserved word, timeout range.
 fn actions_offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     step("H0. action declarations pass validate");
-    let acts_file = ws.root.join("acts/appkeeper.toml");
+    let acts_file = ws.root.join("acts").join(DECLARATION_FILE);
     let out = cli(bin, ws, &["validate", &acts_file.to_string_lossy()])?;
     expect(
         out.contains("OK") && out.contains("program(s)"),
@@ -7307,7 +7418,7 @@ fn actions_offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     step("H1. illegal identifier names are refused (dots, spaces, non-ASCII)");
     let bad_dir = ws.root.join("badcase");
     std::fs::create_dir_all(&bad_dir)?;
-    let bad_file = bad_dir.join("appkeeper.toml");
+    let bad_file = bad_dir.join(DECLARATION_FILE);
     std::fs::write(&bad_file, "[program.\"my.web\"]\ncommand = 'sleep 1'\n")?;
     let (ok, code, combined) = cli_try(bin, ws, &["validate", &bad_file.to_string_lossy()])?;
     expect(!ok, "a dotted program name fails validate")?;
@@ -9243,7 +9354,7 @@ fn tcp_control_scenarios(bin: &Path, ws: &TcpWs, root: &Path) -> Result<()> {
     let tcp_sub = tcp_proj.join("./data");
     std::fs::create_dir_all(&tcp_sub)?;
     std::fs::write(
-        tcp_proj.join(".appkeeper.toml"),
+        tcp_proj.join(DECLARATION_FILE),
         format!(
             "[program.tcp_up]\ncommand = {:?}\nargs = [\"100000\"]\nstartsecs = 0.2\nwork_dir = \"./data\"\n",
             sleep.display().to_string()
@@ -9337,7 +9448,7 @@ fn tcp_control_scenarios(bin: &Path, ws: &TcpWs, root: &Path) -> Result<()> {
 /// script runs and restored afterwards.
 fn browser_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     step("F. browser: badge appears, app-scoped apply works, result renders, custom actions run");
-    let alpha = ws.root.join("app-alpha/appkeeper.toml");
+    let alpha = ws.root.join("app-alpha").join(DECLARATION_FILE);
     let original = std::fs::read_to_string(&alpha)?;
     // Custom-action fixtures (refine-webui-visual-actions 6.1): a declared
     // action that writes a workspace file and exits 3, so the browser can
@@ -12735,7 +12846,8 @@ console.log('BROWSER PASS OK');
         // into the JS string literal (node fs accepts `/` everywhere).
         alpha = ws
             .root
-            .join("app-alpha/appkeeper.toml")
+            .join("app-alpha")
+            .join(DECLARATION_FILE)
             .display()
             .to_string()
             .replace('\\', "/"),
@@ -13310,7 +13422,7 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     let write_app = |dir_name: &str, body: &str| -> Result<PathBuf> {
         let dir = ws.root.join(dir_name);
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("appkeeper.toml"), body)?;
+        std::fs::write(dir.join(DECLARATION_FILE), body)?;
         Ok(dir)
     };
     let read = |p: &Path| -> Result<String> { Ok(std::fs::read_to_string(p)?) };
@@ -13325,8 +13437,8 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         "conflict-dir",
         "[app]\nname = \"conflict-a\"\n\n[program.cf_a]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
-    let conflict_body = read(&conflict.join("appkeeper.toml"))?;
-    let conflict_file = conflict.join("appkeeper.toml");
+    let conflict_body = read(&conflict.join(DECLARATION_FILE))?;
+    let conflict_file = conflict.join(DECLARATION_FILE);
     let conflict_file_s = conflict_file.to_string_lossy().replace('\\', "/");
     let (ok, code, combined) = cli_try(
         bin,
@@ -13348,7 +13460,7 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         "no registration link was created",
     )?;
     expect(
-        read(&conflict.join("appkeeper.toml"))? == conflict_body,
+        read(&conflict.join(DECLARATION_FILE))? == conflict_body,
         "the deployment file is untouched",
     )?;
     let (ok, code, combined) =
@@ -13388,7 +13500,7 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         "[app]\nname = \"shop-up\"\ndesc = \"面向顾客\"\n\n[program.up_a]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\ndesc = \"订单接口\"\n",
     )?;
     let up_s = up
-        .join("appkeeper.toml")
+        .join(DECLARATION_FILE)
         .to_string_lossy()
         .replace('\\', "/");
     let out = cli(bin, ws, &["compose", "up", "-f", &up_s])?;
@@ -13437,7 +13549,7 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         out.contains("app[shop-flag] registered") && out.contains("面向顾客的 Web 前端"),
         &format!("the report names the app and its desc: {out:?}"),
     )?;
-    let flag_file = flag_dir.join("appkeeper.toml");
+    let flag_file = flag_dir.join(DECLARATION_FILE);
     let flag_text = read(&flag_file)?;
     expect(
         flag_text.contains("name = \"shop-flag\"")
@@ -13460,7 +13572,7 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         "display-dir",
         "[app]\nname = \"商城前台\"\n\n[program.disp_p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
-    let disp_file = disp_dir.join("appkeeper.toml");
+    let disp_file = disp_dir.join(DECLARATION_FILE);
     let (ok, code, combined) = cli_try(bin, ws, &["validate", disp_file.to_str().unwrap()])?;
     expect(
         !ok && code == 1,
@@ -13573,7 +13685,7 @@ fn identity_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
         "legacy-desc",
         "[app]\ndescription = \"演示应用\"\n\n[program.legacy_p]\ncommand = \"sleep 100000\"\nstartsecs = 0.2\n",
     )?;
-    let legacy_file = legacy_dir.join("appkeeper.toml");
+    let legacy_file = legacy_dir.join(DECLARATION_FILE);
     let (ok, code, combined) = cli_try(bin, ws, &["validate", legacy_file.to_str().unwrap()])?;
     expect(
         !ok && code == 1,
@@ -14321,7 +14433,7 @@ fn sandbox_linux_body(bin: &Path, ws: &Workspace) -> Result<()> {
         std::fs::copy(probe, &paths.outside_probe)?;
     }
     std::fs::write(paths.ro.join("input"), "sandbox-input")?;
-    let app = ws.root.join("app-pass/appkeeper.toml");
+    let app = ws.root.join("app-pass").join(DECLARATION_FILE);
     match &probe {
         Some(_) => std::fs::write(&app, sandbox_app_toml(&paths))?,
         None => std::fs::write(&app, sandbox_fallback_toml())?,
@@ -14559,7 +14671,7 @@ fn sandbox_apply_scenario(bin: &Path, ws: &Workspace, paths: &SandboxPaths) -> R
     step("SB3. sandbox participates in apply: a changed rule restarts and reaps the old process");
     cli(bin, ws, &["start", "sb", "sb-apply"])?;
     let pid1 = wait_running(ws, "sb-apply")?;
-    let app = ws.root.join("app-pass/appkeeper.toml");
+    let app = ws.root.join("app-pass").join(DECLARATION_FILE);
     let v1 = std::fs::read_to_string(&app)?;
     let tools = paths.tools.display().to_string();
     let ro = paths.ro.display().to_string();
@@ -14822,7 +14934,7 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
     let sleep = find_sleep()?;
     let sleep_s = sleep.to_string_lossy().replace('\\', "/");
     std::fs::write(
-        proj.join(".appkeeper.toml"),
+        proj.join(DECLARATION_FILE),
         format!(
             "[app]\nname = \"fgshop\"\n\n\
              [program.web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\n\n\
@@ -14921,7 +15033,7 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
         names.sort();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         expect(
-            names == [".appkeeper.toml", "single.toml"],
+            names == [DECLARATION_FILE, "single.toml"],
             &format!("zero artifacts beside the declarations: {names:?}"),
         )?;
     }
@@ -14963,7 +15075,7 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
     let (ok, code, combined) = cli_try_raw(bin, &["dev", &empty_s])?;
     expect(
         !ok && code == 2
-            && combined.contains(".appkeeper.toml")
+            && combined.contains(DECLARATION_FILE)
             && combined.contains("does not search parent"),
         &format!("a missing declaration names the path and the lookup rule: {combined:?}"),
     )?;

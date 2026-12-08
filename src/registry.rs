@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use log::{debug, warn};
 
 use crate::config::{
-    AppMeta, AppRaw, DaemonConfig, ProgramRaw, RestartPolicy, is_valid_name, resolve_app,
-    resolve_standalone, split_command, validate_all,
+    AppMeta, AppRaw, DECLARATION_FILE, DaemonConfig, ProgramRaw, RestartPolicy, is_valid_name,
+    resolve_app, resolve_standalone, split_command, validate_all,
 };
 
 /// Where a registration record lives (add-compose-up D1): the `app_dir` top
@@ -368,9 +368,13 @@ pub fn add(
     opts: &AddOptions,
 ) -> Result<AddResult> {
     if path.is_dir() {
-        let f = path.join("appkeeper.toml");
+        let f = path.join(DECLARATION_FILE);
         if !f.exists() {
-            bail!("no appkeeper.toml found in directory {}", path.display());
+            bail!(
+                "no {} found in directory {}",
+                DECLARATION_FILE,
+                path.display()
+            );
         }
         return add_config(config, config_dir, &f, opts);
     }
@@ -1487,7 +1491,7 @@ mod tests {
         let depl = tmp.join("shop-web-v2");
         std::fs::create_dir_all(&depl).unwrap();
         std::fs::write(
-            depl.join("appkeeper.toml"),
+            depl.join(DECLARATION_FILE),
             "[app]\nname = \"shop-web\"\n\n[program.web]\ncommand = 'true'\n",
         )
         .unwrap();
@@ -1495,7 +1499,7 @@ mod tests {
         let r = add(
             &config,
             &tmp,
-            &depl.join("appkeeper.toml"),
+            &depl.join(DECLARATION_FILE),
             &AddOptions::default(),
         )
         .unwrap();
@@ -1512,12 +1516,12 @@ mod tests {
         let depl = tmp.join("shop-web-v2");
         std::fs::create_dir_all(&depl).unwrap();
         let body = "[app]\nname = \"shop-web\"\n\n[program.web]\ncommand = 'true'\n";
-        std::fs::write(depl.join("appkeeper.toml"), body).unwrap();
+        std::fs::write(depl.join(DECLARATION_FILE), body).unwrap();
         let config = DaemonConfig::default();
         let err = add(
             &config,
             &tmp,
-            &depl.join("appkeeper.toml"),
+            &depl.join(DECLARATION_FILE),
             &AddOptions {
                 name: Some("shop".into()),
                 ..Default::default()
@@ -1529,7 +1533,7 @@ mod tests {
         assert!(err.contains("\"shop-web\""), "{err}");
         assert!(!tmp.join("app.d").exists(), "no app_dir side effect");
         assert_eq!(
-            std::fs::read_to_string(depl.join("appkeeper.toml")).unwrap(),
+            std::fs::read_to_string(depl.join(DECLARATION_FILE)).unwrap(),
             body,
             "the deployment file is untouched"
         );
@@ -1544,7 +1548,7 @@ mod tests {
         let tmp = tmp_dir("flags-identity");
         let depl = tmp.join("shop");
         std::fs::create_dir_all(&depl).unwrap();
-        let file = depl.join("appkeeper.toml");
+        let file = depl.join(DECLARATION_FILE);
         std::fs::write(&file, "[program.web]\ncommand = 'true'\n").unwrap();
         let config = DaemonConfig::default();
         add(
@@ -1570,7 +1574,7 @@ mod tests {
         // re-written, while `desc` still lands.
         let depl2 = tmp.join("declared");
         std::fs::create_dir_all(&depl2).unwrap();
-        let file2 = depl2.join("appkeeper.toml");
+        let file2 = depl2.join(DECLARATION_FILE);
         std::fs::write(
             &file2,
             "[app]\nname = \"shop\"\n\n[program.web]\ncommand = 'true'\n",
@@ -1631,7 +1635,7 @@ mod tests {
         let deploy = tmp.join("myapp");
         std::fs::create_dir_all(&deploy).unwrap();
         std::fs::write(
-            deploy.join("appkeeper.toml"),
+            deploy.join(DECLARATION_FILE),
             "[program.a]\ncommand = \"true\"\n",
         )
         .unwrap();
@@ -1707,7 +1711,7 @@ mod tests {
         let deploy = tmp.join("myapp");
         std::fs::create_dir_all(&deploy).unwrap();
         std::fs::write(
-            deploy.join("appkeeper.toml"),
+            deploy.join(DECLARATION_FILE),
             "[program.shared]\ncommand = 'true'\n",
         )
         .unwrap();
@@ -1757,7 +1761,7 @@ mod tests {
         // Link record to an external file → link gone, body kept.
         let deploy = tmp.join("myapp");
         std::fs::create_dir_all(&deploy).unwrap();
-        let body = deploy.join("appkeeper.toml");
+        let body = deploy.join(DECLARATION_FILE);
         std::fs::write(&body, "[program.a]\ncommand = \"true\"\n").unwrap();
         add(&config, &tmp, &deploy, &opts("myapp")).unwrap();
         let removed = remove(&config, &tmp, "myapp").unwrap();
@@ -1802,7 +1806,7 @@ mod tests {
         // External record: path reported = the kept deployment body.
         let deploy = tmp.join("ext");
         std::fs::create_dir_all(&deploy).unwrap();
-        let body = deploy.join("appkeeper.toml");
+        let body = deploy.join(DECLARATION_FILE);
         std::fs::write(&body, "[program.b]\ncommand = \"true\"\n").unwrap();
         add(&config, &tmp, &deploy, &opts("ext")).unwrap();
         let removed = remove(&config, &tmp, "ext").unwrap();
@@ -1824,7 +1828,7 @@ mod tests {
         let deploy = tmp.join("myapp");
         std::fs::create_dir_all(&deploy).unwrap();
         std::fs::write(
-            deploy.join("appkeeper.toml"),
+            deploy.join(DECLARATION_FILE),
             "[program.a]\ncommand = \"true\"\n",
         )
         .unwrap();
@@ -1833,7 +1837,7 @@ mod tests {
         let err = add(&config, &tmp, &exe, &opts("myapp")).unwrap_err();
         assert!(err.to_string().contains("remove"), "{err:#}");
         assert!(
-            std::fs::read_to_string(deploy.join("appkeeper.toml"))
+            std::fs::read_to_string(deploy.join(DECLARATION_FILE))
                 .unwrap()
                 .contains("[program.a]"),
             "external config untouched"
@@ -1865,7 +1869,7 @@ mod tests {
         let dir_all = tmp.join("dirs").join("all");
         std::fs::create_dir_all(&dir_all).unwrap();
         std::fs::write(
-            dir_all.join("appkeeper.toml"),
+            dir_all.join(DECLARATION_FILE),
             "[program.a]\ncommand = \"true\"\n",
         )
         .unwrap();
@@ -1912,7 +1916,7 @@ mod tests {
         let deploy = tmp.join("myapp");
         std::fs::create_dir_all(&deploy).unwrap();
         std::fs::write(
-            deploy.join("appkeeper.toml"),
+            deploy.join(DECLARATION_FILE),
             "[program.a]\ncommand = \"true\"\n",
         )
         .unwrap();
@@ -1923,7 +1927,7 @@ mod tests {
 
         let config = DaemonConfig::default();
         let o = opts("myapp");
-        let r = add(&config, &tmp, &deploy.join("appkeeper.toml"), &o);
+        let r = add(&config, &tmp, &deploy.join(DECLARATION_FILE), &o);
         let err = r.err().expect("add must fail when app_dir is not writable");
         let msg = err.to_string();
         assert!(msg.contains("app_dir"), "must name app_dir: {msg}");

@@ -13,6 +13,7 @@
 //!       keeping-up client loses nothing;
 //! - (e) frames aggregate many lines (frame rate decoupled from line rate).
 
+use appkeeper::DECLARATION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -102,7 +103,7 @@ fn spawn_daemon(bin: &Path, _args: &Args) -> Result<Daemon> {
     // stays monotonic for the throughput assertions); no restarts (a restart
     // would leave a generator-EOF artifact line on disk).
     std::fs::write(
-        app_dir.join("appkeeper.toml"),
+        app_dir.join(DECLARATION_FILE),
         format!(
             "[app]\nrestart = \"always\"\n\n[program.fire]\ncommand = 'sh'\nargs = ['-c', 'timeout 300 sh -c \"while :; do dd if=/dev/zero bs=1M count=1 2>/dev/null; sleep 0.09; done\" | tr \"\\\\0\" \"x\" | fold -w 31']\nlog = {{ max_size = \"0\" }}\n"
         ),

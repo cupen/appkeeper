@@ -9,6 +9,7 @@
 //! is skipped instead of failing (the e2e harness covers that path where
 //! privilege escalation is available).
 
+use appkeeper::DECLARATION_FILE;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -73,7 +74,7 @@ impl Ws {
     }
 
     fn decl(&self, text: &str) -> PathBuf {
-        let path = self.root.join(".appkeeper.toml");
+        let path = self.root.join(DECLARATION_FILE);
         std::fs::write(&path, text).unwrap();
         path
     }
@@ -576,7 +577,7 @@ fn config_and_usage_errors_exit_2() {
     let out = ws.run(&[]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(".appkeeper.toml"),
+        String::from_utf8_lossy(&out.stderr).contains(DECLARATION_FILE),
         "the error names the searched path: {out:?}"
     );
 
@@ -595,6 +596,260 @@ fn config_and_usage_errors_exit_2() {
     ws.decl("[program.api]\ncommand = \"sh\"\n");
     let out = ws.run(&["--restart", "always"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+/// A fail-to-spawn reason is visible without any flag: both the retry line
+/// and the fatal line carry it, and no child ever ran (task 1.1).
+#[test]
+fn spawn_failure_reason_is_visible_by_default() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("spawn-error");
+    let missing = ws.path("no-such-dir");
+    ws.decl(&format!(
+        "[program.api]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo never\"]\n\
+         work_dir = \"{}\"\n\
+         startsecs = 0.5\n\
+         startretries = 1\n\
+         restart_backoff = 0.05\n",
+        missing.display()
+    ));
+    let out = ws.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let reason = stderr
+        .lines()
+        .find_map(|line| {
+            line.split_once("[api] restarting (")
+                .map(|(_, rest)| rest.strip_suffix(')').unwrap_or(rest).to_string())
+        })
+        .expect("a restarting line with its reason");
+    assert!(reason.starts_with("spawn error:"), "{stderr}");
+    let fatal = stderr
+        .lines()
+        .find(|line| line.contains("[api] fatal"))
+        .expect("a fatal line");
+    assert!(
+        fatal.contains(&reason),
+        "the fatal line repeats the last reason: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("never"),
+        "a failed spawn has no child output: {out:?}"
+    );
+}
+
+/// An exit before `startsecs` names the exit code on the retry line and still
+/// ends in exit code 1 (task 1.1).
+#[test]
+fn quick_exit_reports_exit_code() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("quick-exit");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"exit 3\"]\n\
+         startsecs = 0.5\nstartretries = 1\nrestart_backoff = 0.05\n",
+    );
+    let out = ws.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[api] restarting (exit code 3)"),
+        "the retry line names the exit code: {stderr}"
+    );
+    assert!(stderr.contains("[api] fatal"), "{stderr}");
+}
+
+/// A child killed before `startsecs` names the signal instead of an exit code,
+/// and the fatal line repeats the same cause (task 1.1).
+#[cfg(unix)]
+#[test]
+fn killed_before_startsecs_reports_signal() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("quick-signal");
+    ws.decl(
+        // `$$$$` renders to `$$` (declaration escaping), so the shell kills
+        // itself.
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"kill -9 $$$$\"]\n\
+         startsecs = 0.5\nstartretries = 1\nrestart_backoff = 0.05\n",
+    );
+    let out = ws.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[api] restarting (signal 9)"),
+        "the retry line names the signal: {stderr}"
+    );
+    assert!(
+        stderr.contains("[api] fatal:") && stderr.contains("(signal 9)"),
+        "the fatal line repeats the last cause: {stderr}"
+    );
+}
+
+/// A dependent made fatal by an unavailable dependency keeps the dependency
+/// reason and does not append the failed spawn's cause a second time (task 1.2).
+#[test]
+fn dependency_fatal_does_not_repeat_the_cause() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dependency-fatal");
+    let missing = ws.path("no-such-dir");
+    ws.decl(&format!(
+        "[program.api]\ncommand = \"sh\"\nwork_dir = \"{}\"\n\
+         startsecs = 0.5\nstartretries = 0\n\n\
+         [program.worker]\ncommand = \"sh\"\nargs = [\"-c\", \"echo worker\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\ndepends_on = [\"api\"]\n",
+        missing.display()
+    ));
+    let out = ws.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("[worker] fatal:"))
+        .unwrap_or_else(|| panic!("a worker fatal line: {stderr}"));
+    assert!(
+        line.contains("dependencies unavailable: api"),
+        "the dependency reason is kept: {line}"
+    );
+    assert!(
+        !line.contains("spawn error"),
+        "the dependency's spawn cause is not repeated: {line}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("worker"),
+        "the dependent never started: {out:?}"
+    );
+}
+
+/// `-v` turns on the internal info lifecycle logs, leaves the child's output
+/// alone, and writes nothing to disk (task 2.1).
+#[test]
+fn verbose_flag_enables_lifecycle_logs_without_side_effects() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("verbose");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"echo child-out\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    );
+    let out = ws.run(&["-v"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("program[api] starting (pid"),
+        "-v enables the internal info log: {stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "child-out");
+    let entries: Vec<_> = std::fs::read_dir(&ws.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, [DECLARATION_FILE], "no log file was created");
+}
+
+/// `-vv` adds the debug spawn plan — command, args and the resolved work_dir —
+/// and never logs the declared env (task 2.2).
+#[test]
+fn double_verbose_prints_the_spawn_plan_without_env() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("verbose-spawn-plan");
+    let sub = ws.path("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    ws.decl(&format!(
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"true\"]\n\
+         work_dir = \"{}/sub\"\nstartsecs = 0.0\nrestart = \"no\"\n\n\
+         [program.api.env]\nTOKEN = \"super-secret-value\"\n",
+        ws.root.display()
+    ));
+    let out = ws.run(&["-vv"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("spawn plan:"), "{stderr}");
+    assert!(stderr.contains("command="), "{stderr}");
+    assert!(stderr.contains("args="), "{stderr}");
+    assert!(
+        stderr.contains(&format!("work_dir={}", sub.display())),
+        "the resolved work_dir is shown: {stderr}"
+    );
+    assert!(
+        !stderr.contains("super-secret-value"),
+        "env values must never be logged: {stderr}"
+    );
+}
+
+/// `RUST_LOG` alone enables the logs, and its filter wins over `-v` (task 2.1).
+#[test]
+fn rust_log_enables_logs_and_overrides_verbose() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("rust-log");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"true\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    );
+    let run_with = |args: &[&str], filter: &str| {
+        Command::new(bin())
+            .current_dir(&ws.root)
+            .arg("dev")
+            .args(args)
+            .env("RUST_LOG", filter)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ak dev")
+    };
+    let out = run_with(&[], "debug");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("spawn plan:"),
+        "RUST_LOG=debug works without -v: {stderr}"
+    );
+    let out = run_with(&["-vv"], "warn");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("spawn plan:"),
+        "the RUST_LOG filter wins over -vv"
+    );
+}
+
+/// The `-v` filter is not written into the process environment, so children
+/// do not inherit it (task 2.1).
+#[test]
+fn verbose_does_not_leak_rust_log_into_the_child_environment() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("verbose-env");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"echo RUST_LOG=$${RUST_LOG-unset}\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    );
+    let out = Command::new(bin())
+        .current_dir(&ws.root)
+        .arg("dev")
+        .arg("-v")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ak dev");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("RUST_LOG=unset"),
+        "-v must not inject RUST_LOG into the child: {out:?}"
+    );
 }
 
 /// Multi program: all expected codes → 0, any unexpected code → 1, fatal → 1,
@@ -764,6 +1019,142 @@ fn file_flag_and_env_substitution() {
     assert_eq!(entries.len(), 1, "only dev.toml remains: {entries:?}");
 }
 
+/// The three built-in declaration variables (add-declaration-builtin-vars):
+/// `${CURDIR}` is the declaration file's directory (not the process cwd),
+/// `${PWD}` the invoking cwd (a different directory here) and `${USER}` the
+/// caller; `$${USER}` stays literal for the program's shell.
+#[test]
+fn builtin_vars_curdir_pwd_user() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("builtin");
+    let shop = ws.path("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let script = shop.join("run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"cwd=$(pwd -P)\"\necho \"owner=$OWNER\"\necho \"escaped=$ESCAPED\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let decl = shop.join("dev.toml");
+    std::fs::write(
+        &decl,
+        "[program.api]\n\
+         command = \"${CURDIR}/run.sh\"\n\
+         work_dir = \"${PWD}\"\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n\
+         \n\
+         [program.api.env]\n\
+         OWNER = \"${USER}\"\n\
+         ESCAPED = \"$${USER}\"\n",
+    )
+    .unwrap();
+    // A cwd distinct from the declaration directory: `${PWD}` must be the
+    // caller's, `${CURDIR}` the file's.
+    let caller_cwd = ws.path("caller-cwd");
+    std::fs::create_dir_all(&caller_cwd).unwrap();
+    let out = Command::new(bin())
+        .current_dir(&caller_cwd)
+        .arg("dev")
+        .args(["-f", decl.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let want_cwd = std::fs::canonicalize(&caller_cwd).unwrap();
+    assert!(
+        stdout.contains(&format!("cwd={}", want_cwd.display())),
+        "work_dir = ${{PWD}} is the caller cwd ({}): {stdout}",
+        want_cwd.display()
+    );
+    let want_user = ["USER", "LOGNAME"]
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+        .expect("the test session has a user name");
+    assert!(
+        stdout.contains(&format!("owner={want_user}")),
+        "${{USER}} is the caller ({want_user}): {stdout}"
+    );
+    assert!(
+        stdout.contains("escaped=${USER}"),
+        "$$ escaping keeps the literal for the program: {stdout}"
+    );
+}
+
+/// `-e CURDIR=<other>` beats the built-in default (`-e` 覆盖内置变量). The
+/// declaration directory deliberately has no `web.sh`, so the built-in value
+/// could not have started anything: only the explicit value resolves.
+#[test]
+fn env_flag_overrides_the_builtin_curdir() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("builtin-override");
+    let shop = ws.path("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let alt = ws.path("alt");
+    std::fs::create_dir_all(&alt).unwrap();
+    let script = alt.join("web.sh");
+    std::fs::write(&script, "#!/bin/sh\necho \"override=yes\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let decl = shop.join("dev.toml");
+    std::fs::write(
+        &decl,
+        "[program.api]\ncommand = \"${CURDIR}/web.sh\"\nstartsecs = 0.0\nrestart = \"no\"\n",
+    )
+    .unwrap();
+    let explicit = format!("CURDIR={}", alt.display());
+    let out = ws.run(&["-f", decl.to_str().unwrap(), "-e", &explicit]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("override=yes"),
+        "the explicit -e value wins over the built-in: {stdout}"
+    );
+}
+
+/// No user name in the environment means `${USER}` is NOT injected: it
+/// reaches the program verbatim (取不到时不注入), never as an empty value.
+#[cfg(unix)]
+#[test]
+fn builtin_user_is_omitted_when_the_environment_has_none() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("builtin-nouser");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\nargs = [\"-c\", \"echo owner=$OWNER\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\n\
+         [program.api.env]\nOWNER = \"${USER}\"\n",
+    );
+    let out = Command::new(bin())
+        .current_dir(&ws.root)
+        .arg("dev")
+        .env_remove("USER")
+        .env_remove("LOGNAME")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ak dev");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("owner=${USER}"),
+        "an unavailable user keeps the placeholder verbatim: {stdout}"
+    );
+}
+
 /// A declared `[app] name` that differs from the directory name runs
 /// normally; the name is never compared with the directory.
 #[test]
@@ -775,7 +1166,7 @@ fn declared_name_may_differ_from_directory() {
     let root = parent.path("shop-dev");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
-        root.join(".appkeeper.toml"),
+        root.join(DECLARATION_FILE),
         "[app]\nname = \"shop\"\n\n[program.api]\ncommand = \"sh\"\n\
          args = [\"-c\", \"echo ok\"]\nstartsecs = 0.0\nrestart = \"no\"\n",
     )
@@ -869,5 +1260,5 @@ fn ignored_log_and_action_features_are_announced_once() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, [".appkeeper.toml"], "no log file was created");
+    assert_eq!(entries, [DECLARATION_FILE], "no log file was created");
 }

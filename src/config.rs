@@ -2739,16 +2739,76 @@ pub fn validate_all(apps: &[ResolvedApp]) -> Result<()> {
 // declaration rendering (add-compose-up D2)
 // ---------------------------------------------------------------------------
 
-/// The project declaration file `ak compose up` reads. Its name is fixed so
-/// the discovery rule is one fact in one place (the CLI passes the file's
-/// CONTENT to the daemon — a tcp:// client and the daemon may live on
-/// different machines).
-pub const DECLARATION_FILE: &str = ".appkeeper.toml";
+// The declaration filename lives in the crate root (lib.rs) so integration
+// tests and xtask share the same fact; re-exported for existing callers.
+pub use appkeeper::DECLARATION_FILE;
 
 /// App names that can never be used because they are CLI keywords. `all` is
 /// the apply-all keyword (apply-workflow spec); defined here so the
 /// declaration renderer enforces it without depending on upper layers.
 pub const RESERVED_APP_NAMES: [&str; 1] = ["all"];
+
+/// The declaration's built-in variables (`${CURDIR}`, `${PWD}`, `${USER}`),
+/// computed in the CLI process and merged UNDER the caller's `-e/--env` values
+/// by both `ak dev` and `ak compose up` (add-declaration-builtin-vars D1-D3).
+///
+/// `CURDIR` is the declaration file's directory (`base_dir`, already
+/// canonicalized by the caller); `PWD` is the invoking process's working
+/// directory; `USER` is the caller's account name. `PWD` / `USER` are omitted
+/// when the environment cannot provide them, so the placeholder stays verbatim
+/// instead of degrading to an empty (and therefore wrong) path.
+///
+/// Computed client-side because `compose up` renders inside the daemon: the
+/// daemon's cwd and service account are not the caller's (D1).
+pub fn declaration_builtin_vars(base_dir: &Path) -> BTreeMap<String, String> {
+    declaration_builtin_vars_from(base_dir, std::env::current_dir().ok(), caller_user_name())
+}
+
+/// The pure core of [`declaration_builtin_vars`]: the environment lookups are
+/// parameters so the "not available → not injected" rule is testable without
+/// mutating the process environment.
+fn declaration_builtin_vars_from(
+    base_dir: &Path,
+    pwd: Option<PathBuf>,
+    user: Option<String>,
+) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    vars.insert("CURDIR".to_string(), declaration_path_var(base_dir));
+    if let Some(pwd) = pwd {
+        vars.insert("PWD".to_string(), declaration_path_var(&pwd));
+    }
+    if let Some(user) = user.filter(|u| !u.is_empty()) {
+        vars.insert("USER".to_string(), user);
+    }
+    vars
+}
+
+/// A path-valued built-in as it is substituted into TOML basic strings.
+/// Windows paths use `\`, which TOML basic strings reject as an escape
+/// (`Invalid hex value`); `/` is accepted by `Path` / `Command` there, so
+/// normalize. unix separators are already `/`.
+fn declaration_path_var(p: &Path) -> String {
+    let s = display_absolute(p.to_path_buf()).display().to_string();
+    #[cfg(windows)]
+    let s = s.replace('\\', "/");
+    s
+}
+
+/// The invoking user's account name: unix `USER` then `LOGNAME`, Windows
+/// `USERNAME`. `None` when unset or empty.
+#[cfg(unix)]
+fn caller_user_name() -> Option<String> {
+    non_empty_var("USER").or_else(|| non_empty_var("LOGNAME"))
+}
+
+#[cfg(windows)]
+fn caller_user_name() -> Option<String> {
+    non_empty_var("USERNAME")
+}
+
+fn non_empty_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
 
 /// Substitute caller-supplied `-e/--env NAME=VALUE` values into declaration
 /// text before it is parsed (`ak compose up -e`).
@@ -2827,7 +2887,7 @@ fn is_valid_var_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Render a `.appkeeper.toml` declaration into the canonical registration
+/// Render a `appkeeper.toml` declaration into the canonical registration
 /// snapshot (add-compose-up task 2.1/2.2):
 ///
 /// 1. parse (`AppRaw`, unknown fields rejected, at least one `[program.*]`);
@@ -3088,7 +3148,7 @@ pub fn import_legacy(legacy_path: &Path) -> Result<LegacyImport> {
         bail!("legacy config has no [[program]] entries");
     }
     let dir = legacy_path.parent().unwrap_or(Path::new("."));
-    let new_file = dir.join("appkeeper.toml");
+    let new_file = dir.join(DECLARATION_FILE);
     if new_file.exists() {
         bail!(
             "{} already exists; refusing to overwrite during legacy import",
@@ -5728,7 +5788,7 @@ mod tests {
         // Round-trip: the rendered text parses and resolves to the same
         // command/work_dir the resolution computed.
         let raw: AppRaw = toml::from_str(&a).unwrap();
-        let resolved = resolve_app("shop", &dir.join(".appkeeper.toml"), &raw, None).unwrap();
+        let resolved = resolve_app("shop", &dir.join("appkeeper.toml"), &raw, None).unwrap();
         let web = resolved.programs.iter().find(|p| p.name == "web").unwrap();
         assert!(Path::new(&web.command).is_absolute());
         assert_eq!(
@@ -5776,6 +5836,58 @@ mod tests {
         );
         let err = substitute_declaration_vars("${unterminated", &vars).unwrap_err();
         assert!(format!("{err:#}").contains("unterminated"), "{err:#}");
+    }
+
+    /// The three declaration built-ins: `CURDIR` is the declaration
+    /// directory, `PWD` the invoking process cwd and `USER` the caller's
+    /// account name — and they come from different sources (D2). An
+    /// unavailable `PWD`/`USER` is omitted, never injected as an empty string.
+    #[test]
+    fn declaration_builtin_vars_covers_the_three_names() {
+        // The expected values carry the same separator normalization as the
+        // injection (Windows turns `\` into `/`).
+        fn want(p: &Path) -> String {
+            let s = p.display().to_string();
+            #[cfg(windows)]
+            let s = s.replace('\\', "/");
+            s
+        }
+        let dir = std::env::temp_dir().join("ak-builtin-vars-unit");
+        let vars = declaration_builtin_vars(&dir);
+
+        let want_curdir = want(&dir);
+        assert_eq!(vars.get("CURDIR"), Some(&want_curdir), "CURDIR = base dir");
+        let want_pwd = want(&std::env::current_dir().unwrap());
+        assert_eq!(vars.get("PWD"), Some(&want_pwd), "PWD = process cwd");
+        assert_ne!(
+            vars.get("CURDIR"),
+            vars.get("PWD"),
+            "CURDIR tracks the declaration, PWD the caller"
+        );
+        let want_user = ["USER", "LOGNAME"]
+            .iter()
+            .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+        assert_eq!(vars.get("USER"), want_user.as_ref());
+
+        // Unavailable values are omitted, so `${PWD}` / `${USER}` stay
+        // verbatim instead of turning into a wrong path.
+        let vars = declaration_builtin_vars_from(&dir, None, None);
+        assert_eq!(vars.len(), 1, "only CURDIR is injected: {vars:?}");
+        assert!(vars.contains_key("CURDIR"));
+        let vars = declaration_builtin_vars_from(&dir, None, Some(String::new()));
+        assert!(!vars.contains_key("USER"), "an empty name is not a user");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn declaration_builtin_vars_strips_the_verbatim_prefix() {
+        // Separators become `/` before the value reaches a TOML basic string
+        // (a `\U` / `\o` sequence would be an invalid escape).
+        let vars = declaration_builtin_vars(Path::new(r"\\?\C:\opt\shop"));
+        assert_eq!(vars.get("CURDIR").map(String::as_str), Some("C:/opt/shop"));
+        // A non-verbatim path is normalized the same way.
+        let vars = declaration_builtin_vars(Path::new(r"C:\opt\shop"));
+        assert_eq!(vars.get("CURDIR").map(String::as_str), Some("C:/opt/shop"));
     }
 
     /// The whole declaration render honours `-e` values; a `${...}` the

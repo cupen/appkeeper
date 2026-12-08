@@ -45,7 +45,7 @@
   （`/data/workbench/repos-ai/appkeeper/src/program.rs`、`src/platform.rs`、`process-management` 规范）
 - 已有控制面 HTTP/1.1 客户端与传输层：**Unix domain socket、Windows 命名管道、`tcp://` 三种形态**，HTTP 语义在 `client.rs`，形态细节封在 `transport.rs`；控制面不使用通用 HTTP 客户端，`ureq` 只给健康探测用。
   （`/data/workbench/repos-ai/appkeeper/src/client.rs`、`src/transport.rs`）
-- **命名冲突**：`ak compose` 已经被占用——`ak compose up [dir]` 读取 `<dir>/.appkeeper.toml`，把一组原生程序注册并启动；`compose` 也用于 app 注册表管理。新增「容器 Compose」不能直接复用该词义。
+- **命名冲突**：`ak compose` 已经被占用——`ak compose up [dir]` 读取 `<dir>/appkeeper.toml`，把一组原生程序注册并启动；`compose` 也用于 app 注册表管理。新增「容器 Compose」不能直接复用该词义。
   （`/data/workbench/repos-ai/appkeeper/README.md` 的「`ak compose up`：声明式一条命令」、`src/main.rs`）
 
 **[I] 结论**：appkeeper 已有的编排语义（app/project、program/service、depends_on、priority、restart、health、日志、控制面、Web UI）与 Compose 的「单机多服务应用」高度同构。新增容器能力时，**真正要新增的是「容器执行后端」以及镜像/网络/卷三类资源模型**，而不是从零实现编排。
@@ -438,7 +438,7 @@ Compose 文件 / appkeeper TOML（声明层，非运行时）
 - `/data/workbench/repos-ai/appkeeper/src/transport.rs`、`src/client.rs`（Unix socket/npipe/TCP、HTTP/1.1 客户端）
 - `/data/workbench/repos-ai/appkeeper/openspec/specs/configuration/spec.md`
 - `/data/workbench/repos-ai/appkeeper/openspec/specs/process-management/spec.md`
-- `/data/workbench/repos-ai/appkeeper/README.md`、`src/main.rs`（`ak compose up` / `.appkeeper.toml`）
+- `/data/workbench/repos-ai/appkeeper/README.md`、`src/main.rs`（`ak compose up` / `appkeeper.toml`）
 
 **Podman**
 

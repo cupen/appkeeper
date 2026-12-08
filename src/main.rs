@@ -254,7 +254,7 @@ enum Cmd {
     Compose {
         /// App dir, config file, or executable to scaffold from. `up` is
         /// reserved for the `compose up` subcommand — a project directory
-        /// named `up` needs the file form (`compose up -f up/.appkeeper.toml`
+        /// named `up` needs the file form (`compose up -f up/appkeeper.toml`
         /// or `compose ./up`)
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -301,24 +301,24 @@ enum Cmd {
     /// registers the app with the daemon for long-running use, `ak dev` starts
     /// every declared program (even `restart = "no"`) and exits with the
     /// programs; no daemon or daemon config is required
-    #[command(
-        after_help = "Discovery: <DIR>/.appkeeper.toml only — no upward search, or \
-`-f <file>` for any file name. The declaration file is the single source of truth; \
-content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
-unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
-\"do not restart after an exit\"; the program is still started."
-    )]
+    #[command(after_help = dev_after_help())]
     Dev {
         /// Project directory holding the declaration (default: `.`)
         #[arg(value_name = "DIR", default_value = ".")]
         dir: PathBuf,
-        /// Declaration file (any name; default: <DIR>/.appkeeper.toml)
+        /// Declaration file (any name; default: <DIR>/appkeeper.toml)
         #[arg(short = 'f', long = "file", value_name = "FILE")]
         file: Option<PathBuf>,
         /// Value for a `${NAME}` placeholder in the declaration (repeatable,
         /// `NAME=VALUE`); `${NAME:-default}` carries its own fallback
         #[arg(short = 'e', long = "env", value_name = "NAME=VALUE")]
         envs: Vec<String>,
+        /// Internal lifecycle logs on stderr (repeatable): `-v` = info
+        /// (start/retry/exit), `-vv` = debug (adds the spawn plan). A set
+        /// `RUST_LOG` always enables logging and overrides this count; the
+        /// filter is never written to the process environment
+        #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
+        verbose: u8,
     },
     /// Open the embedded web console in the system browser (daemon required)
     Webui {
@@ -341,23 +341,17 @@ unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here on
 
 /// The `compose up` subcommand family (add-compose-up D6). `up` is a reserved
 /// first argument of `compose`: `ak compose up [dir]` brings a whole
-/// `.appkeeper.toml` declaration up through the daemon in one command.
+/// `appkeeper.toml` declaration up through the daemon in one command.
 #[derive(Subcommand, Debug)]
 enum ComposeSub {
-    /// Register and start every program of a `.appkeeper.toml` via the daemon
+    /// Register and start every program of a `appkeeper.toml` via the daemon
     /// (daemon-first; the record lands at the app_dir top level)
-    #[command(
-        after_help = "Lookup: <DIR>/.appkeeper.toml only — no upward search. The word `up` \
-is reserved, so a project directory named `up` cannot be the positional: pass \
-`-f up/.appkeeper.toml` (or register it with `ak compose ./up`).\n\nContent \
-tuning flags (--restart/--priority/...) are refused here — the declaration file \
-is the single source of truth."
-    )]
+    #[command(after_help = compose_up_after_help())]
     Up {
         /// Project directory holding the declaration (default: `.`)
         #[arg(value_name = "DIR")]
         dir: Option<PathBuf>,
-        /// Declaration file (any name; default: <DIR>/.appkeeper.toml)
+        /// Declaration file (any name; default: <DIR>/appkeeper.toml)
         #[arg(short = 'f', long = "file", value_name = "FILE")]
         file: Option<PathBuf>,
         /// App name (default: the declared `[app] name`, else the declaration
@@ -885,8 +879,35 @@ fn compose_up_tweak_flags(args: &[String]) -> Vec<String> {
 fn compose_up_tweak_error(flags: &[String]) -> String {
     format!(
         "`compose up` does not accept content-tuning flags ({}) — the declaration file \
-         (.appkeeper.toml) is the single source of truth: edit it and run `compose up` again",
-        flags.join(", ")
+         ({}) is the single source of truth: edit it and run `compose up` again",
+        flags.join(", "),
+        config::DECLARATION_FILE
+    )
+}
+
+/// after-help for `ak dev` (discovery rule names the declaration file).
+fn dev_after_help() -> String {
+    format!(
+        "Discovery: <DIR>/{} only — no upward search, or \
+`-f <file>` for any file name. The declaration file is the single source of truth; \
+content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
+unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
+\"do not restart after an exit\"; the program is still started.\n\n`-v` / `-vv` enable \
+internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
+        config::DECLARATION_FILE
+    )
+}
+
+/// after-help for `compose up` (discovery rule names the declaration file).
+fn compose_up_after_help() -> String {
+    format!(
+        "Lookup: <DIR>/{} only — no upward search. The word `up` \
+is reserved, so a project directory named `up` cannot be the positional: pass \
+`-f up/{}` (or register it with `ak compose ./up`).\n\nContent \
+tuning flags (--restart/--priority/...) are refused here — the declaration file \
+is the single source of truth.",
+        config::DECLARATION_FILE,
+        config::DECLARATION_FILE
     )
 }
 
@@ -1351,9 +1372,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Some(Cmd::Remove { name }) => remove_cmd(&config_path, name),
-        Some(Cmd::Dev { dir, file, envs }) => {
-            dev_cmd(cli.config.as_deref(), dir, file.as_deref(), envs)
-        }
+        Some(Cmd::Dev {
+            dir,
+            file,
+            envs,
+            verbose,
+        }) => dev_cmd(cli.config.as_deref(), dir, file.as_deref(), envs, *verbose),
         Some(Cmd::Webui { print_url, json }) => webui_cmd(&config_path, *print_url, *json),
         Some(Cmd::Shell { cmd }) => shell::run(&config_path, cmd.as_deref()),
     }
@@ -2714,16 +2738,17 @@ fn apply_after_add(config: &DaemonConfig, config_path: &Path, app: &str) -> AddA
 
 // -- `ak dev` (add-foreground-run) --------------------------------------------
 
-/// `ak dev [dir] [-f FILE] [-e K=V]`: run the declaration in this terminal
-/// as the current user, with no daemon contact and zero on-disk artifacts
-/// (design D1-D10). All preflight failures are config-class errors (exit 2)
-/// before any process is started; the foreground runner then returns the
-/// launcher exit code.
+/// `ak dev [dir] [-f FILE] [-e K=V] [-v]`: run the declaration in this
+/// terminal as the current user, with no daemon contact and zero on-disk
+/// artifacts (design D1-D10). All preflight failures are config-class errors
+/// (exit 2) before any process is started; the foreground runner then returns
+/// the launcher exit code.
 fn dev_cmd(
     explicit_config: Option<&Path>,
     dir: &Path,
     file: Option<&Path>,
     envs: &[String],
+    verbose: u8,
 ) -> Result<()> {
     // Root/elevation refusal happens BEFORE the declaration is read (D4): a
     // sudo/root invocation must not even open project files to decide.
@@ -2734,7 +2759,18 @@ fn dev_cmd(
         );
         std::process::exit(EXIT_CONFIG);
     }
-    let vars = match parse_envs(envs) {
+    // `-v` only sets a default filter: a set `RUST_LOG` always wins. The
+    // filter is never written back to the process environment, so the child
+    // cannot inherit it (design D2).
+    if verbose > 0 || std::env::var_os("RUST_LOG").is_some() {
+        let level = if verbose >= 2 { "debug" } else { "info" };
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
+            .try_init()
+            .ok();
+    }
+    // `-e NAME=VALUE` pairs are validated before any path work; they are
+    // merged over the built-in declaration variables once `base_dir` is known.
+    let env_vars = match parse_envs(envs) {
         Ok(v) => v,
         Err(code) => std::process::exit(code),
     };
@@ -2762,6 +2798,10 @@ fn dev_cmd(
             std::process::exit(EXIT_CONFIG);
         }
     };
+    // Built-in defaults first, then `-e` (explicit values win) — the same
+    // order `compose up` uses, so both entries render identically.
+    let mut vars = config::declaration_builtin_vars(&base_dir);
+    vars.extend(env_vars);
     // The declared `[app] name` (else the directory name) labels the render;
     // it is never compared with the directory name (D8).
     let name = match config::dev_entry_name(declared_name(&content).as_deref(), &base_dir) {
@@ -2836,8 +2876,9 @@ fn compose_up_cmd(
 ) -> Result<()> {
     // `-e NAME=VALUE` pairs feed `${NAME}` in the declaration; malformed pairs
     // are config errors (same rule as `ak run --env`), checked before any
-    // daemon contact or path work.
-    let vars = match parse_envs(envs) {
+    // daemon contact or path work. The built-in variables are merged after
+    // `base_dir` is known (below).
+    let env_vars = match parse_envs(envs) {
         Ok(v) => v,
         Err(code) => std::process::exit(code),
     };
@@ -2860,6 +2901,12 @@ fn compose_up_cmd(
             std::process::exit(EXIT_CONFIG);
         }
     };
+    // Built-in `CURDIR` / `PWD` / `USER` defaults first, then `-e` (explicit
+    // values win). Computed here: the daemon renders, but `PWD` / `USER`
+    // describe the caller (design D1/D2). The existing `vars` field carries
+    // them — no protocol change.
+    let mut vars = config::declaration_builtin_vars(&base_dir);
+    vars.extend(env_vars);
     let app = match compose_up_app_name(&base_dir, name, declared_name(&content)) {
         Ok(n) => n,
         Err(msg) => {
@@ -3011,7 +3058,7 @@ fn compose_up_body(
 }
 
 /// The declaration file `compose up` reads: `-f` wins (the name is
-/// unrestricted); otherwise the ONLY candidate is `<dir>/.appkeeper.toml` —
+/// unrestricted); otherwise the ONLY candidate is `<dir>/appkeeper.toml` —
 /// no upward recursion (add-compose-up spec). The error names the searched
 /// location(s).
 fn compose_up_declaration_path(
@@ -5891,10 +5938,10 @@ mod compose_up_tests {
         match up_of(&cli) {
             ComposeSub::Up { dir, .. } => assert_eq!(dir.as_deref(), Some(Path::new("proj"))),
         }
-        let cli = parse(&["compose", "up", "-f", "up/.appkeeper.toml", "--name", "x"]);
+        let cli = parse(&["compose", "up", "-f", "up/appkeeper.toml", "--name", "x"]);
         match up_of(&cli) {
             ComposeSub::Up { file, name, .. } => {
-                assert_eq!(file.as_deref(), Some(Path::new("up/.appkeeper.toml")));
+                assert_eq!(file.as_deref(), Some(Path::new("up/appkeeper.toml")));
                 assert_eq!(name.as_deref(), Some("x"));
             }
         }
@@ -6014,7 +6061,7 @@ mod compose_up_tests {
         let up = compose.find_subcommand_mut("up").expect("up exists");
         let help = up.render_help().to_string();
         assert!(
-            help.contains("`up`") && help.contains("-f up/.appkeeper.toml"),
+            help.contains("`up`") && help.contains("-f up/appkeeper.toml"),
             "the help names the reserved word and the -f form: {help}"
         );
     }
@@ -6054,10 +6101,10 @@ mod compose_up_tests {
         let tmp = std::env::temp_dir().join(format!("ak-compose-up-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        // Empty dir: the error names <dir>/.appkeeper.toml.
+        // Empty dir: the error names <dir>/<DECLARATION_FILE>.
         let err = compose_up_declaration_path(Some(&tmp), None).unwrap_err();
         assert!(
-            err.contains(&tmp.join(".appkeeper.toml").display().to_string()),
+            err.contains(&tmp.join(config::DECLARATION_FILE).display().to_string()),
             "{err}"
         );
         assert!(err.contains("does not search parent directories"), "{err}");
@@ -6263,34 +6310,45 @@ mod dev_cli_tests {
         Cli::try_parse_from(&full).expect_err(&format!("{argv:?} must be rejected"))
     }
 
-    /// `dev` takes only `dir` (default `.`), `-f/--file` and repeatable
-    /// `-e/--env`; the global `-c` still rides.
+    /// `dev` takes only `dir` (default `.`), `-f/--file`, repeatable
+    /// `-e/--env` and repeatable `-v/--verbose`; the global `-c` still rides.
     #[test]
-    fn dev_parses_only_its_three_inputs() {
+    fn dev_parses_only_its_own_inputs() {
         let cli = parse(&["dev"]);
         match cli.cmd {
             Some(Cmd::Dev {
                 ref dir,
                 ref file,
                 ref envs,
+                verbose,
             }) => {
                 assert_eq!(dir, Path::new("."));
                 assert!(file.is_none());
                 assert!(envs.is_empty());
+                assert_eq!(verbose, 0);
             }
             other => panic!("expected Dev, got {other:?}"),
         }
-        let cli = parse(&["dev", "proj", "-f", "dev.toml", "-e", "A=B", "-e", "C=D"]);
+        let cli = parse(&[
+            "dev", "proj", "-f", "dev.toml", "-e", "A=B", "-e", "C=D", "-vv",
+        ]);
         match cli.cmd {
             Some(Cmd::Dev {
                 ref dir,
                 ref file,
                 ref envs,
+                verbose,
             }) => {
                 assert_eq!(dir, Path::new("proj"));
                 assert_eq!(file.as_deref(), Some(Path::new("dev.toml")));
                 assert_eq!(envs, &["A=B".to_string(), "C=D".to_string()]);
+                assert_eq!(verbose, 2);
             }
+            other => panic!("expected Dev, got {other:?}"),
+        }
+        let cli = parse(&["dev", "-v", "--verbose", "-v"]);
+        match cli.cmd {
+            Some(Cmd::Dev { verbose, .. }) => assert_eq!(verbose, 3),
             other => panic!("expected Dev, got {other:?}"),
         }
         let cli = parse(&["-c", "/tmp/x.toml", "dev"]);

@@ -15,24 +15,46 @@
 
 ## 占位符
 
-声明里可写 `${NAME}` 引用本次调用的变量，用 `-e NAME=VALUE` 传值（可重复）：
+声明里可写 `${NAME}` 引用本次调用的变量，用 `-e NAME=VALUE` 传值（可重复）。
+另有一组由 `ak compose up` 与 `ak dev` 两个入口共用的内置变量：
+
+| 变量 | 取值 |
+| --- | --- |
+| `${CURDIR}` | 声明文件所在目录的绝对路径（`-f` 指向别处时取文件所在目录） |
+| `${PWD}` | 运行 `ak` 时的进程工作目录绝对路径 |
+| `${USER}` | 调用者用户名（unix `USER` / `LOGNAME`，Windows `USERNAME`） |
 
 ```toml
 [program.web]
-command = "python -m http.server ${PORT:-8000}"
+command = "${CURDIR}/debug/web"
+work_dir = "${PWD}"
+
+[program.web.env]
+OWNER = "${USER}"
+PORT = "${PORT:-8000}"
 ```
 
 ```bash
 ak compose up -e PORT=9090      # 落盘记录里就是 9090
+ak compose up -e CURDIR=/srv/other   # 显式传值优先于内置值
 ```
 
+- 内置值只是默认值：`-e CURDIR=...` 等同名显式传值覆盖它。
+- Windows 下 `${CURDIR}` / `${PWD}` 以 `/` 分隔（如 `C:/Users/a/shop`）：
+  TOML 基础字符串会把 `\` 当作转义起始，而 `Path` / `Command` 在 Windows
+  上接受 `/`。
 - `${NAME:-default}`：未传值时用默认值；`$$` 是字面 `$`（`$${NAME}` 原样
   留给程序）。
 - **未传值且无默认值的 `${NAME}` 原样保留**，交给程序的 shell 处理——既有
   声明里的 `${HOME}`、`${program.web.pid}`（运行期动作变量）不因 `-e` 失效；
   `-e` 只替换它被显式给到的名字。
-- 变量值只作用于本次调用，**不落盘**：记录里存的是替换后的快照；值变了再
-  up 就是一次普通的有差异更新。
+- 取不到 `PWD` / `USER`（例如工作目录已被删除）时该名字**不注入**，按未传值
+  原样保留；`CURDIR` 不受影响。
+- `${USER}` 是**发起命令的人**，不是守护进程的服务账号，也不是程序 `user`
+  字段指定的运行身份；需要运行身份时直接读程序自己的环境变量。
+- 变量值只作用于本次调用，**不落盘**：记录里存的是替换后的快照；`${PWD}` /
+  `${USER}` 随调用现场变化，值变了再 up 就是一次普通的有差异更新。需要运行
+  期取值时用 `$${USER}` / `$${PWD}` 转义，长期记录建议用 `${CURDIR}`。
 
 ## 执行（daemon-first）
 
