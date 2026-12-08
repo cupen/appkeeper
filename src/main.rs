@@ -313,6 +313,12 @@ enum Cmd {
         /// `NAME=VALUE`); `${NAME:-default}` carries its own fallback
         #[arg(short = 'e', long = "env", value_name = "NAME=VALUE")]
         envs: Vec<String>,
+        /// Internal lifecycle logs on stderr (repeatable): `-v` = info
+        /// (start/retry/exit), `-vv` = debug (adds the spawn plan). A set
+        /// `RUST_LOG` always enables logging and overrides this count; the
+        /// filter is never written to the process environment
+        #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
+        verbose: u8,
     },
     /// Open the embedded web console in the system browser (daemon required)
     Webui {
@@ -886,7 +892,8 @@ fn dev_after_help() -> String {
 `-f <file>` for any file name. The declaration file is the single source of truth; \
 content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
 unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
-\"do not restart after an exit\"; the program is still started.",
+\"do not restart after an exit\"; the program is still started.\n\n`-v` / `-vv` enable \
+internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
         config::DECLARATION_FILE
     )
 }
@@ -1365,9 +1372,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Some(Cmd::Remove { name }) => remove_cmd(&config_path, name),
-        Some(Cmd::Dev { dir, file, envs }) => {
-            dev_cmd(cli.config.as_deref(), dir, file.as_deref(), envs)
-        }
+        Some(Cmd::Dev {
+            dir,
+            file,
+            envs,
+            verbose,
+        }) => dev_cmd(cli.config.as_deref(), dir, file.as_deref(), envs, *verbose),
         Some(Cmd::Webui { print_url, json }) => webui_cmd(&config_path, *print_url, *json),
         Some(Cmd::Shell { cmd }) => shell::run(&config_path, cmd.as_deref()),
     }
@@ -2728,16 +2738,17 @@ fn apply_after_add(config: &DaemonConfig, config_path: &Path, app: &str) -> AddA
 
 // -- `ak dev` (add-foreground-run) --------------------------------------------
 
-/// `ak dev [dir] [-f FILE] [-e K=V]`: run the declaration in this terminal
-/// as the current user, with no daemon contact and zero on-disk artifacts
-/// (design D1-D10). All preflight failures are config-class errors (exit 2)
-/// before any process is started; the foreground runner then returns the
-/// launcher exit code.
+/// `ak dev [dir] [-f FILE] [-e K=V] [-v]`: run the declaration in this
+/// terminal as the current user, with no daemon contact and zero on-disk
+/// artifacts (design D1-D10). All preflight failures are config-class errors
+/// (exit 2) before any process is started; the foreground runner then returns
+/// the launcher exit code.
 fn dev_cmd(
     explicit_config: Option<&Path>,
     dir: &Path,
     file: Option<&Path>,
     envs: &[String],
+    verbose: u8,
 ) -> Result<()> {
     // Root/elevation refusal happens BEFORE the declaration is read (D4): a
     // sudo/root invocation must not even open project files to decide.
@@ -2747,6 +2758,15 @@ fn dev_cmd(
              elevated token); drop sudo and retry"
         );
         std::process::exit(EXIT_CONFIG);
+    }
+    // `-v` only sets a default filter: a set `RUST_LOG` always wins. The
+    // filter is never written back to the process environment, so the child
+    // cannot inherit it (design D2).
+    if verbose > 0 || std::env::var_os("RUST_LOG").is_some() {
+        let level = if verbose >= 2 { "debug" } else { "info" };
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
+            .try_init()
+            .ok();
     }
     // `-e NAME=VALUE` pairs are validated before any path work; they are
     // merged over the built-in declaration variables once `base_dir` is known.
@@ -6290,34 +6310,45 @@ mod dev_cli_tests {
         Cli::try_parse_from(&full).expect_err(&format!("{argv:?} must be rejected"))
     }
 
-    /// `dev` takes only `dir` (default `.`), `-f/--file` and repeatable
-    /// `-e/--env`; the global `-c` still rides.
+    /// `dev` takes only `dir` (default `.`), `-f/--file`, repeatable
+    /// `-e/--env` and repeatable `-v/--verbose`; the global `-c` still rides.
     #[test]
-    fn dev_parses_only_its_three_inputs() {
+    fn dev_parses_only_its_own_inputs() {
         let cli = parse(&["dev"]);
         match cli.cmd {
             Some(Cmd::Dev {
                 ref dir,
                 ref file,
                 ref envs,
+                verbose,
             }) => {
                 assert_eq!(dir, Path::new("."));
                 assert!(file.is_none());
                 assert!(envs.is_empty());
+                assert_eq!(verbose, 0);
             }
             other => panic!("expected Dev, got {other:?}"),
         }
-        let cli = parse(&["dev", "proj", "-f", "dev.toml", "-e", "A=B", "-e", "C=D"]);
+        let cli = parse(&[
+            "dev", "proj", "-f", "dev.toml", "-e", "A=B", "-e", "C=D", "-vv",
+        ]);
         match cli.cmd {
             Some(Cmd::Dev {
                 ref dir,
                 ref file,
                 ref envs,
+                verbose,
             }) => {
                 assert_eq!(dir, Path::new("proj"));
                 assert_eq!(file.as_deref(), Some(Path::new("dev.toml")));
                 assert_eq!(envs, &["A=B".to_string(), "C=D".to_string()]);
+                assert_eq!(verbose, 2);
             }
+            other => panic!("expected Dev, got {other:?}"),
+        }
+        let cli = parse(&["dev", "-v", "--verbose", "-v"]);
+        match cli.cmd {
+            Some(Cmd::Dev { verbose, .. }) => assert_eq!(verbose, 3),
             other => panic!("expected Dev, got {other:?}"),
         }
         let cli = parse(&["-c", "/tmp/x.toml", "dev"]);

@@ -339,16 +339,28 @@ fn emit_transition(slot: &mut Slot) {
             None => eprintln!("[{}] starting", slot.name),
         },
         ProgramState::Running => eprintln!("[{}] running", slot.name),
-        ProgramState::Backoff => eprintln!("[{}] restarting", slot.name),
+        ProgramState::Backoff => {
+            let mut line = format!("[{}] restarting", slot.name);
+            if let Some(cause) = failure_cause(&slot.program) {
+                line.push_str(&format!(" ({cause})"));
+            }
+            eprintln!("{line}");
+        }
         ProgramState::Exited => {
             let detail = describe_outcome(slot.program.last_outcome());
             eprintln!("[{}] exited ({detail})", slot.name);
         }
-        ProgramState::Fatal => eprintln!(
-            "[{}] fatal: {}",
-            slot.name,
-            slot.program.fatal_reason().unwrap_or("unknown")
-        ),
+        ProgramState::Fatal => {
+            let reason = slot.program.fatal_reason().unwrap_or("unknown");
+            let mut line = format!("[{}] fatal: {reason}", slot.name);
+            // A dependency-only fatal already carries its own reason.
+            if !reason.starts_with("dependencies unavailable:")
+                && let Some(cause) = failure_cause(&slot.program)
+            {
+                line.push_str(&format!(" ({cause})"));
+            }
+            eprintln!("{line}");
+        }
         ProgramState::Stopping => eprintln!("[{}] stopping", slot.name),
         ProgramState::Stopped => {}
     }
@@ -359,6 +371,20 @@ fn describe_outcome(outcome: ExitOutcome) -> String {
         ExitOutcome::Code(code) => format!("exit code {code}"),
         ExitOutcome::Signalled(sig) => format!("signal {sig}"),
         ExitOutcome::None => "no child".to_string(),
+    }
+}
+
+/// The most recent unambiguous failure cause: a recorded start error (spawn
+/// or sandbox preparation) wins over the exit outcome, because a failed spawn
+/// produces no child outcome at all.
+fn failure_cause(program: &ManagedProgram) -> Option<String> {
+    if let Some(error) = program.last_exit_error() {
+        return Some(error.to_string());
+    }
+    match program.last_outcome() {
+        ExitOutcome::Code(code) => Some(format!("exit code {code}")),
+        ExitOutcome::Signalled(sig) => Some(format!("signal {sig}")),
+        ExitOutcome::None => None,
     }
 }
 

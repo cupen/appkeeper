@@ -110,6 +110,8 @@ ak webui --print-url   # 只打印完整 URL，复制到别的机器用
 ```bash
 ak dev -f appkeeper.toml    # 本终端前台跑起整组声明，无守护、不落盘
 ak dev -e PORT=8080         # 给声明里的 ${PORT} 占位符传值
+ak dev -v                   # 打开内部生命周期日志（info：启动 PID、重试、退出）
+ak dev -vv                  # 追加 debug：解析后的 command / args / work_dir
 ```
 
 声明里另可用 `${CURDIR}`（声明文件所在目录）、`${PWD}`（运行 `ak` 时的进程
@@ -120,6 +122,17 @@ ak dev -e PORT=8080         # 给声明里的 ${PORT} 占位符传值
 priority / depends_on 拓扑启动、stdout/stderr 行首带 `[名]`；Ctrl+C / SIGTERM
 逆序停止后以 130 退出（单程序模式透传子进程的 stdio 与退出码）。要交给守护
 进程托管时用 `ak compose up`——两者读同一份声明。
+
+子进程的 stdout/stderr 默认就转发到当前终端（单程序直接继承，多程序逐行加
+`[名] ` 前缀）。程序没起来时也无需任何旗标：失败转移行会带上原因，例如
+`[api] restarting (spawn error: No such file or directory (os error 2))`、
+`[api] restarting (exit code 3)`，进入 fatal 时同样附带最后一次原因。
+
+`-v` / `-vv` 只打开 appkeeper 自身的内部日志：`-v` 为 info（启动 PID、重试、
+退出原因），`-vv` 为 debug（附解析后的 command / args / work_dir，不打印
+env 以免泄露凭据）。已设置 `RUST_LOG` 时总是启用日志，且 `RUST_LOG` 的过滤串
+优先于 `-v`。`-v` 不会把 `RUST_LOG` 写进进程环境（子进程不受影响），也不会
+写任何日志文件——`ak dev` 仍然零落盘。
 
 CLI 退出码：`0` 成功、`1` 一般错误、`2` 配置/用法错误、`3` 守护进程不可达。
 

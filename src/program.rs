@@ -577,6 +577,17 @@ impl ManagedProgram {
                 });
             }
         }
+        // The spawn plan at debug level: enough to verify argument/identity
+        // resolution without ever leaking `def.env` values (they may hold
+        // tokens).
+        debug!(
+            "program[{name}] spawn plan: command={} args={:?} work_dir={} user={:?} group={:?}",
+            self.def.command,
+            self.def.args,
+            self.def.work_dir.display(),
+            self.def.user.as_ref().map(|u| u.name.as_str()),
+            self.def.group.as_ref().map(|g| g.name.as_str()),
+        );
         match cmd.spawn() {
             Ok(mut child) => {
                 // Keep the prepared restrictions alive for exactly this
