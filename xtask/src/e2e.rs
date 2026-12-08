@@ -12141,6 +12141,14 @@ try {{
     await p.waitForFunction(() =>
       !!document.querySelector('ak-app')?.shadowRoot?.querySelector('.theme-btn'),
     );
+    // The first paint can lag the shell mount, so wait for a real paint entry
+    // before judging: measured against an empty list the no-flip assertion
+    // would be vacuous. Interval polling keeps this independent of rAF.
+    await p.waitForFunction(
+      () => performance.getEntriesByType('paint').length > 0,
+      null,
+      {{ timeout: 15_000, polling: 100 }},
+    );
     const paint = await p.evaluate(() => ({{
       paints: performance.getEntriesByType('paint').map((e) => e.startTime),
       flips: window.__themeFlips,
