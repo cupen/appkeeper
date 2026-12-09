@@ -115,6 +115,14 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({ "ok": true }))
 }
 
+/// `GET /api/mode` — which host serves this console (`dev` / `daemon`).
+/// Credential-free for the same reason as `/api/health`: the SPA needs the
+/// mode before it holds a session to decide which entries it may show
+/// (foreground-run: 运行模式标注).
+async fn mode(State(sup): State<Arc<Supervisor>>) -> Json<serde_json::Value> {
+    Json(json!({ "mode": sup.host().console_mode() }))
+}
+
 async fn overview(State(sup): State<Arc<Supervisor>>) -> Json<StatusDoc> {
     Json(status_doc(&sup))
 }
@@ -316,6 +324,11 @@ async fn program_custom_action(
 /// state, used by the supervisor before any console starts and by tests that
 /// exercise non-auth surfaces.
 pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token: &str) -> Router {
+    // The capability gate is purely a host property: the dev host does not
+    // implement registry mutation or log reading, so the same router gets one
+    // extra middleware. Handlers never learn which host serves them (design
+    // D6). The daemon host mounts nothing.
+    let dev_host = sup.host() == crate::supervisor::Host::Dev;
     let auth = console_auth_for(&sup, auth_token);
     let guarded = Router::new()
         .route("/api/overview", get(overview))
@@ -336,7 +349,7 @@ pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token:
             Arc::clone(&auth),
             console_auth,
         ));
-    Router::new()
+    let router = Router::new()
         // Credential plumbing: exchange the token for a session cookie, and
         // drop a session again. Both stay reachable without a session — they
         // are how one is obtained.
@@ -344,11 +357,64 @@ pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token:
         .route("/api/auth/logout", post(auth_logout))
         .merge(guarded)
         .route("/api/health", get(health))
+        // Same credential-free group as /api/health: the SPA learns the host
+        // mode before it holds a session.
+        .route("/api/mode", get(mode))
         .route("/assets/{*path}", get(assets::asset))
         .layer(Extension(stop))
         .layer(CompressionLayer::new())
         .with_state(sup)
-        .fallback(assets::spa_fallback)
+        .fallback(assets::spa_fallback);
+    if dev_host {
+        router.layer(axum::middleware::from_fn(dev_capability_gate))
+    } else {
+        router
+    }
+}
+
+/// Endpoints the dev host deliberately does not implement (design D6). The
+/// table is explicit: a 403 means "this host cannot do that" (registry /
+/// staged changes do not exist in a dev run), a 404 means "there is no such
+/// resource" (program output is not collected).
+fn dev_capability_denial(method: &str, path: &str) -> Option<(StatusCode, String)> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, segments.as_slice()) {
+        ("POST", ["api", "apps", _, "remove"]) => Some((
+            StatusCode::FORBIDDEN,
+            "dev 宿主不支持移除应用：本次运行没有注册记录".to_string(),
+        )),
+        ("POST", ["api", "programs", _, "remove"]) => Some((
+            StatusCode::FORBIDDEN,
+            "dev 宿主不支持移除程序：本次运行没有注册记录".to_string(),
+        )),
+        ("POST", ["api", "apply"]) => Some((
+            StatusCode::FORBIDDEN,
+            "dev 宿主不支持 apply：本次运行没有暂存变更".to_string(),
+        )),
+        ("GET", ["api", "pending"]) => Some((
+            StatusCode::FORBIDDEN,
+            "dev 宿主不支持 pending：本次运行没有暂存变更".to_string(),
+        )),
+        ("GET", ["api", "programs", _, "logs"]) => Some((
+            StatusCode::NOT_FOUND,
+            "dev 宿主不采集程序输出，没有日志可读".to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// The dev capability gate: answer a dev-only refusal before the request
+/// reaches a handler. Denied requests change no state at all.
+async fn dev_capability_gate(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    match dev_capability_denial(&method, &path) {
+        Some((status, message)) => api_error(status, &message),
+        None => next.run(req).await,
+    }
 }
 
 /// Resolve the console's auth state for this instance: the token from the
@@ -631,8 +697,21 @@ pub fn serve(
                 return Err(anyhow::anyhow!(msg));
             }
         };
+        // Report the address the socket actually bound. A fixed port yields
+        // the configured value; `127.0.0.1:0` (the dev host) yields the
+        // system-assigned port (add-dev-webui D6).
+        let bound_addr = match listener.local_addr() {
+            Ok(addr) => addr.to_string(),
+            Err(e) => {
+                let msg = format!("webui server error: {e}");
+                if let Some(tx) = bound {
+                    let _ = tx.send(Err(anyhow::anyhow!(msg.clone())));
+                }
+                return Err(anyhow::anyhow!(msg));
+            }
+        };
         log::info!(
-            "webui listening on http://{listen} (auth: {})",
+            "webui listening on http://{bound_addr} (auth: {})",
             if auth_token.is_empty() {
                 // Unreachable from the daemon: the manager never serves an
                 // empty token (add-webui-launch-command). Kept truthful for
@@ -643,7 +722,7 @@ pub fn serve(
             }
         );
         if let Some(tx) = &bound {
-            let _ = tx.send(Ok(listen.to_string()));
+            let _ = tx.send(Ok(bound_addr));
         }
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -1134,6 +1213,147 @@ mod tests {
 
     fn authed_app(token: &str) -> Router {
         build_router(test_sup(), test_stop(), token)
+    }
+
+    /// A dev-host supervisor. `Persistence::Memory` creates nothing, so the
+    /// directory must stay absent (the console itself writes no files).
+    fn dev_sup() -> (Arc<Supervisor>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ak-web-dev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sup = Supervisor::new_for(crate::supervisor::Host::Dev, DaemonConfig::default(), &dir)
+            .expect("dev supervisor");
+        (sup, dir)
+    }
+
+    /// `/api/mode` names the host in both directions and stays reachable
+    /// without a session (foreground-run: 运行模式标注).
+    #[tokio::test]
+    async fn api_mode_names_the_host_without_a_session() {
+        let daemon = build_router(test_sup(), test_stop(), "tok");
+        let (status, body, _) = call(daemon, "GET", "/api/mode", None, None).await;
+        assert_eq!(status, StatusCode::OK, "credential-free");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, serde_json::json!({ "mode": "daemon" }));
+
+        let (dev, dir) = dev_sup();
+        assert!(!dir.exists(), "the dev host must not create directories");
+        let dev_app = build_router(dev, test_stop(), "tok");
+        let (status, body, _) = call(dev_app, "GET", "/api/mode", None, None).await;
+        assert_eq!(status, StatusCode::OK, "credential-free");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, serde_json::json!({ "mode": "dev" }));
+    }
+
+    /// The dev capability gate answers before the auth guard and the
+    /// handlers: registry/staged endpoints are 403, log reading is 404, and
+    /// nothing changes. The daemon router carries no gate (design D6).
+    #[tokio::test]
+    async fn dev_capability_gate_denies_without_touching_state() {
+        let (dev, _dir) = dev_sup();
+        // A configured token proves the gate is the outermost layer: no
+        // session at all, yet the answer is the host refusal (403), not 401.
+        let app = build_router(Arc::clone(&dev), test_stop(), "tok");
+        for (method, uri) in [
+            ("POST", "/api/apps/web/remove"),
+            ("POST", "/api/programs/web/remove"),
+            ("POST", "/api/apply"),
+            ("GET", "/api/pending"),
+        ] {
+            let (status, body, _) = call(app.clone(), method, uri, None, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body:?}");
+            assert!(
+                String::from_utf8_lossy(&body).contains("dev 宿主不支持"),
+                "{method} {uri}: {body:?}"
+            );
+        }
+        let (status, body, _) = call(app, "GET", "/api/programs/web/logs", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "no log source in dev");
+        assert!(
+            String::from_utf8_lossy(&body).contains("不采集程序输出"),
+            "{body:?}"
+        );
+        {
+            let st = dev.state.lock().unwrap();
+            assert!(st.programs.is_empty(), "no program was touched");
+            assert!(st.apps.is_empty(), "no record was made");
+            assert!(st.pending.is_empty(), "no pending was produced");
+        }
+
+        // The daemon router is ungated: the same path reaches the handler
+        // (`pending` is a real 200 there).
+        let daemon = build_router(test_sup(), test_stop(), "");
+        let (status, _, _) = call(daemon, "GET", "/api/pending", None, None).await;
+        assert_eq!(status, StatusCode::OK, "the daemon serves pending");
+    }
+
+    /// The gate table itself: exactly the five dev-unsupported endpoints, and
+    /// nothing else (ordinary program control must keep flowing through).
+    #[test]
+    fn capability_gate_table_is_explicit() {
+        for (method, path) in [
+            ("POST", "/api/apps/web/remove"),
+            ("POST", "/api/programs/web/remove"),
+            ("POST", "/api/apply"),
+            ("GET", "/api/pending"),
+        ] {
+            assert_eq!(
+                dev_capability_denial(method, path).map(|(s, _)| s),
+                Some(StatusCode::FORBIDDEN),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            dev_capability_denial("GET", "/api/programs/web/logs").map(|(s, _)| s),
+            Some(StatusCode::NOT_FOUND)
+        );
+        for (method, path) in [
+            ("GET", "/api/programs/web"),
+            ("GET", "/api/programs"),
+            ("GET", "/api/overview"),
+            ("POST", "/api/programs/web/start"),
+            ("POST", "/api/programs/web/stop"),
+            ("POST", "/api/programs/web/restart"),
+            ("POST", "/api/programs/web/actions/build"),
+            ("GET", "/api/mode"),
+            ("GET", "/api/health"),
+            ("GET", "/ws"),
+        ] {
+            assert!(
+                dev_capability_denial(method, path).is_none(),
+                "must flow through: {method} {path}"
+            );
+        }
+        // Method matters: a GET to a removal path is not the removal route.
+        assert!(dev_capability_denial("GET", "/api/apps/web/remove").is_none());
+    }
+
+    /// `127.0.0.1:0` binds a system-assigned port and the reported address is
+    /// the real one, not the requested `:0` (the dev console's contract).
+    /// A fixed port reports the same string as before (daemon behavior).
+    #[test]
+    fn serve_reports_the_actual_bound_address() {
+        let sup = test_sup();
+        let stop = test_stop();
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+        let stop2 = Arc::clone(&stop);
+        let handle =
+            std::thread::spawn(move || serve(sup, "127.0.0.1:0", "", stop2, Some(bound_tx)));
+        let bound = bound_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bind report in time")
+            .expect("bind succeeded");
+        let addr: std::net::SocketAddr = bound.parse().expect("a socket address");
+        assert_eq!(addr.ip().to_string(), "127.0.0.1", "loopback only: {bound}");
+        assert_ne!(addr.port(), 0, "the ephemeral port is reported: {bound}");
+        assert!(
+            std::net::TcpStream::connect(&bound).is_ok(),
+            "reachable on the reported address"
+        );
+        stop.stop();
+        handle
+            .join()
+            .expect("serve thread")
+            .expect("graceful stop is not an error");
     }
 
     /// design D3: the auto token is 64 lowercase hex chars (32 CSPRNG bytes)

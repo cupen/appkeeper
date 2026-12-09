@@ -11481,14 +11481,22 @@ try {{
 
   // Navigate to the alpha app view; the changed row carries the mark.
   await page.goto(URL + '#/app/alpha').catch(() => {{}});
-  // SPA uses history routing; drive the tree link instead.
+  // SPA uses history routing; drive the tree link instead. The goto above
+  // leaves the previous program-detail path, so the document reloads and the
+  // sidebar tree is empty until the projection arrives: wait for the app link
+  // before clicking it, otherwise the click silently no-ops and the apply
+  // strip this step asserts on never renders.
+  await page.waitForFunction(() => {{
+    const app = document.querySelector('ak-app');
+    const tree = app?.shadowRoot?.querySelector('ak-console-tree');
+    return !!tree?.shadowRoot?.querySelector('a.app-link[href="/app/alpha"]');
+  }});
   await page.evaluate(() => {{
     const app = document.querySelector('ak-app');
     const tree = app?.shadowRoot?.querySelector('ak-console-tree');
-    const link = [...(tree?.shadowRoot?.querySelectorAll('a') ?? [])].find((a) =>
-      a.getAttribute('href')?.includes('/app/alpha'),
-    );
-    link?.click();
+    const link = tree?.shadowRoot?.querySelector('a.app-link[href="/app/alpha"]');
+    if (!link) throw new Error('the sidebar has no alpha app link to click');
+    link.click();
   }});
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
@@ -15087,6 +15095,1144 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
     Ok(())
 }
 
+// -- add-dev-webui: the dev console end to end (task 8.2) ---------------------
+
+/// A spawned `ak dev` with its streams on files (the bootstrap URL rides
+/// stderr and must stay re-readable while the run is live).
+struct DevProc {
+    child: Child,
+    pid: u32,
+    reaped: bool,
+}
+
+impl DevProc {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        DevProc {
+            child,
+            pid,
+            reaped: false,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// True while the runner is still up — a console `stop` must never end
+    /// the run (the operator has to be able to `start` again).
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> Result<i32> {
+        let code = wait_foreground_exit(&mut self.child, timeout)?;
+        self.reaped = true;
+        Ok(code)
+    }
+
+    fn sigterm(&self) -> Result<()> {
+        let sent = Command::new("kill")
+            .args(["-TERM", &self.pid.to_string()])
+            .status()
+            .context("send SIGTERM to `ak dev`")?
+            .success();
+        expect(sent, "SIGTERM reached the foreground runner")
+    }
+}
+
+impl Drop for DevProc {
+    /// Error paths must not leak a runner (or its program): ask for the normal
+    /// stop first, then force.
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.pid.to_string()])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.reaped = true;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+fn spawn_dev(
+    bin: &Path,
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, String)],
+    out_path: &Path,
+    err_path: &Path,
+) -> Result<DevProc> {
+    let out = std::fs::File::create(out_path)?;
+    let err = std::fs::File::create(err_path)?;
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let child = cmd.spawn().context("spawn `ak dev`")?;
+    Ok(DevProc::new(child))
+}
+
+/// The bootstrap URL `ak dev` prints on stderr (`ak: dev webui: <url>`).
+/// Returns `(base without a trailing slash, port, token)`.
+fn parse_dev_console_url(text: &str) -> Result<(String, u16, String)> {
+    let url = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ak: dev webui: "))
+        .with_context(|| format!("no `ak: dev webui: <url>` line on stderr: {text}"))?
+        .trim();
+    let rest = url
+        .strip_prefix("http://")
+        .with_context(|| format!("the console URL is plain http: {url}"))?;
+    let (authority, query) = rest
+        .split_once('/')
+        .with_context(|| format!("the console URL carries a `?token=` query: {url}"))?;
+    let token = query
+        .strip_prefix("?token=")
+        .with_context(|| format!("the console URL carries a `?token=` query: {url}"))?;
+    let (host, port) = authority
+        .rsplit_once(':')
+        .with_context(|| format!("the console URL names a port: {url}"))?;
+    let port: u16 = port
+        .parse()
+        .with_context(|| format!("the console port parses: {url}"))?;
+    Ok((format!("http://{host}:{port}"), port, token.to_string()))
+}
+
+/// One console API call against a dev instance; returns status + body.
+fn dev_http(
+    base: &str,
+    cookie: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String)> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-s",
+        "-m",
+        "30",
+        "-o",
+        "-",
+        "-w",
+        "\n%{http_code}",
+        "-X",
+        method,
+    ]);
+    if let Some(cookie) = cookie {
+        cmd.arg("-H").arg(format!("Cookie: ak_console={cookie}"));
+    }
+    if let Some(body) = body {
+        cmd.args(["-H", "content-type: application/json", "-d", body]);
+    }
+    cmd.arg(format!("{base}{path}"));
+    let out = cmd.output().context("curl the dev console")?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (resp, code) = text.rsplit_once('\n').unwrap_or((&text, "0"));
+    Ok((code.trim().parse().unwrap_or(0), resp.to_string()))
+}
+
+/// Exchange a console token for a session cookie (`POST /api/auth` with the
+/// `X-Auth-Token` header — the path a browser takes). Returns the status and
+/// the `ak_console` session id when one was handed out.
+fn dev_exchange(base: &str, token: &str) -> Result<(u16, Option<String>)> {
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let out = Command::new("curl")
+        .args(["-s", "-D", "-", "-o", sink, "-m", "10", "-X", "POST", "-H"])
+        .arg(format!("X-Auth-Token: {token}"))
+        .arg(format!("{base}/api/auth"))
+        .output()
+        .context("curl the dev console auth endpoint")?;
+    let headers = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut status = 0u16;
+    let mut cookie = None;
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("HTTP/") {
+            status = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+        }
+        if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("set-cookie:") {
+            let pair = trimmed[11..].split(';').next().unwrap_or("").trim();
+            if let Some(id) = pair.strip_prefix("ak_console=") {
+                cookie = Some(id.to_string());
+            }
+        }
+    }
+    Ok((status, cookie))
+}
+
+fn dev_overview(base: &str, cookie: &str) -> Result<serde_json::Value> {
+    let (code, body) = dev_http(base, Some(cookie), "GET", "/api/overview", None)?;
+    if code != 200 {
+        bail!("GET /api/overview -> {code}: {body}");
+    }
+    serde_json::from_str(&body).with_context(|| format!("the overview parses: {body}"))
+}
+
+fn dev_program(overview: &serde_json::Value, name: &str) -> Result<serde_json::Value> {
+    overview["programs"]
+        .as_array()
+        .and_then(|programs| {
+            programs
+                .iter()
+                .find(|p| p["name"].as_str() == Some(name))
+                .cloned()
+        })
+        .with_context(|| format!("program {name:?} in the projection: {overview}"))
+}
+
+/// Poll the projection until `program` reaches `want`; returns its entry.
+fn dev_wait_state(
+    base: &str,
+    cookie: &str,
+    program: &str,
+    want: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let overview = dev_overview(base, cookie)?;
+        let entry = dev_program(&overview, program)?;
+        if entry["state"].as_str() == Some(want) {
+            return Ok(entry);
+        }
+        if Instant::now() > deadline {
+            bail!("timed out waiting for {program} to be {want}: {entry}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Listening TCP sockets owned by `pid`, as `(local address hex, port)`.
+/// Linux only — `/proc` is the one source that needs no extra dependency.
+#[cfg(target_os = "linux")]
+fn listening_sockets_of(pid: u32) -> Vec<(String, u16)> {
+    use std::collections::HashSet;
+    let mut inodes = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                let target = target.to_string_lossy().to_string();
+                if let Some(inode) = target
+                    .strip_prefix("socket:[")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                {
+                    inodes.insert(inode.to_string());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 10 || fields[3] != "0A" || !inodes.contains(fields[9]) {
+                continue;
+            }
+            let Some((addr, port_hex)) = fields[1].split_once(':') else {
+                continue;
+            };
+            out.push((
+                addr.to_string(),
+                u16::from_str_radix(port_hex, 16).unwrap_or(0),
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listening_sockets_of(_pid: u32) -> Vec<(String, u16)> {
+    Vec::new()
+}
+
+/// The frame type of one WS binary frame (`msg_type`, bit 7 = zlib flag).
+fn ws_frame_type(frame: &[u8]) -> Option<u8> {
+    frame.first().map(|first| first & 0x7f)
+}
+
+/// Decode one WS frame payload (MessagePack, zlib when the compressed bit is
+/// set) into JSON. Best effort: needs `python3` + `msgpack`; `None` otherwise,
+/// and the frame-type assertions stay authoritative.
+fn ws_payload_json(frame: &[u8]) -> Option<serde_json::Value> {
+    use std::io::Write;
+    const SCRIPT: &str = r#"
+import sys, zlib, json
+try:
+    import msgpack
+except Exception:
+    sys.exit(3)
+data = sys.stdin.buffer.read()
+body = data[1:]
+if data[0] & 0x80:
+    body = zlib.decompress(body)
+sys.stdout.write(json.dumps(msgpack.unpackb(body, raw=False)))
+"#;
+    let mut child = Command::new("python3")
+        .args(["-I", "-c", SCRIPT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(frame).ok()?;
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+type DevWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The handshake error is boxed so the `Err` variant stays small (clippy's
+/// `result_large_err`); the caller matches on the boxed `Error::Http`.
+type WsHandshakeError = Box<tokio_tungstenite::tungstenite::Error>;
+
+async fn dev_ws_connect(
+    port: u16,
+    cookie: Option<&str>,
+) -> std::result::Result<DevWs, WsHandshakeError> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .map_err(Box::new)?;
+    if let Some(cookie) = cookie {
+        let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+            "ak_console={cookie}"
+        ))
+        .expect("a session id is a valid header value");
+        request.headers_mut().insert("cookie", value);
+    }
+    let (ws, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(Box::new)?;
+    Ok(ws)
+}
+
+/// Connect with a session, keep the first frame, then read for `window` while
+/// `trigger` runs on a side thread. Returns every binary frame in order.
+async fn dev_ws_collect(
+    port: u16,
+    cookie: &str,
+    window: Duration,
+    trigger: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<Vec<u8>>> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut ws = dev_ws_connect(port, Some(cookie))
+        .await
+        .context("ws connect with a session")?;
+    let mut frames = Vec::new();
+    let first = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .context("the console sends a first frame")?;
+    match first {
+        Some(Ok(Message::Binary(data))) => frames.push(data.to_vec()),
+        other => bail!("the first ws frame is binary: {other:?}"),
+    }
+    if let Some(trigger) = trigger {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            trigger();
+        });
+    }
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, ws.next()).await {
+            Ok(Some(Ok(Message::Binary(data)))) => frames.push(data.to_vec()),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => bail!("ws frame error: {e}"),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    Ok(frames)
+}
+
+/// A fake `xdg-open` that records its argv instead of launching anything, so
+/// "did `ak dev` try to open a browser?" is observable without a desktop.
+fn write_launcher_shim(dir: &Path, marker: &Path, exit_code: i32) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("xdg-open");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit {exit_code}\n",
+            marker.display()
+        ),
+    )?;
+    chmod_exec(&path)?;
+    Ok(())
+}
+
+/// Every path under `dir` (files and dirs), sorted — the zero-disk snapshot.
+fn tree_of(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(path.display().to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// add-dev-webui (task 8.2): the dev console end to end — bootstrap URL,
+/// session exchange, projection, program control, a declared action, the dev
+/// capability gate, WS frames, the two console flags, token rotation and zero
+/// on-disk residue. Runs BEFORE the daemon boots: the dev console must work
+/// with no daemon at all.
+fn dev_console_pass(bin: &Path) -> Result<()> {
+    let root = std::env::temp_dir().join(format!("ak-xtask-e2e-devconsole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let proj = root.join("proj");
+    let home = root.join("home");
+    let shim = root.join("shim");
+    for dir in [&proj, &home, &shim] {
+        std::fs::create_dir_all(dir).context("create the dev console workspace")?;
+    }
+    let result = dev_console_scenarios(bin, &root, &proj, &home, &shim);
+    let _ = std::fs::remove_dir_all(&root);
+    result
+}
+
+fn dev_console_scenarios(
+    bin: &Path,
+    root: &Path,
+    proj: &Path,
+    home: &Path,
+    shim: &Path,
+) -> Result<()> {
+    if current_uid_e2e() == 0 {
+        println!(
+            "    skip: `ak dev` refuses an elevated session (the console scenarios need a normal user)"
+        );
+        return Ok(());
+    }
+    if !cfg!(unix) {
+        println!(
+            "    skip: the dev console e2e is unix-only (signals, /proc listeners, xdg-open shim)"
+        );
+        return Ok(());
+    }
+
+    let sleep = find_sleep()?;
+    let sleep_s = sleep.to_string_lossy().replace('\\', "/");
+    let decl = proj.join(DECLARATION_FILE);
+    std::fs::write(
+        &decl,
+        format!(
+            "[app]\nname = \"devshop\"\n\n\
+             [program.web]\ncommand = \"{sleep_s}\"\nargs = [\"100000\"]\nstartsecs = 0.2\nrestart = \"no\"\n\n\
+             [program.web.action.build]\ncommand = \"echo build-ok pid=${{program.web.pid}} \
+             state=${{program.web.state}} daemon_pid=${{daemon.pid}} socket='[${{daemon.socket}}]' \
+             log_dir='[${{daemon.log_dir}}]' app_dir='[${{daemon.app_dir}}]'\"\ntimeout = 20\n"
+        ),
+    )?;
+    // The short-lived twin in the same directory (`-f` selects it).
+    std::fs::write(
+        proj.join("short.toml"),
+        "[program.one]\ncommand = \"sh\"\nargs = [\"-c\", \"echo short-out; sleep 0.3; exit 7\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    )?;
+    // An explicit `-c`: only its `[app-default]` may reach the run, and none
+    // of its daemon directories may ever be created.
+    let cfg = root.join("daemon.toml");
+    let cfg_dirs = [root.join("apps"), root.join("state"), root.join("logs")];
+    std::fs::write(
+        &cfg,
+        format!(
+            "[daemon]\nsocket = {socket}\nlog_dir = \"{log_dir}\"\nstate_dir = \"{state_dir}\"\n\
+             app_dir = \"{app_dir}\"\n\n[app-default]\nstartsecs = 0.2\n",
+            socket = socket_toml_value(&root.join("ak.sock")),
+            log_dir = cfg_dirs[2].to_string_lossy().replace('\\', "/"),
+            state_dir = cfg_dirs[1].to_string_lossy().replace('\\', "/"),
+            app_dir = cfg_dirs[0].to_string_lossy().replace('\\', "/"),
+        ),
+    )?;
+
+    let marker = shim.join("opened.txt");
+    write_launcher_shim(shim, &marker, 0)?;
+    let env: Vec<(&str, String)> = vec![
+        (
+            "PATH",
+            format!(
+                "{}:{}",
+                shim.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        ),
+        // Force the graphical-session branch so `--no-open` is a real
+        // assertion: a launcher WOULD have run.
+        ("DISPLAY", ":0".to_string()),
+        // Keep any default-path side effect inside the workspace.
+        ("HOME", home.display().to_string()),
+        (
+            "XDG_STATE_HOME",
+            home.join(".local/state").display().to_string(),
+        ),
+    ];
+    let cfg_s = cfg.display().to_string();
+    let proj_s = proj.display().to_string();
+    let default_log_dir = Path::new("/tmp/appkeeper");
+    let default_before = (default_log_dir.exists(), tree_of(default_log_dir));
+
+    step(
+        "DC1. `ak dev --no-open` prints the bootstrap URL; `/api/mode` and `/api/health` are credential-free, the rest needs a session",
+    );
+    let mut dev = spawn_dev(
+        bin,
+        proj,
+        &["--config", &cfg_s, "dev", &proj_s, "--no-open"],
+        &env,
+        &root.join("dev1.out"),
+        &root.join("dev1.err"),
+    )?;
+    let dev_pid = dev.id();
+    let log = wait_file_contains(
+        &root.join("dev1.err"),
+        "ak: dev webui: ",
+        Duration::from_secs(20),
+    )?;
+    let (base, port, token) = parse_dev_console_url(&log)?;
+    expect(
+        base.starts_with("http://127.0.0.1:"),
+        &format!("the console is loopback-only: {base}"),
+    )?;
+    expect(
+        token.len() >= 32,
+        &format!(
+            "the bootstrap token is a real secret ({} chars)",
+            token.len()
+        ),
+    )?;
+    if cfg!(target_os = "linux") {
+        let listeners = listening_sockets_of(dev_pid);
+        expect(
+            listeners.iter().any(|(_, p)| *p == port),
+            &format!("the console listens inside the `ak dev` process: {listeners:?}"),
+        )?;
+        expect(
+            listeners
+                .iter()
+                .all(|(addr, _)| addr == "0100007F" || addr == "00000000000000000000000001000000"),
+            &format!("every listener is loopback, never a wildcard: {listeners:?}"),
+        )?;
+    }
+
+    let (code, body) = dev_http(&base, None, "GET", "/api/mode", None)?;
+    expect(
+        code == 200,
+        &format!("GET /api/mode without a session -> 200, got {code}: {body}"),
+    )?;
+    expect(
+        serde_json::from_str::<serde_json::Value>(&body).ok()
+            == Some(serde_json::json!({ "mode": "dev" })),
+        &format!("/api/mode names the dev host: {body}"),
+    )?;
+    let (code, body) = dev_http(&base, None, "GET", "/api/health", None)?;
+    expect(
+        code == 200,
+        &format!("GET /api/health without a session -> 200, got {code}: {body}"),
+    )?;
+    let (code, body) = dev_http(&base, None, "GET", "/api/overview", None)?;
+    expect(
+        code == 401,
+        &format!("the projection needs a session, got {code}: {body}"),
+    )?;
+    let (code, cookie) = dev_exchange(&base, &token)?;
+    expect(
+        code == 200 && cookie.is_some(),
+        &format!("the bootstrap token buys a session: {code}"),
+    )?;
+    let cookie = cookie.context("the exchange handed out an ak_console session")?;
+
+    step(
+        "DC2. `/api/overview` carries the dev projection: state/pid/actions/config_path, dev daemon values, empty metrics and pending",
+    );
+    let running = dev_wait_state(&base, &cookie, "web", "running", Duration::from_secs(20))?;
+    let pid1 = running["pid"]
+        .as_u64()
+        .context("the running program has a pid")?;
+    expect(
+        pid1 > 0,
+        &format!("the projection carries a live pid: {pid1}"),
+    )?;
+    let actions: Vec<String> = running["actions"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| a["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    expect(
+        actions == ["build"],
+        &format!("the declared action is projected: {actions:?}"),
+    )?;
+    let overview = dev_overview(&base, &cookie)?;
+    let decl_canon = std::fs::canonicalize(&decl)?;
+    let config_path = running["config_path"].as_str().unwrap_or_default();
+    expect(
+        std::fs::canonicalize(config_path).ok().as_deref() == Some(decl_canon.as_path()),
+        &format!("config_path is the declaration file: {config_path:?}"),
+    )?;
+    let daemon = &overview["daemon"];
+    expect(
+        daemon["socket"] == "dev (in-process)",
+        &format!(
+            "the projection exposes no control endpoint: {}",
+            daemon["socket"]
+        ),
+    )?;
+    let config_source = daemon["config_source"].as_str().unwrap_or_default();
+    expect(
+        std::fs::canonicalize(config_source).ok().as_deref() == Some(decl_canon.as_path()),
+        &format!("config_source is the declaration file: {config_source:?}"),
+    )?;
+    expect(
+        daemon["apps"] == 1,
+        &format!("apps counts this run's declaration: {}", daemon["apps"]),
+    )?;
+    expect(
+        daemon["managed_by"].is_null(),
+        &format!(
+            "no service manager in the dev host: {}",
+            daemon["managed_by"]
+        ),
+    )?;
+    expect(
+        daemon["system"]["cpu_percent"].is_null()
+            && daemon["system"]["mem_used_bytes"] == 0
+            && daemon["system"]["mem_total_bytes"] == 0,
+        &format!(
+            "host metrics stay empty, never forged: {}",
+            daemon["system"]
+        ),
+    )?;
+    expect(
+        running["cpu_percent"].is_null() && running["mem_bytes"].is_null(),
+        &format!("program metrics stay empty: {running}"),
+    )?;
+    let pending = &overview["pending"];
+    expect(
+        pending["programs"].as_array().is_some_and(Vec::is_empty)
+            && pending["apps_added"].as_array().is_some_and(Vec::is_empty)
+            && pending["apps_removed"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && pending["errors"].as_array().is_some_and(Vec::is_empty),
+        &format!("pending is empty in the dev host: {pending}"),
+    )?;
+
+    step(
+        "DC3. program control: start on running is 409, stop converges and is idempotent, start brings a new pid, and the run survives a stop",
+    );
+    let (code, body) = dev_http(
+        &base,
+        Some(&cookie),
+        "POST",
+        "/api/programs/web/start",
+        None,
+    )?;
+    expect(
+        code == 409,
+        &format!("start on a running program is a conflict, got {code}: {body}"),
+    )?;
+    expect(
+        dev_program(&dev_overview(&base, &cookie)?, "web")?["state"] == "running",
+        "the refused start changed nothing",
+    )?;
+    let (code, body) = dev_http(&base, Some(&cookie), "POST", "/api/programs/web/stop", None)?;
+    expect(code == 200, &format!("stop -> 200, got {code}: {body}"))?;
+    expect(
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .is_some_and(|v| v.get("result").is_some()),
+        &format!("the control response keeps the `{{\"result\": ...}}` shape: {body}"),
+    )?;
+    let stopped = dev_wait_state(&base, &cookie, "web", "stopped", Duration::from_secs(20))?;
+    expect(
+        stopped["pid"].is_null(),
+        &format!("a stopped program has no pid: {stopped}"),
+    )?;
+    expect(dev.alive(), "the run keeps going after a console stop")?;
+    std::thread::sleep(Duration::from_millis(800));
+    let still = dev_program(&dev_overview(&base, &cookie)?, "web")?;
+    expect(
+        still["state"] == "stopped",
+        &format!("a console stop is not revived by the restart policy: {still}"),
+    )?;
+    let (code, body) = dev_http(&base, Some(&cookie), "POST", "/api/programs/web/stop", None)?;
+    expect(
+        code == 200,
+        &format!("stop is idempotent on a stopped program, got {code}: {body}"),
+    )?;
+    let (code, body) = dev_http(
+        &base,
+        Some(&cookie),
+        "POST",
+        "/api/programs/web/start",
+        None,
+    )?;
+    expect(code == 200, &format!("start -> 200, got {code}: {body}"))?;
+    let restarted = dev_wait_state(&base, &cookie, "web", "running", Duration::from_secs(20))?;
+    let pid2 = restarted["pid"]
+        .as_u64()
+        .context("the restarted program has a pid")?;
+    expect(
+        pid2 != pid1,
+        &format!("start brings a new pid ({pid1} -> {pid2})"),
+    )?;
+
+    step(
+        "DC4. a declared action runs on the daemon path: ActionResult fields, `${daemon.pid}` is the dev pid, the other `${daemon.*}` are empty",
+    );
+    let (code, body) = dev_http(
+        &base,
+        Some(&cookie),
+        "POST",
+        "/api/programs/web/actions/build",
+        None,
+    )?;
+    expect(
+        code == 200,
+        &format!("the action endpoint answers 200, got {code}: {body}"),
+    )?;
+    let result: serde_json::Value =
+        serde_json::from_str(&body).with_context(|| format!("the action result parses: {body}"))?;
+    expect(
+        result["program"] == "web" && result["action"] == "build",
+        &format!("program/action echo the call: {result}"),
+    )?;
+    expect(
+        result["exit_code"] == 0,
+        &format!("the action's exit code is reported: {result}"),
+    )?;
+    expect(
+        result["timed_out"] == false,
+        &format!("a fast action is not a timeout: {result}"),
+    )?;
+    expect(
+        result["duration_ms"].is_u64(),
+        &format!("duration_ms is a number: {result}"),
+    )?;
+    let output = result["output"].as_str().unwrap_or_default();
+    expect(
+        output.contains("build-ok"),
+        &format!("the output tail rides the response: {output:?}"),
+    )?;
+    expect(
+        output.contains(&format!("pid={pid2}")),
+        &format!("`${{program.web.pid}}` is substituted before the shell: {output:?}"),
+    )?;
+    expect(
+        output.contains("state=running"),
+        &format!("`${{program.web.state}}` resolves: {output:?}"),
+    )?;
+    expect(
+        output.contains(&format!("daemon_pid={dev_pid}")),
+        &format!("`${{daemon.pid}}` is the `ak dev` pid: {output:?}"),
+    )?;
+    expect(
+        output.contains("socket=[]")
+            && output.contains("log_dir=[]")
+            && output.contains("app_dir=[]"),
+        &format!("dev has no control endpoint, log_dir or app_dir: {output:?}"),
+    )?;
+
+    step(
+        "DC5. the dev capability gate: remove/apply/pending are 403, logs is 404, and nothing changed",
+    );
+    for (method, path) in [
+        ("POST", "/api/apps/devshop/remove"),
+        ("POST", "/api/programs/web/remove"),
+        ("POST", "/api/apply"),
+        ("GET", "/api/pending"),
+    ] {
+        let (code, body) = dev_http(&base, Some(&cookie), method, path, None)?;
+        expect(
+            code == 403 && body.contains("dev 宿主不支持"),
+            &format!("{method} {path} is refused by the dev host: {code} {body}"),
+        )?;
+    }
+    let (code, body) = dev_http(&base, None, "POST", "/api/apply", None)?;
+    expect(
+        code == 403,
+        &format!("the gate answers before the session guard too: {code} {body}"),
+    )?;
+    let (code, body) = dev_http(&base, Some(&cookie), "GET", "/api/programs/web/logs", None)?;
+    expect(
+        code == 404 && body.contains("不采集程序输出"),
+        &format!("dev collects no program output: {code} {body}"),
+    )?;
+    let after_gate = dev_program(&dev_overview(&base, &cookie)?, "web")?;
+    expect(
+        after_gate["state"] == "running" && after_gate["pid"].as_u64() == Some(pid2),
+        &format!("the refused calls changed nothing: {after_gate}"),
+    )?;
+
+    step(
+        "DC6. `/ws` needs a session, its first frame is a snapshot, a stop pushes STATUS, and no log frame ever arrives",
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("build a tokio runtime for the ws client")?;
+    match rt.block_on(dev_ws_connect(port, None)) {
+        Ok(_) => bail!("the console accepted /ws without a session"),
+        Err(boxed) => match *boxed {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                expect(
+                    response.status().as_u16() == 401,
+                    &format!("/ws without a session is 401, got {}", response.status()),
+                )?;
+            }
+            other => bail!("unexpected /ws handshake error: {other}"),
+        },
+    }
+    let stop_base = base.clone();
+    let stop_cookie = cookie.clone();
+    let trigger: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = dev_http(
+            &stop_base,
+            Some(&stop_cookie),
+            "POST",
+            "/api/programs/web/stop",
+            None,
+        );
+    });
+    let frames = rt.block_on(dev_ws_collect(
+        port,
+        &cookie,
+        Duration::from_millis(2500),
+        Some(trigger),
+    ))?;
+    let types: Vec<u8> = frames.iter().filter_map(|f| ws_frame_type(f)).collect();
+    expect(
+        types.first() == Some(&1),
+        &format!("the first frame is a SNAPSHOT (type 1): {types:?}"),
+    )?;
+    expect(
+        types.iter().skip(1).any(|t| *t == 2),
+        &format!("the console stop pushed a STATUS frame: {types:?}"),
+    )?;
+    expect(
+        !types.iter().any(|t| *t == 3 || *t == 6),
+        &format!("the dev host pushes no log frames: {types:?}"),
+    )?;
+    match ws_payload_json(&frames[0]) {
+        Some(doc) => expect(
+            doc["programs"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["name"] == "web")),
+            &format!("the snapshot carries the program: {doc}"),
+        )?,
+        None => println!(
+            "    skip: python3 + msgpack unavailable — the snapshot payload was not decoded"
+        ),
+    }
+    dev_wait_state(&base, &cookie, "web", "stopped", Duration::from_secs(10))?;
+
+    step(
+        "DC7. `--no-open` launched no browser; SIGTERM ends the run with 130 and the console stops listening",
+    );
+    dev.sigterm()?;
+    let code = dev.wait_exit(Duration::from_secs(20))?;
+    expect(
+        code == 130,
+        &format!("a signal shutdown exits 130, got {code}"),
+    )?;
+    std::thread::sleep(Duration::from_millis(300));
+    let opened = std::fs::read_to_string(&marker).unwrap_or_default();
+    expect(
+        opened.is_empty(),
+        &format!("`--no-open` launched no browser: {opened:?}"),
+    )?;
+    expect(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "the console port stopped listening with the run",
+    )?;
+
+    step(
+        "DC8. a new run rotates the token: the previous one is refused with 401, the fresh one works",
+    );
+    let mut dev2 = spawn_dev(
+        bin,
+        proj,
+        &["--config", &cfg_s, "dev", &proj_s, "--no-open"],
+        &env,
+        &root.join("dev2.out"),
+        &root.join("dev2.err"),
+    )?;
+    let log2 = wait_file_contains(
+        &root.join("dev2.err"),
+        "ak: dev webui: ",
+        Duration::from_secs(20),
+    )?;
+    let (base2, _port2, token2) = parse_dev_console_url(&log2)?;
+    expect(token2 != token, "each run generates its own token")?;
+    let (code, stale) = dev_exchange(&base2, &token)?;
+    expect(
+        code == 401 && stale.is_none(),
+        &format!("the previous run's token is refused: {code}"),
+    )?;
+    let (code, fresh) = dev_exchange(&base2, &token2)?;
+    expect(
+        code == 200 && fresh.is_some(),
+        &format!("the fresh token buys a session: {code}"),
+    )?;
+    let (code, body) = dev_http(&base2, fresh.as_deref(), "GET", "/api/mode", None)?;
+    expect(
+        code == 200 && body.contains("\"dev\""),
+        &format!("the second instance serves the dev console: {code} {body}"),
+    )?;
+    dev2.sigterm()?;
+    let code2 = dev2.wait_exit(Duration::from_secs(20))?;
+    expect(
+        code2 == 130,
+        &format!("the second run also exits 130, got {code2}"),
+    )?;
+
+    step(
+        "DC9. `--no-webui` serves nothing: no URL, no listener, no browser — and the run is unchanged",
+    );
+    let mut dev3 = spawn_dev(
+        bin,
+        proj,
+        &["--config", &cfg_s, "dev", &proj_s, "--no-webui"],
+        &env,
+        &root.join("dev3.out"),
+        &root.join("dev3.err"),
+    )?;
+    let pid3 = dev3.id();
+    let log3 = wait_file_contains(
+        &root.join("dev3.err"),
+        "[web] running",
+        Duration::from_secs(20),
+    )?;
+    expect(
+        !log3.contains("dev webui"),
+        &format!("no console URL and no console warning: {log3}"),
+    )?;
+    if cfg!(target_os = "linux") {
+        let listeners = listening_sockets_of(pid3);
+        expect(
+            listeners.is_empty(),
+            &format!("`--no-webui` binds no port at all: {listeners:?}"),
+        )?;
+    }
+    expect(
+        std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .is_empty(),
+        "`--no-webui` launches no browser either",
+    )?;
+    dev3.sigterm()?;
+    let code3 = dev3.wait_exit(Duration::from_secs(20))?;
+    expect(
+        code3 == 130,
+        &format!("the run is unchanged without the console, got {code3}"),
+    )?;
+
+    step(
+        "DC10. the default flags launch the browser (shimmed); a failing launcher only warns and never changes the run",
+    );
+    let mut dev4 = spawn_dev(
+        bin,
+        proj,
+        &["--config", &cfg_s, "dev", &proj_s],
+        &env,
+        &root.join("dev4.out"),
+        &root.join("dev4.err"),
+    )?;
+    let log4 = wait_file_contains(
+        &root.join("dev4.err"),
+        "ak: dev webui: ",
+        Duration::from_secs(20),
+    )?;
+    let (base4, _port4, _token4) = parse_dev_console_url(&log4)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .is_empty()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let opened = std::fs::read_to_string(&marker).unwrap_or_default();
+    expect(
+        opened.contains(&base4),
+        &format!("the launcher received the console URL: {opened:?}"),
+    )?;
+    dev4.sigterm()?;
+    let code4 = dev4.wait_exit(Duration::from_secs(20))?;
+    expect(
+        code4 == 130,
+        &format!("opening a browser never changes the exit code, got {code4}"),
+    )?;
+
+    let fail_marker = shim.join("opened-fail.txt");
+    write_launcher_shim(shim, &fail_marker, 3)?;
+    let mut dev5 = spawn_dev(
+        bin,
+        proj,
+        &["--config", &cfg_s, "dev", &proj_s],
+        &env,
+        &root.join("dev5.out"),
+        &root.join("dev5.err"),
+    )?;
+    wait_file_contains(
+        &root.join("dev5.err"),
+        "ak: dev webui: ",
+        Duration::from_secs(20),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(root.join("dev5.err"))
+        .unwrap_or_default()
+        .contains("could not open the console URL")
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log5 = std::fs::read_to_string(root.join("dev5.err")).unwrap_or_default();
+    expect(
+        log5.contains("ak: warning: could not open the console URL"),
+        &format!("a failing launcher only warns: {log5}"),
+    )?;
+    expect(
+        parse_dev_console_url(&log5).is_ok(),
+        "the URL is still printed next to the warning",
+    )?;
+    dev5.sigterm()?;
+    let code5 = dev5.wait_exit(Duration::from_secs(20))?;
+    expect(
+        code5 == 130,
+        &format!("a failed browser open never changes the exit code, got {code5}"),
+    )?;
+
+    step(
+        "DC11. a short-lived program ends the run by itself: the console closes with it and the exit code matches `--no-webui`",
+    );
+    let run_short = |extra: &[&str]| -> Result<(Option<i32>, String, String)> {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(proj)
+            .args(["--config", &cfg_s, "dev", &proj_s, "-f", "short.toml"])
+            .args(extra)
+            .stdin(Stdio::null());
+        for (key, value) in &env {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().context("run the short-lived `ak dev`")?;
+        Ok((
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ))
+    };
+    let (code6, stdout6, stderr6) = run_short(&["--no-open"])?;
+    expect(
+        code6 == Some(7),
+        &format!("the child's exit 7 is passed through with the console on: {code6:?}"),
+    )?;
+    expect(
+        stdout6.contains("short-out") && !stdout6.lines().any(|line| line.starts_with("[one] ")),
+        &format!("single-program stdout stays unprefixed: {stdout6:?}"),
+    )?;
+    let (_base6, port6, _token6) = parse_dev_console_url(&stderr6)?;
+    expect(
+        std::net::TcpStream::connect(("127.0.0.1", port6)).is_err(),
+        "the console stopped listening when the run ended by itself",
+    )?;
+    let (code7, _stdout7, stderr7) = run_short(&["--no-webui"])?;
+    expect(
+        code7 == Some(7),
+        &format!("the same declaration without the console exits 7 too: {code7:?}"),
+    )?;
+    expect(
+        !stderr7.contains("dev webui"),
+        &format!("`--no-webui` prints no console URL: {stderr7}"),
+    )?;
+
+    step(
+        "DC12. nothing was written: declaration dir, the `-c` app_dir/state_dir/log_dir, the default log_dir and HOME",
+    );
+    let mut names: Vec<String> = std::fs::read_dir(proj)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    expect(
+        names == [DECLARATION_FILE, "short.toml"],
+        &format!("zero artifacts beside the declarations: {names:?}"),
+    )?;
+    for dir in &cfg_dirs {
+        expect(
+            !dir.exists(),
+            &format!(
+                "`ak dev` created no {} — the daemon keys are not its business",
+                dir.display()
+            ),
+        )?;
+    }
+    expect(
+        !root.join("ak.sock").exists(),
+        "no control endpoint was created",
+    )?;
+    let home_paths = tree_of(home);
+    expect(
+        !home_paths.iter().any(|p| p.contains("appkeeper")),
+        &format!("nothing appkeeper-shaped under HOME: {home_paths:?}"),
+    )?;
+    expect(
+        default_before == (default_log_dir.exists(), tree_of(default_log_dir)),
+        &format!(
+            "the default log_dir is untouched: {:?}",
+            tree_of(default_log_dir)
+        ),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn run(args: Args) -> Result<()> {
     let started = Instant::now();
     // The e2e drives the MANUAL-start path end to end. A harness that itself
@@ -15117,6 +16263,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
     // add-foreground-run: its own project, and deliberately BEFORE the daemon
     // boots — `ak dev` must work with no daemon at all.
     foreground_dev_pass(&bin)?;
+    // add-dev-webui: the embedded console of `ak dev`, also before the daemon
+    // exists (the console must never borrow the control plane).
+    dev_console_pass(&bin)?;
     let mut daemon = spawn_daemon(&bin, &ws)?;
     let result = (|| {
         cli_pass(&bin, &ws)?;

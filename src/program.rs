@@ -139,6 +139,18 @@ pub struct ManagedProgram {
     total_exits: u64,
     health_fails: u32,
     unhealthy: bool,
+    /// Monotonic count of trips into the `unhealthy` state. The flag itself
+    /// is transient — `stop()` / an observed exit clear it, and the dev
+    /// renderer cannot sample it while the engine holds the state lock across
+    /// a blocking stop (add-dev-webui D5). The presentation layer diffs this
+    /// counter instead, so no terminal line is invented from a guess. The
+    /// daemon never reads it.
+    health_trips: u32,
+    /// Monotonic count of `restart_on_unhealthy` restart requests raised by
+    /// [`ManagedProgram::record_health`]. Same rationale as
+    /// [`Self::health_trips`]; the dev renderer prints
+    /// `restarting (unhealthy)` on a diff.
+    health_restarts: u32,
     /// True once the program's health has been positively confirmed: for a
     /// program without a health check this is set at spawn time; for one with
     /// a health check it is set by the first successful probe
@@ -289,6 +301,8 @@ impl ManagedProgram {
             total_exits: 0,
             health_fails: 0,
             unhealthy: false,
+            health_trips: 0,
+            health_restarts: 0,
             health_confirmed: false,
             user_stopped: false,
             last_exit: None,
@@ -354,6 +368,20 @@ impl ManagedProgram {
 
     pub fn unhealthy(&self) -> bool {
         self.unhealthy
+    }
+
+    /// How many times this program has entered the `unhealthy` state
+    /// (monotonic). The dev terminal renderer diffs it to print the
+    /// `unhealthy` line (add-dev-webui D5).
+    pub fn health_trips(&self) -> u32 {
+        self.health_trips
+    }
+
+    /// How many `restart_on_unhealthy` restart requests this program raised
+    /// (monotonic). The dev terminal renderer diffs it to print
+    /// `restarting (unhealthy)` (add-dev-webui D5).
+    pub fn health_restarts(&self) -> u32 {
+        self.health_restarts
     }
 
     /// Has the program's health been positively confirmed? A program without
@@ -948,9 +976,14 @@ impl ManagedProgram {
                 self.health_fails = 0;
                 if !self.unhealthy {
                     self.unhealthy = true;
+                    self.health_trips = self.health_trips.saturating_add(1);
                     warn!("program[{}] is UNHEALTHY", self.def.name);
                 }
-                self.def.restart_on_unhealthy && self.state == ProgramState::Running
+                let restart = self.def.restart_on_unhealthy && self.state == ProgramState::Running;
+                if restart {
+                    self.health_restarts = self.health_restarts.saturating_add(1);
+                }
+                restart
             }
         }
     }

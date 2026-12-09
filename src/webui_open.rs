@@ -754,7 +754,43 @@ pub(crate) fn browser_command(url: &str) -> std::process::Command {
 /// Launch the system browser and wait for the launcher to exit. A launcher
 /// that starts but fails (e.g. no handler) is an error too.
 pub(crate) fn launch_browser(url: &str) -> Result<()> {
+    launch_browser_with(url, StdioInheritance::Inherit)
+}
+
+/// How the launcher's own output is routed. `ak dev` owns the terminal (state
+/// lines plus program passthrough), so its launch path must not add bytes:
+/// `xdg-open` can print things like "Opening in existing browser session."
+/// which would otherwise land in the dev run's stdio (add-dev-webui:
+/// 单程序 stdio 直通不变). The daemon CLI keeps the inherited streams.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StdioInheritance {
+    Inherit,
+    Silent,
+}
+
+/// The one launch path: same command construction and same exit-status check
+/// for every caller, differing only in where the launcher's streams point, so
+/// a failed launch is still detected when the output is silenced.
+fn launch_browser_with(url: &str, stdio: StdioInheritance) -> Result<()> {
     let mut cmd = browser_command(url);
+    configure_stdio(&mut cmd, stdio);
+    run_configured_launcher(cmd, url)
+}
+
+/// Route the launcher's streams: `Silent` gives it `/dev/null` for all three
+/// (nothing it prints or reads can touch the dev run's terminal).
+fn configure_stdio(cmd: &mut std::process::Command, stdio: StdioInheritance) {
+    if stdio == StdioInheritance::Silent {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+}
+
+/// Wait for an already-configured launcher and map its exit status (the
+/// platform `run_launcher` cannot carry this: it is unix-only and names the
+/// program in its message).
+fn run_configured_launcher(mut cmd: std::process::Command, url: &str) -> Result<()> {
     let status = cmd
         .status()
         .with_context(|| format!("could not start the system browser for {url}"))?;
@@ -762,6 +798,34 @@ pub(crate) fn launch_browser(url: &str) -> Result<()> {
         bail!("the browser launcher exited with {status}");
     }
     Ok(())
+}
+
+/// Whether this process can reach a graphical session at all, read from the
+/// environment of the running process (not of a caller). `ak dev` uses this
+/// to skip the browser-open attempt silently in a headless session, where
+/// trying would only produce noise around a URL that is already printed.
+pub(crate) fn gui_available() -> bool {
+    gui_session(
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+    )
+}
+
+/// Open one URL in the system browser: the plain launch path for a caller
+/// that already runs as the session user. `ak dev` refuses elevation at its
+/// entry, so it never needs the sudo handoff of [`launch_routed`]; this is the
+/// whole browser side effect without the caller/session machinery.
+///
+/// A missing graphical session is not a failure of the run — it is reported
+/// so the caller can keep the URL and say why nothing was opened. The
+/// launcher runs with null streams: the dev host owns the terminal, so no
+/// launcher byte may reach its stdout/stderr (only the caller's own warning
+/// does, and only once).
+pub(crate) fn open_url(url: &str) -> Result<()> {
+    if !gui_available() {
+        bail!("{NO_GUI_HINT}");
+    }
+    launch_browser_with(url, StdioInheritance::Silent)
 }
 
 /// The shell's `open` target: the full launch URL on success, or the hint to
@@ -995,6 +1059,55 @@ mod tests {
         } else {
             assert!(gui_session(None, None));
         }
+    }
+
+    /// `ak dev`'s launch path silences the launcher: all three streams become
+    /// `/dev/null`, while the daemon CLI path inherits them (a launcher line
+    /// like "Opening in existing browser session." must not reach the dev
+    /// run's stdio). Probed through the child's own view of its descriptors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_launch_replaces_all_three_streams() {
+        let probe = |fd: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            // `$$` is the shell, whose descriptors are the ones under test.
+            let script = format!("test \"$(readlink /proc/$$/fd/{fd})\" = /dev/null");
+            cmd.args(["-c", &script]);
+            cmd
+        };
+        for fd in ["0", "1", "2"] {
+            let mut silent = probe(fd);
+            configure_stdio(&mut silent, StdioInheritance::Silent);
+            assert!(
+                run_configured_launcher(silent, "http://127.0.0.1:9877").is_ok(),
+                "fd {fd} must be /dev/null for the dev launch path"
+            );
+        }
+        // The inherited path is the difference: fd 1 is this harness's own
+        // pipe (or terminal), so the same probe fails.
+        let mut inherited = probe("1");
+        configure_stdio(&mut inherited, StdioInheritance::Inherit);
+        assert!(run_configured_launcher(inherited, "http://127.0.0.1:9877").is_err());
+    }
+
+    /// The shared wait still reports a failing launcher when its output is
+    /// silenced: only stream routing differs, never failure detection.
+    #[cfg(unix)]
+    #[test]
+    fn silent_launch_still_detects_failure() {
+        let mut ok = std::process::Command::new("sh");
+        ok.args(["-c", "exit 0"]);
+        configure_stdio(&mut ok, StdioInheritance::Silent);
+        assert!(run_configured_launcher(ok, "http://127.0.0.1:9877").is_ok());
+
+        let mut failing = std::process::Command::new("sh");
+        failing.args(["-c", "printf 'noise\\n'; exit 3"]);
+        configure_stdio(&mut failing, StdioInheritance::Silent);
+        let err = run_configured_launcher(failing, "http://127.0.0.1:9877").unwrap_err();
+        assert!(
+            err.to_string().contains("the browser launcher exited with"),
+            "{err:#}"
+        );
     }
 
     /// 5.1 (shared): the shell target follows the same auto/fixed rule, and a

@@ -137,7 +137,9 @@ describe('refused /ws handshake routes into the credential flow (6.7)', () => {
     localStorage.clear()
     resetAuth()
     calls = []
-    answers = []
+    // The store probes `GET /api/mode` once at start (add-dev-webui 7.1);
+    // answer it first so the queued answers below keep their order.
+    answers = [jsonResponse(200, { mode: 'daemon' })]
     stubFetch()
   })
   afterEach(() => {

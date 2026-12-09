@@ -684,35 +684,6 @@ pub fn signal_program(
     ))
 }
 
-/// Snapshot the runtime values `${...}` substitution can resolve to
-/// (one state lock, then the worker thread substitutes + spawns without
-/// touching supervisor state).
-pub fn run_context(st: &SupervisorState) -> crate::action::RunContext {
-    let mut ctx = crate::action::RunContext {
-        daemon_pid: std::process::id(),
-        daemon_socket: st.config.daemon.socket.to_string_lossy().into_owned(),
-        daemon_log_dir: config::resolve_path(&st.config.daemon.log_dir, &st.config_dir),
-        daemon_app_dir: config::resolve_path(&st.config.daemon.app_dir, &st.config_dir),
-        ..Default::default()
-    };
-    for a in &st.apps {
-        ctx.apps.insert(a.name.clone(), a.path.clone());
-    }
-    for p in st.programs.values() {
-        ctx.programs.insert(
-            p.def.name.clone(),
-            crate::action::ProgramVars {
-                pid: p.pid(),
-                state: p.state().to_string(),
-                app: p.def.app.clone().unwrap_or_default(),
-                work_dir: p.def.work_dir.clone(),
-                log_dir: p.log_dir.clone(),
-            },
-        );
-    }
-    ctx
-}
-
 /// Range an `apply` acts on: everything, one app, one program identified by
 /// its owning app, or one program by its globally unique name (the unified
 /// `<program>` target — app-internal and standalone alike).
@@ -945,6 +916,36 @@ fn save_user_stopped(state_dir: &Path, set: &HashSet<String>) {
     }
 }
 
+/// Line sink installed on `SpawnMode::DevPrefixed` programs (add-dev-webui
+/// D2): one whole line with the `[<name>] ` prefix, serialized by the std
+/// stream lock. Presentation still belongs to the dev host; this is the
+/// engine-side wiring until the renderer takes over.
+#[cfg_attr(not(test), allow(dead_code))]
+fn prefixed_line_handler(name: String) -> crate::program::LineHandler {
+    Arc::new(move |stream, line| {
+        use std::io::Write;
+        match stream {
+            pump::Stream::Out => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "[{name}] {line}");
+            }
+            pump::Stream::Err => {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "[{name}] {line}");
+            }
+        }
+    })
+}
+
+/// Record a successful spawn in [`SupervisorState::start_order`], deduplicated
+/// (a restart of an already recorded program keeps its original position).
+/// Both hosts record; only `Host::Dev` stops in reverse of this order.
+fn record_start_order(st: &mut SupervisorState, name: &str) {
+    if !st.start_order.iter().any(|n| n == name) {
+        st.start_order.push(name.to_string());
+    }
+}
+
 /// What the one-time record migration decided (harden-daemon-autostart 2.4).
 #[derive(Debug, PartialEq, Eq)]
 enum RecordMigration {
@@ -1112,6 +1113,145 @@ struct Detection {
     failed: Vec<String>,
 }
 
+// -- host profiles (add-dev-webui D1) ---------------------------------------
+
+/// Which runtime host drives a [`Supervisor`]. The host is **data**, not a
+/// trait object (design D1): every difference between the daemon and `ak dev`
+/// is a policy lookup on this value, so the state machine, command queue and
+/// action path stay a single implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    /// The long-running daemon: registry-backed, disk-persisted, perpetual.
+    Daemon,
+    /// `ak dev`: in-process, memory-only, ends when the programs do.
+    /// Constructed by the dev entry point (`main::dev_cmd`).
+    Dev,
+}
+
+/// The one policy table per host (design D1). Each axis is a named enum so a
+/// decision point reads as a policy lookup rather than a boolean guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostPolicy {
+    pub pull_up: PullUp,
+    pub deps_ready: DepsReady,
+    pub persistence: Persistence,
+    pub registry: RegistryWatch,
+    pub lifetime: Lifetime,
+    pub stop_order: StopOrder,
+    pub poll_interval: PollInterval,
+    pub program_storage: ProgramStorage,
+}
+
+/// Whether startup honors each program's `restart` policy. `Always` starts
+/// everything once (`restart = "no"` only means "do not restart after exit").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullUp {
+    HonorRestartPolicy,
+    Always,
+}
+
+/// What counts as a ready dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepsReady {
+    /// The daemon gate: `running` is enough.
+    Running,
+    /// `ak dev`: `running` **and** health confirmed (when a check exists).
+    RunningAndHealthy,
+}
+
+/// Whether construction may create directories and read/write `state.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persistence {
+    Disk,
+    Memory,
+}
+
+/// Whether the loop periodically rescans the registry for disk edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryWatch {
+    Scan,
+    None,
+}
+
+/// When the supervision loop returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifetime {
+    Perpetual,
+    UntilAllTerminal,
+}
+
+/// Order of stopping the remaining programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOrder {
+    PriorityReverse,
+    StartOrderReverse,
+}
+
+/// Tick cadence: the configured `monitor_interval` or a fixed short period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollInterval {
+    Configured,
+    Fixed(Duration),
+}
+
+/// Where per-program logs live: the daemon `log_dir` + ring cap, or nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStorage {
+    Disk,
+    None,
+}
+
+/// `ak dev` tick cadence: the historical foreground feel (design D3).
+pub const DEV_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+impl Host {
+    /// The whole policy table for this host. Pure: no I/O, no caching.
+    pub fn policy(self) -> HostPolicy {
+        match self {
+            Host::Daemon => HostPolicy {
+                pull_up: PullUp::HonorRestartPolicy,
+                deps_ready: DepsReady::Running,
+                persistence: Persistence::Disk,
+                registry: RegistryWatch::Scan,
+                lifetime: Lifetime::Perpetual,
+                stop_order: StopOrder::PriorityReverse,
+                poll_interval: PollInterval::Configured,
+                program_storage: ProgramStorage::Disk,
+            },
+            Host::Dev => HostPolicy {
+                pull_up: PullUp::Always,
+                deps_ready: DepsReady::RunningAndHealthy,
+                persistence: Persistence::Memory,
+                registry: RegistryWatch::None,
+                lifetime: Lifetime::UntilAllTerminal,
+                stop_order: StopOrder::StartOrderReverse,
+                poll_interval: PollInterval::Fixed(DEV_POLL_INTERVAL),
+                program_storage: ProgramStorage::None,
+            },
+        }
+    }
+
+    /// The console's self-description (`GET /api/mode`).
+    pub fn console_mode(self) -> &'static str {
+        match self {
+            Host::Daemon => "daemon",
+            Host::Dev => "dev",
+        }
+    }
+}
+
+/// Why [`Supervisor::run`] returned. The host gives it meaning: the daemon
+/// ignores it, `ak dev` maps it to its exit code and terminal lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// A shutdown was requested (signal, `Command::Shutdown`, reload…).
+    Shutdown,
+    /// Every program reached a terminal state on its own (dev lifetime only).
+    AllTerminal,
+    /// A program became `fatal` (dev lifetime only; the rest were stopped).
+    Fatal,
+}
+
 /// Everything the API threads read and the main loop mutates.
 pub struct SupervisorState {
     pub programs: HashMap<String, ManagedProgram>,
@@ -1145,6 +1285,10 @@ pub struct SupervisorState {
     /// (keyed by app name). Detection merges these so their programs survive
     /// periodic rescans until the commit lands or the abort drops them.
     pub staged: HashMap<String, StagedApp>,
+    /// Names of programs whose spawn succeeded, in first-spawn order
+    /// (add-dev-webui D3). Recorded for both hosts; only `Host::Dev` stops in
+    /// reverse of it. Re-spawns of an already recorded name do not duplicate.
+    pub start_order: Vec<String>,
 }
 
 pub struct Supervisor {
@@ -1168,58 +1312,88 @@ pub struct Supervisor {
     config_path: Mutex<PathBuf>,
     started: std::time::Instant,
     interval: Duration,
+    /// Which host drives this instance (add-dev-webui D1). Policy decisions
+    /// are `self.host.policy()` lookups; the value itself is immutable.
+    host: Host,
 }
 
 impl Supervisor {
+    /// The daemon constructor (`= new_for(Host::Daemon, …)`): signature and
+    /// behavior unchanged so every existing test and call site keeps working.
     pub fn new(config: DaemonConfig, config_dir: &Path) -> Result<Arc<Self>> {
+        Self::new_for(Host::Daemon, config, config_dir)
+    }
+
+    /// Host-selectable constructor (add-dev-webui D2). Only `Persistence::Disk`
+    /// touches the filesystem: directory creation, record migration and the
+    /// `state.json` read all live behind that policy branch. `Memory` leaves
+    /// `state_dir` empty and loads an empty user-stopped set.
+    pub fn new_for(host: Host, config: DaemonConfig, config_dir: &Path) -> Result<Arc<Self>> {
+        let policy = host.policy();
         let log_dir = config::resolve_path(&config.daemon.log_dir, config_dir);
-        std::fs::create_dir_all(&log_dir)
-            .with_context(|| format!("failed to create log dir: {}", log_dir.display()))?;
-        // Effective persistent-state dir (harden-daemon-autostart 2.3):
-        // explicit `state_dir` → $STATE_DIRECTORY → platform State default,
-        // pinned for this session and independent of log_dir. Nothing
-        // derivable, an uncreatable or an unwritable directory only warns and
-        // falls back to log_dir — it must not block startup.
-        let state_dir = match config::resolve_state_dir(&config::StateDirEnv::capture(
-            config.daemon.state_dir.as_deref(),
-            windows_service_mode(),
-        )) {
-            Some(dir) => {
-                let dir = config::resolve_path(&dir, config_dir);
-                match ensure_dir_writable(&dir) {
-                    Ok(()) => {
-                        // One-time migration from the legacy log_dir record;
-                        // same dir (or an existing target) is a no-op.
-                        migrate_user_stopped_record(&log_dir, &dir);
-                        dir
+        let state_dir = match policy.persistence {
+            Persistence::Disk => {
+                std::fs::create_dir_all(&log_dir)
+                    .with_context(|| format!("failed to create log dir: {}", log_dir.display()))?;
+                // Effective persistent-state dir (harden-daemon-autostart 2.3):
+                // explicit `state_dir` → $STATE_DIRECTORY → platform State
+                // default, pinned for this session and independent of log_dir.
+                // Nothing derivable, an uncreatable or an unwritable directory
+                // only warns and falls back to log_dir — it must not block
+                // startup.
+                match config::resolve_state_dir(&config::StateDirEnv::capture(
+                    config.daemon.state_dir.as_deref(),
+                    windows_service_mode(),
+                )) {
+                    Some(dir) => {
+                        let dir = config::resolve_path(&dir, config_dir);
+                        match ensure_dir_writable(&dir) {
+                            Ok(()) => {
+                                // One-time migration from the legacy log_dir
+                                // record; same dir (or an existing target) is
+                                // a no-op.
+                                migrate_user_stopped_record(&log_dir, &dir);
+                                dir
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "state dir {} unusable ({}); falling back to log_dir {} for the \
+                                     persistent state",
+                                    dir.display(),
+                                    e,
+                                    log_dir.display()
+                                );
+                                log_dir.clone()
+                            }
+                        }
                     }
-                    Err(e) => {
+                    None => {
                         warn!(
-                            "state dir {} unusable ({}); falling back to log_dir {} for the \
-                             persistent state",
-                            dir.display(),
-                            e,
+                            "cannot derive a persistent state dir; falling back to log_dir {} for \
+                             the persistent state",
                             log_dir.display()
                         );
                         log_dir.clone()
                     }
                 }
             }
-            None => {
-                warn!(
-                    "cannot derive a persistent state dir; falling back to log_dir {} for the \
-                     persistent state",
-                    log_dir.display()
-                );
-                log_dir.clone()
-            }
+            // `ak dev` writes nothing: no log_dir, no state_dir, no state.json.
+            Persistence::Memory => PathBuf::new(),
         };
-        let interval = Duration::from_secs_f64(config.daemon.monitor_interval.max(0.05));
+        let interval = match policy.poll_interval {
+            PollInterval::Configured => {
+                Duration::from_secs_f64(config.daemon.monitor_interval.max(0.05))
+            }
+            PollInterval::Fixed(period) => period,
+        };
         // Load the persisted "user stopped" records (unless-stopped support)
         // from the effective state dir: a missing file is an empty set, a
         // corrupt one is warned about and treated as empty (worst case: one
-        // extra pull-up).
-        let user_stopped = load_user_stopped(&state_dir);
+        // extra pull-up). A memory-only host starts empty.
+        let user_stopped = match policy.persistence {
+            Persistence::Disk => load_user_stopped(&state_dir),
+            Persistence::Memory => HashSet::new(),
+        };
         Ok(Arc::new(Supervisor {
             state: Arc::new(Mutex::new(SupervisorState {
                 programs: HashMap::new(),
@@ -1233,6 +1407,7 @@ impl Supervisor {
                 state_dir,
                 managed_by: None,
                 staged: HashMap::new(),
+                start_order: Vec::new(),
             })),
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
@@ -1244,7 +1419,53 @@ impl Supervisor {
             config_path: Mutex::new(config_dir.join("appkeeper.toml")),
             started: std::time::Instant::now(),
             interval,
+            host,
         }))
+    }
+
+    /// The host this instance runs as (console capabilities, projections).
+    pub fn host(&self) -> Host {
+        self.host
+    }
+
+    /// Snapshot the runtime values `${...}` substitution can resolve to (one
+    /// state lock, then the worker thread substitutes + spawns without
+    /// touching supervisor state). This is the one place that needs both the
+    /// state and the host (add-dev-webui D7): `ak dev` has no control
+    /// socket/log_dir/app_dir, while the daemon reports its configured paths.
+    pub fn action_context(&self) -> crate::action::RunContext {
+        let st = self.state.lock().unwrap();
+        let mut ctx = match self.host {
+            Host::Daemon => crate::action::RunContext {
+                daemon_pid: std::process::id(),
+                daemon_socket: st.config.daemon.socket.to_string_lossy().into_owned(),
+                daemon_log_dir: config::resolve_path(&st.config.daemon.log_dir, &st.config_dir),
+                daemon_app_dir: config::resolve_path(&st.config.daemon.app_dir, &st.config_dir),
+                ..Default::default()
+            },
+            Host::Dev => crate::action::RunContext {
+                // The dev process itself is the host; the other `daemon.*`
+                // variables resolve to empty strings.
+                daemon_pid: std::process::id(),
+                ..Default::default()
+            },
+        };
+        for a in &st.apps {
+            ctx.apps.insert(a.name.clone(), a.path.clone());
+        }
+        for p in st.programs.values() {
+            ctx.programs.insert(
+                p.def.name.clone(),
+                crate::action::ProgramVars {
+                    pid: p.pid(),
+                    state: p.state().to_string(),
+                    app: p.def.app.clone().unwrap_or_default(),
+                    work_dir: p.def.work_dir.clone(),
+                    log_dir: p.log_dir.clone(),
+                },
+            );
+        }
+        ctx
     }
 
     /// Remember where the daemon config lives so `reload` re-reads it.
@@ -1379,6 +1600,84 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Install a resolved, in-memory declaration (add-dev-webui D2): one app
+    /// record (its `path` is the declaration file) plus every program, with
+    /// `program_storage` deciding the log sink and the host deciding the
+    /// spawn shape. Never scans `app_dir`, never writes `file_stamps`, never
+    /// produces pending. The caller (the dev entry point) renders the TOML.
+    pub fn bootstrap_resolved(&self, app: ResolvedApp) -> Result<()> {
+        let policy = self.host.policy();
+        let (log_dir, ring_cap) = match policy.program_storage {
+            ProgramStorage::Disk => {
+                let st = self.state.lock().unwrap();
+                (
+                    config::resolve_path(&st.config.daemon.log_dir, &st.config_dir),
+                    st.config.daemon.log_buffer_lines,
+                )
+            }
+            // No logs, no pump: a one-line ring is enough for the empty
+            // projection.
+            ProgramStorage::None => (PathBuf::new(), 1),
+        };
+        let ResolvedApp {
+            name,
+            path,
+            desc,
+            priority,
+            standalone,
+            programs,
+        } = app;
+        // Attachment shape: single program inherits the terminal stdio; a
+        // multi-program declaration pipes through the prefixed line handler
+        // (add-foreground-run). The daemon always uses its own shape.
+        let mode = match self.host {
+            Host::Daemon => crate::program::SpawnMode::Daemon,
+            Host::Dev => {
+                if programs.len() == 1 {
+                    crate::program::SpawnMode::DevDirect
+                } else {
+                    crate::program::SpawnMode::DevPrefixed
+                }
+            }
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            for def in programs {
+                let program_name = def.name.clone();
+                let mut program =
+                    ManagedProgram::new(def, log_dir.clone(), ring_cap).with_spawn_mode(mode);
+                if mode == crate::program::SpawnMode::DevPrefixed {
+                    program =
+                        program.with_line_handler(prefixed_line_handler(program_name.clone()));
+                }
+                st.programs.insert(program_name, program);
+            }
+            if !standalone {
+                st.apps.push(AppRecord {
+                    name,
+                    path: path.clone(),
+                    desc,
+                    priority,
+                });
+            }
+        }
+        // The console's `config_source` is the declaration file for `ak dev`.
+        if self.host == Host::Dev {
+            self.set_config_path(&path);
+        }
+        self.sync_health_tasks();
+        {
+            let st = self.state.lock().unwrap();
+            info!(
+                "bootstrap_resolved: {} app(s), {} program(s)",
+                st.apps.len(),
+                st.programs.len()
+            );
+        }
+        self.start_eligible();
+        Ok(())
+    }
+
     fn sync_health_tasks(&self) {
         let st = self.state.lock().unwrap();
         let mut tasks = self.health_tasks.lock().unwrap();
@@ -1396,11 +1695,13 @@ impl Supervisor {
     /// whose dependencies are not yet running stay `stopped` (with a wait
     /// reason); permanently unavailable dependencies make them `fatal`.
     ///
-    /// Pull-up eligibility follows each program's `restart` policy: `no` is
-    /// never pulled up; `on-failure`/`always` are; `unless-stopped` is pulled
-    /// up only when there is no "user stopped" record for it (process-management
-    /// spec: 守护启动与 apply 引入新程序时的拉起语义).
+    /// Pull-up eligibility and dependency readiness are host policy
+    /// (add-dev-webui D3): the daemon honors each program's `restart` policy
+    /// and needs only `running` dependencies; `ak dev` starts every declared
+    /// program once (`restart = "no"` only means "do not restart after exit")
+    /// and waits for health-confirmed dependencies.
     pub fn start_eligible(&self) {
+        let policy = self.host.policy();
         enum Action {
             Spawn,
             Fatalize(String),
@@ -1457,8 +1758,15 @@ impl Supervisor {
                         continue;
                     }
                     // `no` programs are never pulled up; `unless-stopped`
-                    // honors the persisted "user stopped" record.
-                    if !p.def.restart.pulls_up(st.user_stopped.contains(name)) {
+                    // honors the persisted "user stopped" record. `ak dev`
+                    // starts everything once, `restart = "no"` notwithstanding.
+                    let pulls_up = match policy.pull_up {
+                        PullUp::HonorRestartPolicy => {
+                            p.def.restart.pulls_up(st.user_stopped.contains(name))
+                        }
+                        PullUp::Always => true,
+                    };
+                    if !pulls_up {
                         continue;
                     }
                     let mut ready = true;
@@ -1466,7 +1774,16 @@ impl Supervisor {
                     for d in deps {
                         match st.programs.get(d) {
                             Some(dep) => match dep.state() {
-                                ProgramState::Running => {}
+                                ProgramState::Running => {
+                                    // `ak dev` also requires the dependency's
+                                    // health to be confirmed (when it has a
+                                    // check).
+                                    if policy.deps_ready == DepsReady::RunningAndHealthy
+                                        && !dep.health_confirmed()
+                                    {
+                                        ready = false;
+                                    }
+                                }
                                 ProgramState::Fatal => dead.push(format!(
                                     "{d} (fatal: {})",
                                     dep.fatal_reason().unwrap_or("unknown")
@@ -1488,6 +1805,7 @@ impl Supervisor {
             let mut progress = false;
             {
                 let mut st = self.state.lock().unwrap();
+                let mut spawned_names: Vec<String> = Vec::new();
                 for (name, action) in actions {
                     match action {
                         Action::Spawn => {
@@ -1495,6 +1813,9 @@ impl Supervisor {
                                 && p.state() == ProgramState::Stopped
                             {
                                 p.spawn();
+                                if p.pid().is_some() {
+                                    spawned_names.push(name.clone());
+                                }
                                 progress = true;
                             }
                         }
@@ -1504,6 +1825,9 @@ impl Supervisor {
                             }
                         }
                     }
+                }
+                for name in spawned_names {
+                    record_start_order(&mut st, &name);
                 }
             }
             if !progress {
@@ -1570,7 +1894,7 @@ impl Supervisor {
 
     fn cmd_start(&self, name: &str) -> Result<String> {
         let mut st = self.state.lock().unwrap();
-        let state_now = {
+        let (state_now, live) = {
             let p = st
                 .programs
                 .get_mut(name)
@@ -1580,12 +1904,15 @@ impl Supervisor {
             }
             p.clear_fatal();
             p.spawn();
-            p.state()
+            (p.state(), p.pid().is_some())
         };
+        if live {
+            record_start_order(&mut st, name);
+        }
         // An explicit start clears the persisted "user stopped" record
         // (process-management spec: 对该程序的显式启动 SHALL 清除记录).
         let changed = st.user_stopped.remove(name);
-        if changed {
+        if changed && self.host.policy().persistence == Persistence::Disk {
             save_user_stopped(&st.state_dir, &st.user_stopped);
         }
         Ok(format!("program {name} is {state_now}"))
@@ -1614,8 +1941,11 @@ impl Supervisor {
         // An explicit stop writes the persisted "user stopped" record, which
         // `unless-stopped` consults at daemon start / apply (process-management
         // spec). `always` ignores it; shutdown never writes it. The record
-        // goes to the effective state dir, not log_dir.
-        if st.user_stopped.insert(name.to_string()) {
+        // goes to the effective state dir, not log_dir. A memory-only host
+        // keeps the in-memory flag but writes nothing.
+        if st.user_stopped.insert(name.to_string())
+            && self.host.policy().persistence == Persistence::Disk
+        {
             save_user_stopped(&st.state_dir, &st.user_stopped);
         }
         Ok(format!("program {name} is stopped"))
@@ -3859,23 +4189,32 @@ impl Supervisor {
 
     // -- main loop ----------------------------------------------------------
 
-    /// Consume commands, tick programs, until shutdown. Runs on the spawned
-    /// supervisor thread.
-    pub fn run(self: &Arc<Self>) {
+    /// Consume commands, tick programs, until shutdown or (for `ak dev`)
+    /// until every program is terminal. Runs on the supervisor thread.
+    ///
+    /// The loop shape is shared; the host policy decides the periodic rescan
+    /// (`registry`), the tick cadence (`poll_interval`) and the return
+    /// condition (`lifetime`, add-dev-webui D3). The daemon ignores the
+    /// returned outcome and keeps its perpetual loop.
+    pub fn run(self: &Arc<Self>) -> RunOutcome {
+        let policy = self.host.policy();
         info!(
             "supervisor loop started (interval {:.1}s)",
             self.interval.as_secs_f64()
         );
-        while !self.state.lock().unwrap().shutdown.load(Ordering::SeqCst) {
+        let outcome = loop {
             while let Some(cmd) = self.pop_command() {
                 self.execute(cmd);
             }
             if self.state.lock().unwrap().shutdown.load(Ordering::SeqCst) {
-                break;
+                break RunOutcome::Shutdown;
             }
             // Periodic detection: disk edits become pending without any
             // manual `reload`. The mtime+size fast path keeps this cheap.
-            if let Err(e) = self.detect(false) {
+            // A dev instance has no registry to scan.
+            if policy.registry == RegistryWatch::Scan
+                && let Err(e) = self.detect(false)
+            {
                 warn!("periodic detection skipped: {e:#}");
             }
             {
@@ -3894,6 +4233,31 @@ impl Supervisor {
             // running (or became permanently unavailable) unblocks (or
             // fatalizes) waiting programs.
             self.start_eligible();
+            // `ak dev` lifetime: any fatal ends the run (the rest are stopped
+            // below); every program `exited`/`fatal` ends it naturally. A
+            // console `stop` (`Stopped`) is deliberately not terminal.
+            if policy.lifetime == Lifetime::UntilAllTerminal {
+                let terminal =
+                    {
+                        let st = self.state.lock().unwrap();
+                        if st
+                            .programs
+                            .values()
+                            .any(|p| p.state() == ProgramState::Fatal)
+                        {
+                            Some(RunOutcome::Fatal)
+                        } else if st.programs.values().all(|p| {
+                            matches!(p.state(), ProgramState::Exited | ProgramState::Fatal)
+                        }) {
+                            Some(RunOutcome::AllTerminal)
+                        } else {
+                            None
+                        }
+                    };
+                if let Some(verdict) = terminal {
+                    break verdict;
+                }
+            }
             // Sleep in slices so commands and shutdown wake us promptly.
             let deadline = Instant::now() + self.interval;
             while Instant::now() < deadline {
@@ -3910,9 +4274,19 @@ impl Supervisor {
                     break;
                 }
             }
-        }
+        };
         info!("shutdown requested, stopping all programs...");
-        self.shutdown_all();
+        match outcome {
+            // Both terminal exits stop the rest in the host's order: the
+            // daemon keeps its priority-reverse `shutdown_all`; `ak dev`
+            // stops in reverse of the order the programs were started.
+            RunOutcome::Shutdown | RunOutcome::Fatal => match policy.stop_order {
+                StopOrder::PriorityReverse => self.shutdown_all(),
+                StopOrder::StartOrderReverse => self.stop_start_order_reverse(),
+            },
+            // Everything already reached a terminal state: nothing to stop.
+            RunOutcome::AllTerminal => {}
+        }
         // Last chance for leaves retired during shutdown; still non-blocking.
         #[cfg(target_os = "linux")]
         crate::sandbox::reap_retired();
@@ -3929,7 +4303,68 @@ impl Supervisor {
             warn!("log compression backlog did not drain before exit; archives may remain as .tmp");
         }
         info!("all programs stopped, appkeeper exits");
+        outcome
     }
+
+    /// Stop this session's programs in reverse spawn order (`ak dev`,
+    /// add-dev-webui D3). Terminal programs and console-stopped ones are
+    /// skipped; a program in backoff has its pending restart cancelled by
+    /// `stop`. A live program missing from `start_order` (cannot normally
+    /// happen) is still stopped so no child outlives the run.
+    fn stop_start_order_reverse(&self) {
+        let mut st = self.state.lock().unwrap();
+        let order: Vec<String> = st.start_order.iter().rev().cloned().collect();
+        for name in &order {
+            if let Some(p) = st.programs.get_mut(name)
+                && !matches!(
+                    p.state(),
+                    ProgramState::Stopped | ProgramState::Exited | ProgramState::Fatal
+                )
+            {
+                p.stop();
+            }
+        }
+        let known: HashSet<String> = st.start_order.iter().cloned().collect();
+        for (name, p) in st.programs.iter_mut() {
+            if !known.contains(name)
+                && !matches!(
+                    p.state(),
+                    ProgramState::Stopped | ProgramState::Exited | ProgramState::Fatal
+                )
+            {
+                p.stop();
+            }
+        }
+    }
+}
+
+// -- shared health checker (add-dev-webui D3) --------------------------------
+
+/// Spawn the health-checker thread shared by both hosts: it probes the tasks
+/// published in `sup.health_tasks` and feeds each result back through
+/// `record_health`, enqueueing `Command::HealthRestart` when a
+/// `restart_on_unhealthy` trip is requested. The daemon entry point and (later)
+/// `ak dev` call this same helper, so the restart path cannot drift.
+pub fn spawn_health_checker(sup: Arc<Supervisor>) -> Result<()> {
+    let tasks = sup.health_tasks.clone();
+    std::thread::Builder::new()
+        .name("health-checker".into())
+        .spawn(move || {
+            health::checker_loop(tasks, move |name, ok| {
+                let restart = {
+                    let mut st = sup.state.lock().unwrap();
+                    st.programs
+                        .get_mut(&name)
+                        .map(|p| p.record_health(ok, std::time::Instant::now()))
+                        .unwrap_or(false)
+                };
+                if restart {
+                    sup.enqueue(Command::HealthRestart { name });
+                }
+            });
+        })
+        .context("failed to spawn health checker")?;
+    Ok(())
 }
 
 // -- Web console lifecycle (config-driven-webui) ----------------------------
@@ -7262,7 +7697,9 @@ mod tests {
         let sup2 = Arc::clone(&sup);
         let handle = std::thread::Builder::new()
             .name("adhoc-supervisor".into())
-            .spawn(move || sup2.run())
+            .spawn(move || {
+                sup2.run();
+            })
             .unwrap();
         (sup, dir, handle)
     }
@@ -9512,5 +9949,496 @@ mod tests {
             declaration_order(&app.programs),
             vec!["a", "solo", "b", "c"]
         );
+    }
+
+    // -- add-dev-webui engine (host profiles) -------------------------------
+
+    /// A dev config pinned into the temp root so "nothing was created" is
+    /// observable (the built-in defaults point outside the test tree).
+    fn dev_config_in(dir: &Path) -> DaemonConfig {
+        let mut config = DaemonConfig::default();
+        config.daemon.log_dir = dir.join("logs");
+        config.daemon.state_dir = Some(dir.join("state"));
+        config
+    }
+
+    /// Build a `Host::Dev` supervisor from an in-memory declaration and
+    /// bootstrap it. Returns `(supervisor, temp root, declaration path)`.
+    fn dev_sup(tag: &str, text: &str) -> (Arc<Supervisor>, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ak-test-dev-{}-{tag}", unique_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let decl = dir.join(config::DECLARATION_FILE);
+        std::fs::write(&decl, text).unwrap();
+        let config = dev_config_in(&dir);
+        let sup = Supervisor::new_for(Host::Dev, config, &dir).unwrap();
+        let vars = config::declaration_builtin_vars(&dir);
+        let caller_path = std::env::var_os("PATH");
+        let parsed = config::resolve_declaration_for_run(
+            text,
+            &dir,
+            "demo",
+            caller_path.as_deref(),
+            &vars,
+            None,
+        )
+        .unwrap();
+        let mut app = parsed.app;
+        // `resolve_declaration_for_run` uses a synthetic path; the dev entry
+        // point passes the real declaration file as the app path.
+        app.path = decl.clone();
+        sup.bootstrap_resolved(app).unwrap();
+        (sup, dir, decl)
+    }
+
+    fn finish_dev(sup: &Supervisor, dir: &Path) {
+        sup.stop_start_order_reverse();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 1.1: the policy table is a pure function of the host; every axis has
+    /// its documented value on both sides.
+    #[test]
+    fn host_policy_axis_table() {
+        let daemon = Host::Daemon.policy();
+        assert_eq!(daemon.pull_up, PullUp::HonorRestartPolicy);
+        assert_eq!(daemon.deps_ready, DepsReady::Running);
+        assert_eq!(daemon.persistence, Persistence::Disk);
+        assert_eq!(daemon.registry, RegistryWatch::Scan);
+        assert_eq!(daemon.lifetime, Lifetime::Perpetual);
+        assert_eq!(daemon.stop_order, StopOrder::PriorityReverse);
+        assert_eq!(daemon.poll_interval, PollInterval::Configured);
+        assert_eq!(daemon.program_storage, ProgramStorage::Disk);
+
+        let dev = Host::Dev.policy();
+        assert_eq!(dev.pull_up, PullUp::Always);
+        assert_eq!(dev.deps_ready, DepsReady::RunningAndHealthy);
+        assert_eq!(dev.persistence, Persistence::Memory);
+        assert_eq!(dev.registry, RegistryWatch::None);
+        assert_eq!(dev.lifetime, Lifetime::UntilAllTerminal);
+        assert_eq!(dev.stop_order, StopOrder::StartOrderReverse);
+        assert_eq!(dev.poll_interval, PollInterval::Fixed(DEV_POLL_INTERVAL));
+        assert_eq!(dev.program_storage, ProgramStorage::None);
+
+        assert_eq!(Host::Daemon.console_mode(), "daemon");
+        assert_eq!(Host::Dev.console_mode(), "dev");
+    }
+
+    /// 2.1: a memory-only host creates neither `log_dir` nor `state_dir`,
+    /// before or after stop/start, and `new` still means `Host::Daemon`.
+    #[cfg(unix)]
+    #[test]
+    fn dev_constructor_creates_no_dirs_and_keeps_flags_in_memory() {
+        let dir = std::env::temp_dir().join(format!("ak-test-dev-zero-{}", unique_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dev_config_in(&dir);
+        let sup = Supervisor::new_for(Host::Dev, config, &dir).unwrap();
+        assert!(!dir.join("logs").exists(), "log_dir must not be created");
+        assert!(!dir.join("state").exists(), "state_dir must not be created");
+        assert!(
+            sup.state.lock().unwrap().state_dir.as_os_str().is_empty(),
+            "memory host keeps an empty state_dir"
+        );
+
+        let text = "[program.p]\ncommand='sleep 30'\nrestart='no'\nstartsecs=0.0\n";
+        let vars = config::declaration_builtin_vars(&dir);
+        let parsed = config::resolve_declaration_for_run(
+            text,
+            &dir,
+            "demo",
+            std::env::var_os("PATH").as_deref(),
+            &vars,
+            None,
+        )
+        .unwrap();
+        sup.bootstrap_resolved(parsed.app).unwrap();
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["p"]);
+
+        sup.cmd_stop("p").unwrap();
+        {
+            let st = sup.state.lock().unwrap();
+            assert!(st.user_stopped.contains("p"), "in-memory stop flag");
+            assert!(!dir.join("state").join("state.json").exists());
+        }
+        assert!(!dir.join("logs").exists() && !dir.join("state").exists());
+
+        sup.cmd_start("p").unwrap();
+        {
+            let st = sup.state.lock().unwrap();
+            assert!(!st.user_stopped.contains("p"), "in-memory flag cleared");
+        }
+        assert!(!dir.join("logs").exists() && !dir.join("state").exists());
+
+        sup.stop_start_order_reverse();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Supervisor::new` is exactly the daemon host (signature/behavior
+    /// unchanged for existing callers).
+    #[test]
+    fn new_is_the_daemon_host() {
+        let (sup, _file) = setup("demo", "[program.p]\ncommand='true'\n");
+        assert_eq!(sup.host(), Host::Daemon);
+    }
+
+    /// 2.2: `bootstrap_resolved` inserts the app record (declaration path),
+    /// picks the spawn shape per host, starts in priority/dependency order,
+    /// and touches neither `app_dir` nor pending/file stamps.
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_resolved_orders_and_never_scans_app_dir() {
+        let text = "[app]\nname='demo'\npriority = 0\n\n\
+                    [program.c]\ncommand='sleep 30'\ndepends_on=['b']\nstartsecs=0.0\n\n\
+                    [program.b]\ncommand='sleep 30'\ndepends_on=['a']\nstartsecs=0.0\n\n\
+                    [program.a]\ncommand='sleep 30'\nstartsecs=0.0\n";
+        let (sup, dir, decl) = dev_sup("boot", text);
+        // `a` has no dependencies, so it is the only one that can start on
+        // the first pass; `b`/`c` wait.
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["a"]);
+        assert_eq!(
+            sup.state.lock().unwrap().programs["b"].state(),
+            ProgramState::Stopped
+        );
+
+        // Tick `a` to running like the supervision loop would, then the next
+        // `start_eligible` releases `b`, and so on.
+        wait_state(&sup, "a", ProgramState::Running);
+        sup.start_eligible();
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["a", "b"]);
+        wait_state(&sup, "b", ProgramState::Running);
+        sup.start_eligible();
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["a", "b", "c"]);
+
+        {
+            let st = sup.state.lock().unwrap();
+            assert_eq!(st.apps.len(), 1, "one in-memory app record");
+            assert_eq!(st.apps[0].name, "demo");
+            assert_eq!(st.apps[0].path, decl, "record path is the declaration");
+            assert!(st.pending.is_empty(), "dev produces no pending");
+            assert!(st.file_stamps.is_empty(), "no disk scan stamps");
+            assert!(
+                st.programs["a"].spawn_mode() == crate::program::SpawnMode::DevPrefixed,
+                "multi-program dev run forwards prefixed lines"
+            );
+        }
+        // The daemon-style app_dir was never created or read.
+        assert!(!dir.join("app.d").exists());
+        finish_dev(&sup, &dir);
+    }
+
+    /// 2.2: a single-program dev declaration inherits the terminal stdio.
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_resolved_single_program_is_dev_direct() {
+        let text = "[program.solo]\ncommand='sleep 30'\nstartsecs=0.0\n";
+        let (sup, dir, _decl) = dev_sup("direct", text);
+        {
+            let st = sup.state.lock().unwrap();
+            assert_eq!(
+                st.programs["solo"].spawn_mode(),
+                crate::program::SpawnMode::DevDirect
+            );
+        }
+        finish_dev(&sup, &dir);
+    }
+
+    /// 3.1: dev starts `restart = "no"` programs once, and a dependency with
+    /// a health check gates its dependents until health is confirmed.
+    #[cfg(unix)]
+    #[test]
+    fn dev_pull_up_always_and_health_gated_dependencies() {
+        let text = "[program.web]\ncommand='sleep 30'\nrestart='no'\nstartsecs=0.0\n\
+                    health_check='true'\n\n\
+                    [program.worker]\ncommand='sleep 30'\ndepends_on=['web']\nstartsecs=0.0\n";
+        let (sup, dir, _decl) = dev_sup("deps", text);
+        // `restart = "no"` did not stop the first start.
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["web"]);
+        wait_state(&sup, "web", ProgramState::Running);
+        // Running but unconfirmed: the dev gate still holds `worker` back.
+        sup.start_eligible();
+        assert_eq!(
+            sup.state.lock().unwrap().programs["worker"].state(),
+            ProgramState::Stopped,
+            "health-unconfirmed dependency must not release the dependent"
+        );
+        // First successful probe releases it.
+        {
+            let mut st = sup.state.lock().unwrap();
+            assert!(!st.programs["web"].health_confirmed());
+            st.programs
+                .get_mut("web")
+                .unwrap()
+                .record_health(true, Instant::now());
+        }
+        sup.start_eligible();
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["web", "worker"]);
+        finish_dev(&sup, &dir);
+    }
+
+    /// 3.1: the daemon keeps its original gates (no deprecated pull-up, only
+    /// `running` dependencies) — the existing behavior, exercised through the
+    /// same policy branch.
+    #[test]
+    fn daemon_gates_remain_unchanged() {
+        let (sup, _file) = setup(
+            "demo",
+            "[app]\nautostart = false\n[program.p]\ncommand='sleep 30'\nrestart='no'\n",
+        );
+        sup.start_eligible();
+        assert_eq!(
+            sup.state.lock().unwrap().programs["p"].state(),
+            ProgramState::Stopped,
+            "restart=no is never pulled up by the daemon"
+        );
+        assert!(sup.state.lock().unwrap().start_order.is_empty());
+    }
+
+    /// 3.2: a dev run ends naturally when every program is terminal.
+    #[cfg(unix)]
+    #[test]
+    fn dev_run_returns_all_terminal() {
+        let (sup, dir, _decl) = dev_sup("natural", "[program.p]\ncommand='true'\nstartsecs=0.0\n");
+        let handle = {
+            let sup = sup.clone();
+            std::thread::spawn(move || sup.run())
+        };
+        assert_eq!(handle.join().unwrap(), RunOutcome::AllTerminal);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 3.2: any fatal ends the dev run with `Fatal`.
+    #[cfg(unix)]
+    #[test]
+    fn dev_run_returns_fatal_and_stops_the_rest() {
+        let dir = std::env::temp_dir().join(format!("ak-test-dev-fatal-{}", unique_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // An existing file without the execute bit: resolution succeeds,
+        // spawn fails, and `startretries = 0` makes it immediately fatal.
+        let bad = dir.join("bad");
+        std::fs::write(&bad, "").unwrap();
+        let mut perms = std::fs::metadata(&bad).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o644);
+        }
+        std::fs::set_permissions(&bad, perms).unwrap();
+        let text = format!(
+            "[program.bad]\ncommand={bad:?}\nstartretries=0\nstartsecs=0.0\n\n\
+             [program.sleeper]\ncommand='sleep 30'\nstartsecs=0.0\n"
+        );
+        let decl = dir.join(config::DECLARATION_FILE);
+        std::fs::write(&decl, &text).unwrap();
+        let config = dev_config_in(&dir);
+        let sup = Supervisor::new_for(Host::Dev, config, &dir).unwrap();
+        let parsed = config::resolve_declaration_for_run(
+            &text,
+            &dir,
+            "demo",
+            std::env::var_os("PATH").as_deref(),
+            &config::declaration_builtin_vars(&dir),
+            None,
+        )
+        .unwrap();
+        sup.bootstrap_resolved(parsed.app).unwrap();
+        let handle = {
+            let sup = sup.clone();
+            std::thread::spawn(move || sup.run())
+        };
+        assert_eq!(handle.join().unwrap(), RunOutcome::Fatal);
+        let st = sup.state.lock().unwrap();
+        assert!(
+            !matches!(st.programs["sleeper"].state(), ProgramState::Running),
+            "the remaining program is stopped on the fatal exit"
+        );
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 3.2: a signal (modelled as `request_shutdown`) yields `Shutdown`.
+    #[cfg(unix)]
+    #[test]
+    fn dev_run_returns_shutdown_on_request() {
+        let (sup, dir, _decl) = dev_sup(
+            "shutdown",
+            "[program.p]\ncommand='sleep 30'\nstartsecs=0.0\n",
+        );
+        let handle = {
+            let sup = sup.clone();
+            std::thread::spawn(move || sup.run())
+        };
+        wait_state(&sup, "p", ProgramState::Running);
+        sup.request_shutdown();
+        assert_eq!(handle.join().unwrap(), RunOutcome::Shutdown);
+        assert!(matches!(
+            sup.state.lock().unwrap().programs["p"].state(),
+            ProgramState::Stopped
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 3.2: `ak dev` stops programs in reverse of their start order. Each
+    /// program traps SIGTERM and appends its name, so the marker file
+    /// observes the real stop sequence.
+    #[cfg(unix)]
+    #[test]
+    fn dev_stop_order_is_reverse_of_start_order() {
+        let dir = std::env::temp_dir().join(format!("ak-test-dev-order-{}", unique_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let mut text = String::new();
+        for name in ["first", "second", "third"] {
+            text.push_str(&format!(
+                "[program.{name}]\ncommand='sh'\n\
+                 args=['-c', \"trap 'echo {name} >> {}; exit 0' TERM; sleep 30\"]\n\
+                 startsecs=0.2\n\n",
+                marker.display()
+            ));
+        }
+        let decl = dir.join(config::DECLARATION_FILE);
+        std::fs::write(&decl, &text).unwrap();
+        let config = dev_config_in(&dir);
+        let sup = Supervisor::new_for(Host::Dev, config, &dir).unwrap();
+        let parsed = config::resolve_declaration_for_run(
+            &text,
+            &dir,
+            "demo",
+            std::env::var_os("PATH").as_deref(),
+            &config::declaration_builtin_vars(&dir),
+            None,
+        )
+        .unwrap();
+        sup.bootstrap_resolved(parsed.app).unwrap();
+        for name in ["first", "second", "third"] {
+            wait_state(&sup, name, ProgramState::Running);
+        }
+        assert_eq!(
+            sup.state.lock().unwrap().start_order,
+            vec!["first", "second", "third"]
+        );
+        sup.stop_start_order_reverse();
+        let observed = std::fs::read_to_string(&marker).unwrap_or_default();
+        let lines: Vec<&str> = observed.lines().map(str::trim).collect();
+        assert_eq!(
+            lines,
+            ["third", "second", "first"],
+            "dev stops in reverse start order: {observed:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 1.2: re-spawning a recorded program does not duplicate its entry.
+    #[cfg(unix)]
+    #[test]
+    fn start_order_is_deduplicated_across_restarts() {
+        let (sup, dir, _decl) =
+            dev_sup("dedupe", "[program.p]\ncommand='sleep 30'\nstartsecs=0.0\n");
+        assert_eq!(sup.state.lock().unwrap().start_order, vec!["p"]);
+        sup.cmd_stop("p").unwrap();
+        sup.cmd_start("p").unwrap();
+        assert_eq!(
+            sup.state.lock().unwrap().start_order,
+            vec!["p"],
+            "a restart keeps one entry at its original position"
+        );
+        finish_dev(&sup, &dir);
+    }
+
+    /// 4.1: the dev action context reports the dev process as host and no
+    /// control-plane paths; stopped programs yield an empty `${program.pid}`.
+    #[cfg(unix)]
+    #[test]
+    fn dev_action_context_reports_honestly() {
+        let text = "[app]\nname='demo'\n\n\
+                    [program.api]\ncommand='sleep 30'\nstartsecs=0.0\n";
+        let (sup, dir, decl) = dev_sup("action-ctx", text);
+        wait_state(&sup, "api", ProgramState::Running);
+        let ctx = sup.action_context();
+        assert_eq!(ctx.daemon_pid, std::process::id());
+        assert!(ctx.daemon_socket.is_empty());
+        assert!(ctx.daemon_log_dir.as_os_str().is_empty());
+        assert!(ctx.daemon_app_dir.as_os_str().is_empty());
+        assert_eq!(ctx.apps.get("demo"), Some(&decl));
+        let pid = ctx.programs["api"].pid.expect("running program has a pid");
+        assert_eq!(
+            ctx.substitute("${daemon.pid}|${daemon.socket}|${program.api.pid}"),
+            format!("{}||{pid}", std::process::id())
+        );
+
+        sup.cmd_stop("api").unwrap();
+        let ctx = sup.action_context();
+        assert!(ctx.programs["api"].pid.is_none());
+        assert_eq!(ctx.substitute("${program.api.pid}"), "");
+        finish_dev(&sup, &dir);
+    }
+
+    /// 4.1: the daemon remains the owner of its configured paths.
+    #[test]
+    fn daemon_action_context_keeps_configured_paths() {
+        let (sup, _app_file) = setup(
+            "demo",
+            "[app]\nautostart = false\n[program.p]\ncommand='sleep 30'\n",
+        );
+        let ctx = sup.action_context();
+        let st = sup.state.lock().unwrap();
+        assert_eq!(ctx.daemon_socket, st.config.daemon.socket.to_string_lossy());
+        assert_eq!(ctx.daemon_pid, std::process::id());
+        assert_eq!(
+            ctx.daemon_log_dir,
+            config::resolve_path(&st.config.daemon.log_dir, &st.config_dir)
+        );
+        assert_eq!(
+            ctx.daemon_app_dir,
+            config::resolve_path(&st.config.daemon.app_dir, &st.config_dir)
+        );
+        assert_eq!(ctx.apps.get("demo"), Some(&st.apps[0].path));
+        drop(st);
+    }
+
+    fn json_keys(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        value.as_object().expect("object").keys().cloned().collect()
+    }
+
+    /// 4.2: the dev projection has the same field shape as the daemon's and
+    /// reports only true dev values: in-process socket, declaration source,
+    /// memory app count, no manager, empty pending/metrics, declaration
+    /// config paths.
+    #[cfg(unix)]
+    #[test]
+    fn dev_projection_shape_and_values() {
+        let (sup, dir, decl) = dev_sup(
+            "projection",
+            "[app]\nname='demo'\n\n[program.api]\ncommand='sleep 30'\nstartsecs=0.0\n",
+        );
+        let doc = crate::server::status_doc(&sup);
+        assert_eq!(doc.daemon.socket, "dev (in-process)");
+        assert_eq!(doc.daemon.apps, 1, "in-memory app count");
+        assert_eq!(doc.daemon.config_source, decl.display().to_string());
+        assert_eq!(doc.daemon.managed_by, None);
+        assert!(doc.pending.is_empty());
+        assert_eq!(doc.programs.len(), 1);
+        let program = &doc.programs[0];
+        assert_eq!(program.config_path.as_deref(), Some(decl.to_str().unwrap()));
+        assert!(program.cpu_percent.is_none());
+        assert!(program.mem_bytes.is_none());
+        assert_eq!(program.log_rate, crate::metrics::LogRates::default());
+
+        // Shape: identical field sets on both hosts (same serde types).
+        let (daemon_sup, _file) = setup(
+            "demo",
+            "[app]\nautostart = false\n[program.p]\ncommand='sleep 30'\n",
+        );
+        let daemon_doc = crate::server::status_doc(&daemon_sup);
+        let dev_json = serde_json::to_value(&doc).unwrap();
+        let daemon_json = serde_json::to_value(&daemon_doc).unwrap();
+        assert_eq!(json_keys(&dev_json), json_keys(&daemon_json));
+        assert_eq!(
+            json_keys(&dev_json["programs"][0]),
+            json_keys(&daemon_json["programs"][0])
+        );
+        finish_dev(&sup, &dir);
     }
 }

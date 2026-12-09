@@ -151,6 +151,14 @@ export interface StatusDoc {
   pending: PendingDoc
 }
 
+/**
+ * Which host serves this console (`GET /api/mode`, add-dev-webui): `dev` is
+ * the in-process `ak dev` host (no registry, no log capture), `daemon` the
+ * normal supervisor. A probe failure or an unknown value MUST be treated as
+ * `daemon` — the conservative default that hides nothing.
+ */
+export type ConsoleMode = 'dev' | 'daemon'
+
 /** Log stream direction (matches the server's stream byte). */
 export type StreamId = 0 | 1
 

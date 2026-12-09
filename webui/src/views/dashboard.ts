@@ -82,7 +82,18 @@ export class AkDashboard extends LitElement {
   }
 
   private get consoleState() {
-    return this.console?.snapshot ?? { doc: null, transport: 'connecting' as const }
+    return (
+      this.console?.snapshot ?? {
+        doc: null,
+        transport: 'connecting' as const,
+        mode: 'daemon' as const,
+      }
+    )
+  }
+
+  /** `ak dev` host: pending/apply entries do not exist (add-dev-webui 7.2). */
+  private get devMode(): boolean {
+    return this.consoleState.mode === 'dev'
   }
 
   /**
@@ -171,7 +182,7 @@ export class AkDashboard extends LitElement {
           </div>`
         : html`<ak-program-table
             .groups=${groups}
-            .pending=${this.pendingOf()}
+            .pending=${this.devMode ? [] : this.pendingOf()}
             .store=${this.store}
             caption=${`${total} 个程序`}
             @program-select=${this.onSelect}
