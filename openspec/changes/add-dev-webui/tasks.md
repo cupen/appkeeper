@@ -50,7 +50,7 @@
 
 - [x] 8.1 守护回归：与 0.1 基线逐项对比 `cargo test --workspace`、`cargo run -p xtask -- e2e`；重点复查 `/v1` 投影、命令语义（start/stop/restart/apply/remove/adhoc）、reload 与 webui 生命周期、日志轮转契约。
 - [x] 8.2 dev 控制台 e2e：`ak dev --no-open` 启动短生命周期程序 → 解析 stderr URL → 换票 → `/api/overview` → `/ws` 首帧 → `stop`/`start`（断言状态与新 pid）→ 执行声明动作（断言 `ActionResult` 字段）→ remove/apply 403、logs 404 → 结束后无残留文件。验证：`cargo run -p xtask -- e2e`。
-- [ ] 8.3 全量：`cargo test --workspace`、`pnpm exec tsc --noEmit && pnpm test && pnpm build` 后 `cargo build --release`；`openspec validate add-dev-webui` 通过（仅长需求块 warning 可接受）；Windows cfg 路径（`cmd /C`、浏览器 `start`、命名管道无关）无警告。
+- [x] 8.3 全量：`cargo test --workspace`、`pnpm exec tsc --noEmit && pnpm test && pnpm build` 后 `cargo build --release`；`openspec validate add-dev-webui` 通过（仅长需求块 warning 可接受）；Windows cfg 路径（`cmd /C`、浏览器 `start`、命名管道无关）无警告。
 
 ## 9. 文档
 
