@@ -22,10 +22,11 @@ SHALL 以退出码 2 报错并列出查找过的路径，不启动任何进程�
 词法拆分为 argv（不经过 shell），首 token 为裸命令名时按提交方环境解析为绝对
 路径；`command` 与显式 `args` 互斥的既有校验不变。
 
-`ak dev` SHALL 只接受 `-f/--file` 与 `-e/--env` 两类专有旗标（全局 `-c` 除外）。
-注册与内容微调旗标（`--name`、`--desc`、`--force`、`--json`、`--restart`、
-`--priority` 等）SHALL 以未知参数用法错误拒绝（退出码 2）。`depends_on` SHALL 只
-允许引用本次声明内的程序，引用声明外程序时 SHALL 以校验错误拒绝。
+`ak dev` SHALL 只接受 `-f/--file`、`-e/--env` 与 `-v/--verbose`（可重复）三类专有
+旗标（全局 `-c` 除外）。注册与内容微调旗标（`--name`、`--desc`、`--force`、
+`--json`、`--restart`、`--priority` 等）SHALL 以未知参数用法错误拒绝（退出码 2）。
+`depends_on` SHALL 只允许引用本次声明内的程序，引用声明外程序时 SHALL 以校验错误
+拒绝。
 
 应用名不参与前台运行（无注册）：`[app]` 仅作为程序字段的默认值层，其 `name` /
 `desc` SHALL 不影响运行；`name` MUST NOT 与目录名或文件名比对（那是注册记录的
@@ -68,6 +69,80 @@ SHALL 以退出码 2 报错并列出查找过的路径，不启动任何进程�
 - **WHEN** 声明的某程序 `depends_on = ["other"]`，而本次声明中没有名为 `other`
   的程序
 - **THEN** 以退出码 2 报校验错误并指明未知依赖，不启动任何进程
+
+### Requirement: dev 声明内置变量
+
+`ak dev` SHALL 在解析声明前替换三个内置变量：`CURDIR`（声明文件所在目录的绝对路径）、`PWD`（运行 `ak dev` 时的进程工作目录的绝对路径）、`USER`（调用者用户名：unix 取 `USER` 或 `LOGNAME`，Windows 取 `USERNAME`）。内置值充当默认值，`-e/--env` 显式传入的同名值 SHALL 覆盖内置值；运行环境取不到 `PWD` / `USER` 时该名字 SHALL 不注入，按未知变量原样保留。这三个名字不受「未传值且无默认值的 `${NAME}` 原样保留」规则约束。
+
+#### Scenario: 内置变量替换声明占位符
+
+- **WHEN** 声明位于 `/opt/shop/dev.toml`，同目录存在可执行文件 `debug/sebas`，声明
+  写 `command = "${CURDIR}/debug/sebas"` 与 `work_dir = "${PWD}"`，在 `/tmp` 执行
+  `ak dev -f /opt/shop/dev.toml`
+- **THEN** 程序以 `/opt/shop/debug/sebas` 启动且工作目录为 `/tmp`（`CURDIR` 取声明
+  文件所在目录，`PWD` 取运行 `ak dev` 时的进程工作目录）
+
+#### Scenario: -e 覆盖内置变量
+
+- **WHEN** 声明写 `command = "${CURDIR}/bin/web"`，执行 `ak dev -e CURDIR=/srv/other`
+- **THEN** 程序以 `/srv/other/bin/web` 启动（显式传值优先于内置值）
+
+#### Scenario: USER 取调用者
+
+- **WHEN** 声明写 `[program.web.env] OWNER = "${USER}"`，当前用户为 `alice`，执行
+  `ak dev`
+- **THEN** 子进程环境 `OWNER=alice`（调用者用户名，不取程序 `user` 字段的运行身份）
+
+### Requirement: dev 启动失败诊断
+
+`ak dev` SHALL 在程序启动失败时默认打印具体原因，不依赖任何旗标：spawn 失败
+（工作目录不存在、exec 失败、身份切换失败等）SHALL 在失败转移行附带错误文本；
+子进程在 `startsecs` 内退出时 SHALL 附带 exit code 或 signal；进入 fatal 时 SHALL
+附带最后一次失败原因。子进程自身 stdout/stderr 的转发规则不变。
+
+#### Scenario: spawn 失败给出错误文本
+
+- **WHEN** 声明写 `work_dir = "/nonexistent/dir"` 且 `startretries = 1`，执行
+  `ak dev`
+- **THEN** 输出含 `[<程序名>] restarting (spawn error:` 与带同一原因的 fatal 行，
+  不出现子进程输出，退出码为 1
+
+#### Scenario: startsecs 内退出给出 exit code
+
+- **WHEN** 声明写 `command = "sh"`、`args = ["-c", "exit 3"]`、`startsecs = 0.5`，
+  执行 `ak dev`
+- **THEN** 失败转移行含 `exit code 3`，进入 fatal 后退出码为 1
+
+### Requirement: dev verbose 日志
+
+`ak dev` SHALL 接受可重复的 `-v/--verbose`：未给时保持现有输出、不初始化内部
+日志；`-v` SHALL 启用 info 级生命周期日志（启动 PID、重试、退出原因）；`-vv` 及
+以上 SHALL 启用 debug 级（含解析后的 command / args / work_dir）。设置了
+`RUST_LOG` 时 SHALL 启用日志并以其过滤串为准。`-v` MUST NOT 写入进程环境（避免
+子进程继承日志设置），`ak dev` MUST NOT 写任何日志文件。
+
+#### Scenario: -v 打开生命周期日志
+
+- **WHEN** 执行 `ak dev -v`，声明含一个正常启动的程序
+- **THEN** stderr 含内部生命周期日志（如 `program[<名>] starting (pid`），程序
+  输出与退出码与未加 `-v` 时一致
+
+#### Scenario: -vv 打印 spawn 计划
+
+- **WHEN** 执行 `ak dev -vv`
+- **THEN** stderr 含 debug 级 spawn 计划（command / args / work_dir），便于核对
+  解析结果
+
+#### Scenario: RUST_LOG 无需 -v 也生效
+
+- **WHEN** 设置 `RUST_LOG=debug` 且执行不带 `-v` 的 `ak dev`
+- **THEN** 内部日志按 `RUST_LOG` 输出，且 `RUST_LOG` 指定的过滤串优先于 `-v`
+
+#### Scenario: verbose 不落盘、不污染子进程环境
+
+- **WHEN** 执行 `ak dev -v`
+- **THEN** 声明目录与 `app_dir` / `state_dir` / `log_dir` 无新增文件，子进程环境
+  不含由 `-v` 注入的 `RUST_LOG`
 
 ### Requirement: 无守护运行边界
 

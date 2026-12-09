@@ -470,7 +470,8 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 - `dir` 缺省为 `.`；`compose up` SHALL 只在 `dir` 下寻找 `appkeeper.toml`，MUST NOT 向上级目录递归查找；找不到时 SHALL 以非零码报错并列出查找过的路径。`-f/--file <路径>` SHALL 显式指定声明文件，此时文件名不受限。
 - 应用名 SHALL 按以下优先级确定：`--name` 显式给出时以其为准；否则取声明的 `[app] name`；两者皆无时取声明文件所在目录的目录名（stem）。应用名 SHALL 满足既有命名规则，保留字 `all` MUST 拒绝。声明了 `[app] name` 即固定身份：`--name` 只能与之一致，不一致 SHALL 在预览阶段以校验错误拒绝、零副作用（MUST NOT 停止或改写任何既有程序与注册记录）。未声明 `name` 的声明保持「名字属于调用现场」：同一份声明可以用不同 `--name` 部署多份。声明的 `desc`（`[app] desc` 与各 `[program.*] desc`）随声明原样进入注册记录。
 - `compose up` SHALL 仅接受 `-f/--file`、`--name`、`--force`、`--json` 与 `-e/--env NAME=VALUE`（可重复）五类旗标；内容微调旗标（`--restart`、`--priority` 等）与描述旗标 `--desc`（说明只能写在声明里，出现在 `up` 之前或之后均同）MUST 以用法错误拒绝，MUST NOT 静默忽略——声明文件是唯一内容事实源。`up` 为 `ak compose` 的保留子命令词，MUST NOT 被当作 path 参与形态分派。
-- `-e NAME=VALUE` SHALL 在解析前替换声明文本中的 `${NAME}` 占位符；`${NAME:-default}` 在未传值时才用默认值。未传值且无默认值的 `${NAME}`、以及 `${program.<名>.<字段>}` 等运行期动作变量 SHALL 原样保留（交给 shell / 运行期替换层），MUST NOT 因未知而报错。`$$` SHALL 表示字面 `$`（`$${NAME}` 原样抵达程序）。名字须为环境变量形态（字母或 `_` 开头，仅字母数字与 `_`），否则以校验类错误拒绝。替换仅作用于本次调用的渲染，MUST NOT 持久化变量值（落盘的是替换后的快照）。
+- 声明文本替换 SHALL 在解析前进行，取值来源为调用者显式传入的 `-e NAME=VALUE` 与三个声明内置变量：`CURDIR` 为声明文件所在目录的绝对路径；`PWD` 为运行 `ak` 时的进程工作目录的绝对路径；`USER` 为调用者用户名（unix 取 `USER` 或 `LOGNAME`，Windows 取 `USERNAME`）。内置值充当默认值，`-e` 显式传入的同名值 SHALL 覆盖内置值。替换作用于全部字段（`command`、`args`、`work_dir`、`env`、`desc` 等）。`${NAME:-default}` 在未传值时才用默认值。未传值且无默认值且非内置的 `${NAME}`、以及 `${program.<名>.<字段>}` 等运行期动作变量 SHALL 原样保留（交给 shell / 运行期替换层），MUST NOT 因未知而报错。`$$` SHALL 表示字面 `$`（`$${NAME}` 原样抵达程序）。名字须为环境变量形态（字母或 `_` 开头，仅字母数字与 `_`），否则以校验类错误拒绝。替换仅作用于本次调用的渲染，MUST NOT 持久化变量值（落盘的是替换后的快照）。
+- `${USER}` SHALL 表示发起命令的调用者：MUST NOT 取守护进程服务账号，也 MUST NOT 取程序 `user` 字段指定的运行身份；运行环境未提供用户名时该变量不注入，按未传值规则原样保留。内置值随渲染冻结进注册记录：`${PWD}` / `${USER}` 随调用现场变化，同一 app 从不同工作目录或用户再次 up SHALL 因快照不同判定为有差异；`${CURDIR}` 随声明文件位置。
 
 **渲染与落盘**：
 
@@ -529,6 +530,21 @@ NOT 适用本要求，而按「run ad-hoc 散装程序注册与命名」自动�
 
 - **WHEN** `appkeeper.toml` 中写有 `${PORT}`、`${MODE:-dev}` 与 `${HOME}`，执行 `ak compose up -e PORT=8080`
 - **THEN** 注册记录中 `${PORT}` 渲染为 `8080`、`${MODE:-dev}` 渲染为 `dev`，而 `${HOME}` 原样保留（交给程序的 shell）；变量值不落盘
+
+#### Scenario: 内置变量替换声明占位符
+
+- **WHEN** 声明文件位于 `/opt/shop/appkeeper.toml`，同目录存在可执行文件 `debug/sebas`，声明写 `command = "${CURDIR}/debug/sebas"`、`work_dir = "${PWD}"` 与 `[program.sebas.env] OWNER = "${USER}"`，在 `/tmp` 执行 `ak compose up`
+- **THEN** 注册记录中 `command` 的首 token 渲染为 `/opt/shop/debug/sebas`、`work_dir` 渲染为 `/tmp`、`OWNER` 渲染为调用者用户名；`${HOME}` 等其他未知变量仍原样保留
+
+#### Scenario: -e 覆盖内置变量
+
+- **WHEN** 声明写 `command = "${CURDIR}/bin/web"`，执行 `ak compose up -e CURDIR=/srv/other`
+- **THEN** 注册记录中该命令渲染为 `/srv/other/bin/web`（显式传值优先于内置值）
+
+#### Scenario: 内置变量可用 $$ 转义
+
+- **WHEN** 声明写 `command = "sh -c 'echo $${USER}'"`，执行 `ak compose up`
+- **THEN** 注册记录保留字面 `${USER}`，交给运行期 shell 展开（渲染期不替换）
 
 #### Scenario: 单行 command 与相对路径渲染
 
