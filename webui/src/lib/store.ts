@@ -15,6 +15,7 @@ import {
   ApiError,
   apiFetch,
   apiJson,
+  fetchMode,
   removeApp,
   removeProgram,
   type RemoveAppResult,
@@ -22,7 +23,7 @@ import {
 } from './api.js'
 import { bootstrap } from './bootstrap.js'
 import { loadRefreshMs, saveRefreshMs, type RefreshMs } from './prefs.js'
-import type { PendingDoc, ProgramInfo, StatusDoc, StreamId } from './types.js'
+import type { ConsoleMode, PendingDoc, ProgramInfo, StatusDoc, StreamId } from './types.js'
 import { WsClient, type WsState } from './ws-client.js'
 import type { ReactiveController, ReactiveControllerHost } from 'lit'
 
@@ -31,6 +32,8 @@ export type Transport = 'connecting' | 'live' | 'poll' | 'offline'
 export interface ConsoleSnapshot {
   doc: StatusDoc | null
   transport: Transport
+  /** Which host serves this console; `daemon` until `/api/mode` says otherwise. */
+  mode: ConsoleMode
 }
 
 /** `ok` / non-zero exit (`failed`) / killed by the timeout (`timeout`) /
@@ -81,6 +84,9 @@ function wsUrl(): string {
 export class ConsoleStore {
   private doc: StatusDoc | null = null
   private transport: Transport = 'connecting'
+  /** `daemon` until `/api/mode` proves otherwise (spec: 未知/失败按 daemon). */
+  private mode: ConsoleMode = 'daemon'
+  private modeProbed = false
   private listeners = new Set<() => void>()
   private client: WsClient | null = null
   private pollTimer: ReturnType<typeof setInterval> | null = null
@@ -105,6 +111,10 @@ export class ConsoleStore {
 
   start(): void {
     if (this.client) return
+    // Probe the host once per session, independently of the transport: the
+    // console must know whether it is the `ak dev` host before it can
+    // converge its entry points (add-dev-webui 7.1).
+    void this.probeMode()
     this.client = new WsClient(wsUrl(), {
       snapshot: (doc) => {
         this.removedApps.clear()
@@ -182,7 +192,24 @@ export class ConsoleStore {
   }
 
   getSnapshot(): ConsoleSnapshot {
-    return { doc: this.doc, transport: this.transport }
+    return { doc: this.doc, transport: this.transport, mode: this.mode }
+  }
+
+  /** The serving host; `daemon` until the `/api/mode` probe resolves. */
+  get consoleMode(): ConsoleMode {
+    return this.mode
+  }
+
+  /**
+   * One-shot host probe (`GET /api/mode`). Runs once per store; a failure or
+   * unknown value resolves to `daemon` inside {@link fetchMode}, so the UI
+   * can never hide an entry point because the probe hiccuped.
+   */
+  private async probeMode(): Promise<void> {
+    if (this.modeProbed) return
+    this.modeProbed = true
+    this.mode = await fetchMode()
+    this.emit()
   }
 
   get refreshInterval(): RefreshMs {

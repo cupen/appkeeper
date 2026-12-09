@@ -7,6 +7,7 @@
  */
 
 import { withSession } from './credentials.js'
+import type { ConsoleMode } from './types.js'
 
 /** An API answer that is not 2xx, carrying the server's own message. */
 export class ApiError extends Error {
@@ -44,6 +45,26 @@ export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<
     throw new ApiError(res.status, msg)
   }
   return body as T
+}
+
+/**
+ * Which host serves this console (`GET /api/mode`, add-dev-webui D6).
+ *
+ * The endpoint is credential-exempt (it sits beside `/api/health`), so this
+ * deliberately bypasses {@link apiFetch}: a probe must never raise the token
+ * gate. Any failure — non-2xx, network error, malformed or unknown `mode` —
+ * resolves to `daemon`, the conservative answer that keeps every entry point
+ * visible (spec: 探测失败或未知值按 daemon 处理).
+ */
+export async function fetchMode(): Promise<ConsoleMode> {
+  try {
+    const res = await fetch('/api/mode', { credentials: 'same-origin' })
+    if (!res.ok) return 'daemon'
+    const body = (await res.json().catch(() => null)) as { mode?: unknown } | null
+    return body?.mode === 'dev' ? 'dev' : 'daemon'
+  } catch {
+    return 'daemon'
+  }
 }
 
 /** POST helper for the JSON endpoints (`/api/apply`, program actions). */

@@ -29,7 +29,18 @@ export class AkOverviewBar extends LitElement {
   private console: ConsoleController | null = null
 
   private get consoleState() {
-    return this.console?.snapshot ?? { doc: null, transport: 'connecting' as const }
+    return (
+      this.console?.snapshot ?? {
+        doc: null,
+        transport: 'connecting' as const,
+        mode: 'daemon' as const,
+      }
+    )
+  }
+
+  /** `ak dev` host: no pending projection and no apply entry (7.2). */
+  private get devMode(): boolean {
+    return this.consoleState.mode === 'dev'
   }
 
   @state() private refreshMs: RefreshMs = loadRefreshMs()
@@ -379,7 +390,7 @@ export class AkOverviewBar extends LitElement {
         ? Math.min(100, (sys.mem_used_bytes / sys.mem_total_bytes) * 100)
         : null
     const pending = this.consoleState.doc?.pending
-    const pendingCount = this.pendingCount()
+    const pendingCount = this.devMode ? 0 : this.pendingCount()
     const flash = this.store.flash
     return html`
       ${flash

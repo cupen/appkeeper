@@ -1223,9 +1223,10 @@ fn single_program_keeps_tty_semantics() {
     );
 }
 
-/// `log` tables and custom actions are unsupported in this mode: each gets
-/// exactly one stderr note, actions never run and no log file is written
-/// (task 3.4).
+/// `log` tables are unsupported in this mode and custom actions run only
+/// through the dev console: the log table gets exactly one stderr note, the
+/// actions note says where they run (add-dev-webui), nothing runs unasked and
+/// no log file is written (task 3.4).
 #[test]
 fn ignored_log_and_action_features_are_announced_once() {
     if skip_if_root() {
@@ -1251,7 +1252,9 @@ fn ignored_log_and_action_features_are_announced_once() {
         "{stderr}"
     );
     assert_eq!(
-        stderr.matches("custom actions are not executed").count(),
+        stderr
+            .matches("custom actions run from the dev web console")
+            .count(),
         1,
         "{stderr}"
     );

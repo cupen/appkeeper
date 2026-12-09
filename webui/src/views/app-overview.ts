@@ -198,6 +198,15 @@ export class AkAppOverview extends LitElement {
     return this.console?.snapshot.doc?.programs.filter((p) => p.app === app) ?? []
   }
 
+  /**
+   * `ak dev` host: removal and pending/apply do not exist there (server also
+   * 403s them), so the entries are hidden rather than left to fail
+   * (add-dev-webui 7.2).
+   */
+  private get devMode(): boolean {
+    return this.console?.snapshot.mode === 'dev'
+  }
+
   /** The app's own description (the owning record's `desc`); null when none
       of the projection rows carry one. */
   private appDescription(programs: ProgramInfo[]): string | null {
@@ -340,7 +349,8 @@ export class AkAppOverview extends LitElement {
   render() {
     const programs = this.programsOf(this.app)
     const description = this.appDescription(programs)
-    const pendingSet = this.pendingSet()
+    const dev = this.devMode
+    const pendingSet = dev ? new Set<string>() : this.pendingSet()
     const fatal = programs.filter((p) => p.state === 'fatal')
     return html`
       <header class="page-head">
@@ -351,17 +361,19 @@ export class AkAppOverview extends LitElement {
           ${description ? html`<p class="page-desc">${description}</p>` : nothing}
           <p class="page-sub">${programs.length} 个程序</p>
         </div>
-        <div class="head-actions">
-          <button
-            class="btn btn-danger"
-            data-kind="remove"
-            ?disabled=${this.removing}
-            @click=${(e: Event) => this.onRemove(e.currentTarget as HTMLElement)}
-            title="移除整个应用（不会自动停止程序；运行中的程序会阻止移除）"
-          >
-            ${this.removing ? '移除中…' : '移除应用'}
-          </button>
-        </div>
+        ${dev
+          ? nothing
+          : html`<div class="head-actions">
+              <button
+                class="btn btn-danger"
+                data-kind="remove"
+                ?disabled=${this.removing}
+                @click=${(e: Event) => this.onRemove(e.currentTarget as HTMLElement)}
+                title="移除整个应用（不会自动停止程序；运行中的程序会阻止移除）"
+              >
+                ${this.removing ? '移除中…' : '移除应用'}
+              </button>
+            </div>`}
       </header>
       ${this.removeFeedback
         ? html`<div
@@ -379,7 +391,7 @@ export class AkAppOverview extends LitElement {
             ${fatal.length} 个程序处于故障：${fatal.map((p) => p.name).join(', ')}
           </div>`
         : nothing}
-      ${pendingSet.size > 0 || this.applyFeedback
+      ${!dev && (pendingSet.size > 0 || this.applyFeedback)
         ? html`<div class="apply-strip" role="alert">
             <span><span class="count">${pendingSet.size}</span> 个程序配置有变化（待应用）</span>
             <button ?disabled=${this.applying} @click=${(e: Event) => this.onApply(e.currentTarget as HTMLElement)}>

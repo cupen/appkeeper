@@ -142,6 +142,24 @@ export class AkApp extends LitElement {
       font-size: var(--ak-fs-lg, 16px);
       letter-spacing: 0.01em;
     }
+    /* Visible host marker: only the ak dev console shows it, so an operator
+       never mistakes the in-process console for the daemon one
+       (webui-ui: dev 模式标注). Neutral tokens; text uses the bright step. */
+    .mode-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 18px;
+      padding: 0 var(--ak-space-2);
+      box-sizing: border-box;
+      border: 1px solid var(--ak-border-strong);
+      border-radius: var(--ak-radius-full);
+      background: var(--ak-surface-3);
+      color: var(--ak-text-bright);
+      font-family: var(--ak-font-mono);
+      font-size: var(--ak-fs-xs, 12px);
+      font-weight: 700;
+      letter-spacing: 0.08em;
+    }
     /* Version slot under the app name (show-build-version D3): same small
        grey type as the old brand caption, aligned with the name text, and it
        never adds height to the brand row itself. */
@@ -457,6 +475,11 @@ export class AkApp extends LitElement {
     return this.console.snapshot.doc?.programs.filter((p) => p.app === app) ?? []
   }
 
+  /** True only for the `ak dev` host; a failed probe reads as `daemon`. */
+  private get devMode(): boolean {
+    return this.console.snapshot.mode === 'dev'
+  }
+
   /** Human label for the collapsed top bar: the currently selected node. */
   private currentNavLabel(): string {
     const app = decodeURIComponent(this.params['app'] ?? '')
@@ -543,6 +566,9 @@ export class AkApp extends LitElement {
           <a class="brand" href="/">
             <span class="mark" aria-hidden="true">ak</span>
             <span class="name">appkeeper</span>
+            ${this.devMode
+              ? html`<span class="mode-badge" role="status" aria-label="开发模式">DEV</span>`
+              : nothing}
           </a>
           <button
             class="version"

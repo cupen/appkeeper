@@ -154,6 +154,17 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
     return b!
   }
 
+  /**
+   * The store also probes `/api/mode` at start (add-dev-webui 7.1), so a
+   * bare call-count assertion would see it. Count only the removal endpoint:
+   * "exactly one removal request" is the contract these tests guard.
+   */
+  function removalCalls(): number {
+    return fetchMock.mock.calls.filter(
+      ([url]) => url === '/api/apps/alpha/remove',
+    ).length
+  }
+
   /** The shared confirmation layer's shadow root inside the view. */
   function confirmShadow(el: AkAppOverview): ShadowRoot {
     const layer = el.shadowRoot!.querySelector('ak-confirm') as unknown as {
@@ -179,12 +190,12 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
     expect(text).toContain('外部部署配置')
     expect(text).toContain('不会自动停止')
     expect(nativeConfirm).not.toHaveBeenCalled()
-    expect(fetchMock).not.toHaveBeenCalled()
+    expect(removalCalls()).toBe(0)
 
     layer.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
     await new Promise((r) => setTimeout(r, 0))
     await view.updateComplete
-    expect(fetchMock).not.toHaveBeenCalled()
+    expect(removalCalls()).toBe(0)
     expect(view.shadowRoot!.querySelector('.remove-strip')).toBeNull()
     expect(store.getSnapshot().doc!.programs.map((p) => p.name)).toEqual(['web', 'worker', 'job'])
     view.remove()
@@ -202,7 +213,7 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
     await new Promise((r) => setTimeout(r, 0))
     await view.updateComplete
 
-    expect(fetchMock).not.toHaveBeenCalled()
+    expect(removalCalls()).toBe(0)
     expect(view.shadowRoot!.querySelector('ak-confirm')!.shadowRoot!.querySelector('.overlay')).toBeNull()
     expect(view.shadowRoot!.activeElement).toBe(trigger)
     view.remove()
@@ -224,11 +235,13 @@ describe('app overview remove action (guard-remove-until-stopped)', () => {
     await new Promise((r) => setTimeout(r, 0))
     await view.updateComplete
 
-    const [url, init] = fetchMock.mock.calls.at(-1) as unknown as [string, RequestInit]
+    const [url, init] = fetchMock.mock.calls.find(
+      ([u]) => u === '/api/apps/alpha/remove',
+    ) as unknown as [string, RequestInit]
     expect(url).toBe('/api/apps/alpha/remove')
     expect(init.method).toBe('POST')
-    // Exactly one request — never a stop+remove pair.
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    // Exactly one removal request — never a stop+remove pair.
+    expect(removalCalls()).toBe(1)
 
     const strip = view.shadowRoot!.querySelector('.remove-strip')
     expect(strip).not.toBeNull()
@@ -430,7 +443,10 @@ describe('app overview program table (redesign)', () => {
     layer.shadowRoot.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
     await new Promise((r) => setTimeout(r, 0))
     expect(nativeConfirm).not.toHaveBeenCalled()
-    expect(fetch).not.toHaveBeenCalled()
+    // The store's `/api/mode` probe may hit fetch; the removal endpoint must not.
+    expect((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0])).not.toContain(
+      '/api/apps/alpha/remove',
+    )
     view.remove()
   })
 

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConsoleStore } from './store.js'
-import { MSG, type ProgramInfo, type StatusDoc } from './types.js'
+import { MSG, type ConsoleMode, type ProgramInfo, type StatusDoc } from './types.js'
 import { encode } from '@msgpack/msgpack'
 
 class FakeWebSocket {
@@ -95,6 +95,9 @@ function prog(name: string, overrides: Partial<ProgramInfo> = {}): ProgramInfo {
 describe('store', () => {
   beforeEach(() => {
     vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    // Default probe answer: no `/api/mode` network attempt in tests that do
+    // not care about the host. Tests that need a real stub re-stub below.
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
     FakeWebSocket.instances = []
     localStorage.clear()
   })
@@ -111,6 +114,33 @@ describe('store', () => {
     ws.serverOpen()
     return { store, ws }
   }
+
+  it('probes /api/mode once and converges dev / daemon / unknown / failure (7.1)', async () => {
+    const cases: Array<[string, () => Promise<unknown>, ConsoleMode]> = [
+      ['dev', async () => ({ ok: true, json: async () => ({ mode: 'dev' }) }), 'dev'],
+      ['daemon', async () => ({ ok: true, json: async () => ({ mode: 'daemon' }) }), 'daemon'],
+      ['unknown', async () => ({ ok: true, json: async () => ({ mode: 'weird' }) }), 'daemon'],
+      [
+        'failure',
+        async () => {
+          throw new Error('connection refused')
+        },
+        'daemon',
+      ],
+    ]
+    for (const [name, impl, want] of cases) {
+      FakeWebSocket.instances = []
+      const fetchMock = vi.fn().mockImplementation(impl)
+      vi.stubGlobal('fetch', fetchMock)
+      const store = new ConsoleStore()
+      store.start()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(store.getSnapshot().mode, name).toBe(want)
+      // The probe is credential-exempt and same-origin; a failure never gates.
+      expect(fetchMock).toHaveBeenCalledWith('/api/mode', { credentials: 'same-origin' })
+      store.stop()
+    }
+  })
 
   it('merges snapshot and deltas, sorted by app/name', async () => {
     const { store, ws } = openStore()

@@ -59,7 +59,22 @@ export class AkProgramDetail extends LitElement {
   private console: ConsoleController | null = null
 
   private get consoleState() {
-    return this.console?.snapshot ?? { doc: null, transport: 'connecting' as const }
+    return (
+      this.console?.snapshot ?? {
+        doc: null,
+        transport: 'connecting' as const,
+        mode: 'daemon' as const,
+      }
+    )
+  }
+
+  /**
+   * `ak dev` host: no standalone removal and no log capture (the server 404s
+   * the log endpoint). Lifecycle controls and custom actions stay
+   * (add-dev-webui 7.2).
+   */
+  private get devMode(): boolean {
+    return this.consoleState.mode === 'dev'
   }
 
   /** The shared floating action menu rendered at the end of the template. */
@@ -436,6 +451,23 @@ export class AkProgramDetail extends LitElement {
       color: var(--ak-text-dim);
       font-size: var(--ak-fs-md);
     }
+    /* ak dev replaces the log viewer: the host captures no program output,
+       so the detail page says where to look instead (webui-ui: dev 日志说明). */
+    .log-note {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ak-space-1);
+      padding: var(--ak-space-4);
+      background: var(--ak-surface);
+      border: 1px solid var(--ak-border);
+      border-radius: var(--ak-radius-lg);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-md);
+    }
+    .log-note strong {
+      color: var(--ak-text-bright);
+      font-weight: 600;
+    }
     @media (max-width: 719.98px) {
       .metrics {
         grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -531,7 +563,7 @@ export class AkProgramDetail extends LitElement {
   private renderHeadActions() {
     const p = this.info
     if (!p) return nothing
-    const standalone = p.app === ''
+    const standalone = p.app === '' && !this.devMode
     // No resident button group: one ⋯ trigger opens the shared menu
     // (webui-ui: 单程序控制 — MUST NOT 再渲染常驻按钮组). A program with no
     // menu at all (stopping, no declared actions): no trigger, no empty menu.
@@ -748,7 +780,11 @@ export class AkProgramDetail extends LitElement {
       ${lastExit
         ? html`<div class="notice" data-tone="info">上次退出：${lastExit}</div>`
         : nothing}
-      <ak-log-viewer .program=${this.program}></ak-log-viewer>
+      ${this.devMode
+        ? html`<div class="log-note" role="note" aria-label="日志说明">
+            <strong>dev 模式不采集程序输出，请在终端查看。</strong>
+          </div>`
+        : html`<ak-log-viewer .program=${this.program}></ak-log-viewer>`}
       <ak-action-menu
         .store=${this.store}
         @program-action-result=${this.onActionResult}

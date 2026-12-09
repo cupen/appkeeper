@@ -3034,16 +3034,18 @@ pub fn dev_entry_name(declared: Option<&str>, dir: &Path) -> Result<String> {
 }
 
 /// One declaration prepared for a foreground run (`ak dev`): the resolved app
-/// plus the declarative features the foreground mode deliberately ignores
-/// (design D6/D9) so the CLI can explain each once on stderr.
+/// plus the declarative features the foreground CLI does not act on itself
+/// (design D6/D9), so the CLI can explain each once on stderr.
 #[derive(Debug)]
 pub struct ForegroundDeclaration {
     pub app: ResolvedApp,
     /// True when the declaration (`[app] log` or any `[program.*] log`)
     /// declares a rotation policy: `ak dev` writes no log files.
     pub ignores_log_table: bool,
-    /// True when any `[program.*.action.*]` table is declared: `ak dev`
-    /// executes no custom actions.
+    /// True when any `[program.*.action.*]` table is declared: `ak dev` runs
+    /// none of them on this terminal. They stay executable through the dev
+    /// console (`POST /api/programs/{name}/actions/{action}`), so this only
+    /// drives the note that says where to run them.
     pub ignores_actions: bool,
 }
 

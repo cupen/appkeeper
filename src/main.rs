@@ -34,6 +34,7 @@ mod webui_open;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -41,7 +42,7 @@ use log::info;
 
 use crate::config::DaemonConfig;
 use crate::registry::AddOptions;
-use crate::supervisor::Supervisor;
+use crate::supervisor::{Host, Supervisor};
 use crate::target::Target;
 
 const EXIT_OK: i32 = 0;
@@ -319,6 +320,14 @@ enum Cmd {
         /// filter is never written to the process environment
         #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
         verbose: u8,
+        /// Do not serve the embedded web console at all: no listener, no URL,
+        /// no browser (the historical `ak dev` behavior)
+        #[arg(long = "no-webui")]
+        no_webui: bool,
+        /// Serve the console and print its URL, but never open a browser
+        /// (orthogonal to `--no-webui`)
+        #[arg(long = "no-open")]
+        no_open: bool,
     },
     /// Open the embedded web console in the system browser (daemon required)
     Webui {
@@ -892,8 +901,12 @@ fn dev_after_help() -> String {
 `-f <file>` for any file name. The declaration file is the single source of truth; \
 content/registration flags (--restart/--name/--desc/--force/--json/...) are refused as \
 unknown arguments (exit 2).\n\n`restart = \"no\"` (the built-in default) here only means \
-\"do not restart after an exit\"; the program is still started.\n\n`-v` / `-vv` enable \
-internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
+\"do not restart after an exit\"; the program is still started.\n\nWeb console: served \
+on a system-assigned 127.0.0.1 port with a fresh per-run token; the bootstrap URL \
+(`http://127.0.0.1:<port>/?token=...`) is printed before the browser open attempt \
+(which only warns on failure). `--no-open` keeps the URL but never opens a browser; \
+`--no-webui` disables the console entirely (no listener, no URL, no browser).\n\n\
+`-v` / `-vv` enable internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
         config::DECLARATION_FILE
     )
 }
@@ -1377,7 +1390,17 @@ fn dispatch(cli: &Cli) -> Result<()> {
             file,
             envs,
             verbose,
-        }) => dev_cmd(cli.config.as_deref(), dir, file.as_deref(), envs, *verbose),
+            no_webui,
+            no_open,
+        }) => dev_cmd(
+            cli.config.as_deref(),
+            dir,
+            file.as_deref(),
+            envs,
+            *verbose,
+            *no_webui,
+            *no_open,
+        ),
         Some(Cmd::Webui { print_url, json }) => webui_cmd(&config_path, *print_url, *json),
         Some(Cmd::Shell { cmd }) => shell::run(&config_path, cmd.as_deref()),
     }
@@ -2736,19 +2759,22 @@ fn apply_after_add(config: &DaemonConfig, config_path: &Path, app: &str) -> AddA
     }
 }
 
-// -- `ak dev` (add-foreground-run) --------------------------------------------
+// -- `ak dev` (add-foreground-run, add-dev-webui) -----------------------------
 
-/// `ak dev [dir] [-f FILE] [-e K=V] [-v]`: run the declaration in this
-/// terminal as the current user, with no daemon contact and zero on-disk
-/// artifacts (design D1-D10). All preflight failures are config-class errors
-/// (exit 2) before any process is started; the foreground runner then returns
-/// the launcher exit code.
+/// `ak dev [dir] [-f FILE] [-e K=V] [-v] [--no-webui] [--no-open]`: run the
+/// declaration in this terminal as the current user, with no daemon contact
+/// and zero on-disk artifacts (design D1-D10). All preflight failures are
+/// config-class errors (exit 2) before any process is started; the shared
+/// supervisor engine then drives the run and this host maps its outcome to
+/// the exit code.
 fn dev_cmd(
     explicit_config: Option<&Path>,
     dir: &Path,
     file: Option<&Path>,
     envs: &[String],
     verbose: u8,
+    no_webui: bool,
+    no_open: bool,
 ) -> Result<()> {
     // Root/elevation refusal happens BEFORE the declaration is read (D4): a
     // sudo/root invocation must not even open project files to decide.
@@ -2847,10 +2873,64 @@ fn dev_cmd(
         );
     }
     if run.ignores_actions {
-        eprintln!("ak: note: custom actions are not executed by `ak dev`");
+        // Actions are supported in this mode — through the dev console, whose
+        // `POST /api/programs/{name}/actions/{action}` runs them on the daemon
+        // path. `ak dev` itself executes none, so the note says where they run
+        // instead of claiming they never do; `--no-webui` removes that entry
+        // point, which is then worth stating.
+        if no_webui {
+            eprintln!(
+                "ak: note: custom actions are not run by `ak dev` (`--no-webui` disables the dev \
+                 console, their only entry point)"
+            );
+        } else {
+            eprintln!(
+                "ak: note: custom actions run from the dev web console, not from `ak dev` itself"
+            );
+        }
     }
 
-    let code = foreground::run(run.app)?;
+    // The engine runs in-process with the dev host policy: memory-only (no
+    // log_dir/state_dir/state.json), no registry scans, always pull up, and
+    // ends when the programs do (add-dev-webui D2). Only the declaration's
+    // declared paths reach the projections; `-c` contributed its
+    // `[app-default]` during resolution, never the daemon-only keys.
+    let sup = Supervisor::new_for(Host::Dev, DaemonConfig::default(), &base_dir)
+        .context("failed to create the dev supervisor")?;
+    // Load the in-memory declaration and start everything eligible: no
+    // app_dir scan, no pending, no file writes.
+    sup.bootstrap_resolved(run.app)?;
+    // Health probes feed the same `record_health` + `Command::HealthRestart`
+    // path as the daemon (no separate dev health loop).
+    supervisor::spawn_health_checker(Arc::clone(&sup))?;
+    // Terminal lifecycle lines: a read-only renderer diffing the shared state
+    // every 50ms (design D5). Its first pass runs here, after the bootstrap
+    // spawns and before `run` starts ticking.
+    let renderer = foreground::Renderer::spawn(Arc::clone(&sup));
+    // The embedded console: system-assigned loopback port, fresh per-run
+    // token, same router/projections/actions as the daemon (design D6).
+    // `--no-webui` keeps the historical behavior exactly; failures only warn.
+    let console = if no_webui {
+        None
+    } else {
+        foreground::DevConsole::start(&sup, !no_open)
+    };
+    // Stop signals: record the signal (exit 130) and ask the engine to
+    // shut down through the shared command/state path.
+    let signalled = Arc::new(AtomicBool::new(false));
+    foreground::install_stop_signals(Arc::clone(&signalled), &sup)?;
+    // The engine owns lifecycle, dependencies, health and stopping; the host
+    // only maps the returned fact to an exit code (design D4).
+    let outcome = sup.run();
+    renderer.finish();
+    if let Some(console) = console {
+        console.stop_and_join();
+    }
+    let code = {
+        let st = sup.state.lock().unwrap();
+        let single = st.programs.len() == 1;
+        foreground::exit_code(outcome, signalled.load(Ordering::SeqCst), &st, single)
+    };
     if code != EXIT_OK {
         std::process::exit(code);
     }
@@ -3893,28 +3973,9 @@ fn run_daemon_core(config_path: &Path) -> Result<Arc<Supervisor>> {
     metrics::spawn_sampler(sup.clone());
 
     // Health checker thread: probes due tasks, reports back into the state
-    // and enqueues restarts for restart_on_unhealthy programs.
-    {
-        let sup = sup.clone();
-        let tasks = sup.health_tasks.clone();
-        std::thread::Builder::new()
-            .name("health-checker".into())
-            .spawn(move || {
-                health::checker_loop(tasks, move |name, ok| {
-                    let restart = {
-                        let mut st = sup.state.lock().unwrap();
-                        st.programs
-                            .get_mut(&name)
-                            .map(|p| p.record_health(ok, std::time::Instant::now()))
-                            .unwrap_or(false)
-                    };
-                    if restart {
-                        sup.enqueue(supervisor::Command::HealthRestart { name });
-                    }
-                });
-            })
-            .context("failed to spawn health checker")?;
-    }
+    // and enqueues restarts for restart_on_unhealthy programs. Shared with
+    // the dev host (`supervisor::spawn_health_checker`, add-dev-webui D3).
+    supervisor::spawn_health_checker(sup.clone())?;
 
     // Bind the control endpoint first so a conflict (a live instance, or a
     // non-socket file at the path) fails fast and clearly, then serve
@@ -6311,7 +6372,8 @@ mod dev_cli_tests {
     }
 
     /// `dev` takes only `dir` (default `.`), `-f/--file`, repeatable
-    /// `-e/--env` and repeatable `-v/--verbose`; the global `-c` still rides.
+    /// `-e/--env`, repeatable `-v/--verbose` and the two orthogonal console
+    /// flags; the global `-c` still rides.
     #[test]
     fn dev_parses_only_its_own_inputs() {
         let cli = parse(&["dev"]);
@@ -6321,11 +6383,15 @@ mod dev_cli_tests {
                 ref file,
                 ref envs,
                 verbose,
+                no_webui,
+                no_open,
             }) => {
                 assert_eq!(dir, Path::new("."));
                 assert!(file.is_none());
                 assert!(envs.is_empty());
                 assert_eq!(verbose, 0);
+                assert!(!no_webui, "the console is on by default");
+                assert!(!no_open, "the browser open is on by default");
             }
             other => panic!("expected Dev, got {other:?}"),
         }
@@ -6338,6 +6404,7 @@ mod dev_cli_tests {
                 ref file,
                 ref envs,
                 verbose,
+                ..
             }) => {
                 assert_eq!(dir, Path::new("proj"));
                 assert_eq!(file.as_deref(), Some(Path::new("dev.toml")));
@@ -6354,6 +6421,43 @@ mod dev_cli_tests {
         let cli = parse(&["-c", "/tmp/x.toml", "dev"]);
         assert_eq!(cli.config.as_deref(), Some(Path::new("/tmp/x.toml")));
         assert!(matches!(cli.cmd, Some(Cmd::Dev { .. })));
+    }
+
+    /// The two console flags are orthogonal, both default off, and neither
+    /// conflicts with the declaration inputs (task 6.4).
+    #[test]
+    fn dev_console_flags_are_orthogonal() {
+        for (argv, want_webui, want_open) in [
+            (vec!["dev"], true, true),
+            (vec!["dev", "--no-open"], true, false),
+            (vec!["dev", "--no-webui"], false, true),
+            (vec!["dev", "--no-webui", "--no-open"], false, false),
+        ] {
+            match parse(&argv).cmd {
+                Some(Cmd::Dev {
+                    no_webui, no_open, ..
+                }) => {
+                    assert_eq!(no_webui, !want_webui, "{argv:?}");
+                    assert_eq!(no_open, !want_open, "{argv:?}");
+                }
+                other => panic!("expected Dev, got {other:?}"),
+            }
+        }
+        // Short form of the declaration inputs still rides next to them.
+        match parse(&["dev", "-f", "x.toml", "--no-open", "-v"]).cmd {
+            Some(Cmd::Dev {
+                ref file,
+                verbose,
+                no_webui,
+                no_open,
+                ..
+            }) => {
+                assert_eq!(file.as_deref(), Some(Path::new("x.toml")));
+                assert_eq!(verbose, 1);
+                assert!(!no_webui && no_open);
+            }
+            other => panic!("expected Dev, got {other:?}"),
+        }
     }
 
     /// Content/registration flags are unknown arguments (clap usage error,
@@ -6394,6 +6498,10 @@ mod dev_cli_tests {
         assert!(about.contains("compose up"), "{about}");
         let help = dev.render_long_help().to_string();
         assert!(help.contains("restart = \"no\""), "{help}");
+        // The console contract is documented in the same help block.
+        assert!(help.contains("--no-webui"), "{help}");
+        assert!(help.contains("--no-open"), "{help}");
+        assert!(help.contains("token="), "{help}");
         let top = Cli::command().render_help().to_string();
         assert!(top.contains("ak dev"), "the example list names `ak dev`");
     }

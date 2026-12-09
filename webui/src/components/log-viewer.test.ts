@@ -91,6 +91,9 @@ describe('ak-log-viewer', () => {
     localStorage.clear()
     vi.useFakeTimers()
     vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    // The store probes `GET /api/mode` at start; this viewer test has no
+    // backend, so answer it offline (probe failure resolves to `daemon`).
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
     FakeWebSocket.instances = []
     store = new ConsoleStore()
     store.start()

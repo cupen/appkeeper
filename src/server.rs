@@ -200,14 +200,27 @@ fn daemon_info(st: &crate::supervisor::SupervisorState, sup: &Arc<Supervisor>) -
         version: env!("CARGO_PKG_VERSION").to_string(),
         build: BuildInfo::current(),
         port: 0,
-        socket: st.config.daemon.socket.to_string_lossy().into_owned(),
+        // `ak dev` serves an in-process console: there is no control endpoint
+        // to advertise (add-dev-webui D7). The daemon reports its configured
+        // socket path, unchanged.
+        socket: match sup.host() {
+            crate::supervisor::Host::Daemon => {
+                st.config.daemon.socket.to_string_lossy().into_owned()
+            }
+            crate::supervisor::Host::Dev => "dev (in-process)".to_string(),
+        },
         apps: st.apps.len(),
         system: sup.metrics.system(),
         monitor_interval: st.config.daemon.monitor_interval,
         uptime_secs: (sup.uptime_secs() * 100.0).round() / 100.0,
         config_source: sup.config_path().display().to_string(),
         log_buffer_lines: st.config.daemon.log_buffer_lines,
-        managed_by: st.managed_by.map(String::from),
+        // No registry and no service manager in the dev host (add-dev-webui
+        // D7); the daemon keeps its settled `managed_by` verdict.
+        managed_by: match sup.host() {
+            crate::supervisor::Host::Daemon => st.managed_by.map(String::from),
+            crate::supervisor::Host::Dev => None,
+        },
     }
 }
 
@@ -991,7 +1004,7 @@ pub(crate) fn execute_custom_action(
     program: &str,
     action: &str,
 ) -> Result<crate::action::ActionResult, ActionError> {
-    let (spec, ctx) = {
+    let spec = {
         let st = sup.state.lock().unwrap();
         let Some(p) = st.programs.get(program) else {
             return Err(ActionError::UnknownProgram(program.to_string()));
@@ -1002,8 +1015,11 @@ pub(crate) fn execute_custom_action(
                 action: action.to_string(),
             });
         };
-        (spec.clone(), crate::supervisor::run_context(&st))
+        spec.clone()
     };
+    // The host-aware substitution context is snapshotted separately (it needs
+    // the supervisor's host, and the state lock must not be held twice).
+    let ctx = sup.action_context();
     let Ok(guard) = sup.actions.try_begin(program, action) else {
         return Err(ActionError::AlreadyRunning {
             program: program.to_string(),

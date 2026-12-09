@@ -11,13 +11,15 @@
  */
 
 import { LitElement, css, html } from 'lit'
-import { customElement, state } from 'lit/decorators.js'
+import { customElement, property, state } from 'lit/decorators.js'
 import {
   cancelCredential,
   onAuthChange,
   storedTokenRejected,
   submitToken,
 } from '../lib/credentials.js'
+import { consoleStore, type ConsoleStore } from '../lib/store.js'
+import type { ConsoleMode } from '../lib/types.js'
 
 @customElement('ak-credential-gate')
 export class AkCredentialGate extends LitElement {
@@ -31,6 +33,15 @@ export class AkCredentialGate extends LitElement {
   // and without it input events never re-render the button.
   @state() private token = ''
   private unsubscribe: (() => void) | null = null
+  private unsubscribeStore: (() => void) | null = null
+
+  /**
+   * The serving host, read from the shared store's `/api/mode` probe: only
+   * `dev` changes the expiry hint (there is no `ak webui` to run there).
+   * Injectable for tests like every other component.
+   */
+  @property({ attribute: false }) store: ConsoleStore = consoleStore
+  @state() private mode: ConsoleMode = 'daemon'
 
   static styles = css`
     :host {
@@ -117,6 +128,12 @@ export class AkCredentialGate extends LitElement {
   connectedCallback(): void {
     super.connectedCallback()
     this.open = false
+    this.mode = this.store.consoleMode
+    // The mode probe resolves after mount; re-read it so an expiry shown in
+    // dev mode names the right command.
+    this.unsubscribeStore = this.store.subscribe(() => {
+      this.mode = this.store.consoleMode
+    })
     this.unsubscribe = onAuthChange((state) => {
       if (state === 'prompting') {
         this.token = ''
@@ -128,6 +145,8 @@ export class AkCredentialGate extends LitElement {
   }
 
   disconnectedCallback(): void {
+    this.unsubscribeStore?.()
+    this.unsubscribeStore = null
     this.unsubscribe?.()
     this.unsubscribe = null
     super.disconnectedCallback()
@@ -168,7 +187,10 @@ export class AkCredentialGate extends LitElement {
           </p>
           ${this.expired
             ? html`<p class="expired">
-                token 已失效，请重新执行 <code>ak webui</code>
+                ${this.mode === 'dev'
+                  ? html`token 已失效，请从 <code>ak dev</code> 终端重新获取 URL
+                    （或重启 <code>ak dev</code>）`
+                  : html`token 已失效，请重新执行 <code>ak webui</code>`}
               </p>`
             : ''}
           <label for="ak-gate-token">token</label>
