@@ -13,12 +13,12 @@
 //! decided via [`transport::Endpoint::is_tcp`], never by peeking at the raw
 //! value.
 //!
-//! **About `ureq`:** it stays in `Cargo.toml` and stays used — but only by
-//! [`crate::health`], to probe the user's *own* programs (`health_check =
-//! "http://..."` / `"tcp://..."`). Control-plane traffic must never go back
-//! through it: the endpoint is either owner-only IPC or token-gated TCP, so
-//! a general-purpose HTTP client would add nothing but a second way to
-//! reach it.
+//! **About `ureq`:** it stays in `Cargo.toml` and stays used — but only for
+//! probes: [`crate::health`] checks the user's *own* programs (`health_check =
+//! "http://..."` / `"tcp://..."`) and [`crate::webui_open`] checks whether the
+//! console answers. Control-plane traffic must never go back through it: the
+//! endpoint is either owner-only IPC or token-gated TCP, so a general-purpose
+//! HTTP client would add nothing but a second way to reach it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
