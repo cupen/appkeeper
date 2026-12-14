@@ -16230,6 +16230,71 @@ fn dev_console_scenarios(
             tree_of(default_log_dir)
         ),
     )?;
+
+    step(
+        "DC13. no graphical session: the URL stays, exactly one `ak: warning:` line explains the skipped browser, no launcher runs and the exit code is unchanged",
+    );
+    // A fresh marker: the launcher shim must stay untouched, so this run
+    // proves the headless branch never even tries (DC10 already wrote to the
+    // previous one). `env_remove` after the `DISPLAY=:0` above leaves the
+    // child with no graphical session at all.
+    let headless_marker = shim.join("opened-headless.txt");
+    write_launcher_shim(shim, &headless_marker, 0)?;
+    let mut dev6 = {
+        let out = std::fs::File::create(root.join("dev6.out"))?;
+        let err = std::fs::File::create(root.join("dev6.err"))?;
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(proj)
+            .args(["--config", &cfg_s, "dev", &proj_s])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        for (key, value) in &env {
+            cmd.env(key, value);
+        }
+        cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        DevProc::new(cmd.spawn().context("spawn a headless `ak dev`")?)
+    };
+    // Waiting on the hint (printed after the URL) also proves the URL line is
+    // there: `parse_dev_console_url` hard-fails without it.
+    let log6 = wait_file_contains(
+        &root.join("dev6.err"),
+        "no graphical session",
+        Duration::from_secs(20),
+    )?;
+    parse_dev_console_url(&log6)?;
+    let lines: Vec<&str> = log6.lines().collect();
+    let url_line = lines
+        .iter()
+        .position(|line| line.trim().starts_with("ak: dev webui: "))
+        .context("the dev console URL line on stderr")?;
+    let hint = lines.get(url_line + 1).copied().unwrap_or_default();
+    expect(
+        hint.starts_with("ak: warning: ") && hint.contains("no graphical session"),
+        &format!("the headless hint is the line right after the URL: {log6:?}"),
+    )?;
+    expect(
+        lines
+            .iter()
+            .filter(|line| line.contains("no graphical session"))
+            .count()
+            == 1,
+        &format!("exactly one headless hint line, never one per attempt: {log6:?}"),
+    )?;
+    // Give a (wrongly) spawned launcher thread time to record its invocation.
+    std::thread::sleep(Duration::from_millis(500));
+    expect(
+        std::fs::read_to_string(&headless_marker)
+            .unwrap_or_default()
+            .is_empty(),
+        "a headless session never invokes the browser launcher",
+    )?;
+    dev6.sigterm()?;
+    let code8 = dev6.wait_exit(Duration::from_secs(20))?;
+    expect(
+        code8 == 130,
+        &format!("the headless run still exits 130, got {code8}"),
+    )?;
     Ok(())
 }
 

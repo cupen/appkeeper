@@ -44,6 +44,12 @@ const WARNING_PREFIX: &str = "ak: warning: ";
 /// (webui-open-best-effort D5: the streams are independent).
 const NO_GUI_HINT: &str =
     "no graphical session (DISPLAY/WAYLAND_DISPLAY unset) — open the URL on stdout manually";
+/// The one stderr line `ak dev` prints when it skips the browser open because
+/// the session is headless. The dev URL is on stderr on the line just above
+/// (`ak: dev webui: <url>`), so this says "above" — unlike [`NO_GUI_HINT`],
+/// which belongs to `ak webui` and points at stdout.
+const DEV_NO_GUI_HINT: &str = "no graphical session (DISPLAY/WAYLAND_DISPLAY unset) — \
+     the browser was not opened; open the dev webui URL above manually";
 
 /// How `ak webui` was invoked: the two output-only modes never launch a
 /// browser (mutually exclusive at the CLI layer).
@@ -726,6 +732,20 @@ pub(crate) fn wait_ready(base: &str, budget: Duration) -> Result<()> {
     }
 }
 
+/// The two trailing arguments of the Windows launcher: an empty window title
+/// first, then the quoted URL. `start` takes its first quoted argument as the
+/// window title, so passing the URL alone opens a console window titled with
+/// the URL instead of the browser (control-plane spec: 空标题在前).
+///
+/// `raw_arg` is required on the caller side: `Command::args` would escape the
+/// empty quotes again (`"\"\""`), which `start` reads as a title of `""`.
+/// A pure function only because `Command::get_args` does not echo raw args, so
+/// this is the only way to assert the Windows argument construction off-Windows.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_start_tail(url: &str) -> [String; 2] {
+    ["\"\"".to_string(), format!("\"{url}\"")]
+}
+
 /// Platform browser launcher. Returns the command for diagnostics/tests.
 pub(crate) fn browser_command(url: &str) -> std::process::Command {
     #[cfg(target_os = "macos")]
@@ -739,8 +759,11 @@ pub(crate) fn browser_command(url: &str) -> std::process::Command {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("cmd");
         cmd.args(["/C", "start"]);
-        // raw arg: `start` mangles extra quotes otherwise
-        cmd.raw_arg(format!("\"{url}\""));
+        // Raw args: `start` treats the first quoted argument as the window
+        // title (an empty one for us) and `args` would re-escape the quotes.
+        for arg in windows_start_tail(url) {
+            cmd.raw_arg(arg);
+        }
         cmd
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -809,6 +832,14 @@ pub(crate) fn gui_available() -> bool {
         std::env::var("DISPLAY").ok().as_deref(),
         std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
     )
+}
+
+/// The `ak: warning:` line `ak dev` prints when it skips the browser open
+/// because the session is headless: exactly one line, the same prefix as every
+/// other dev degradation, and no effect on the run or its exit code
+/// (foreground-run spec: 无图形会话时说明原因).
+pub(crate) fn dev_no_gui_hint() -> String {
+    format!("{WARNING_PREFIX}{DEV_NO_GUI_HINT}")
 }
 
 /// Open one URL in the system browser: the plain launch path for a caller
@@ -1155,6 +1186,44 @@ mod tests {
         assert_eq!(cmd.get_program(), "xdg-open");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(args, vec!["http://127.0.0.1:9877"]);
+    }
+
+    /// macOS passes the complete URL as the only argument of `open`
+    /// (control-plane spec: Unix 与 macOS 直接传 URL). macOS-only: no such
+    /// target on the development machines.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn browser_command_uses_open_with_the_url() {
+        let cmd = browser_command("http://127.0.0.1:9877?token=abc123");
+        assert_eq!(cmd.get_program(), "open");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(args, vec!["http://127.0.0.1:9877?token=abc123"]);
+    }
+
+    /// Windows: the empty window title comes first and the URL second, quoted —
+    /// so `start` opens the browser instead of a console window titled with
+    /// the URL (control-plane spec: Windows 以空标题调用 start). Runs on every
+    /// platform, because `get_args` never echoes `raw_arg`.
+    #[test]
+    fn windows_start_tail_puts_an_empty_title_before_the_quoted_url() {
+        let tail = windows_start_tail("http://127.0.0.1:9877/?token=abc123");
+        assert_eq!(tail[0], "\"\"");
+        assert_eq!(tail[1], "\"http://127.0.0.1:9877/?token=abc123\"");
+    }
+
+    /// The dev headless hint is exactly one `ak: warning:` line, names both
+    /// session variables, says the browser was not opened and points at the
+    /// dev URL printed above on stderr (never stdout: that is `ak webui`).
+    #[test]
+    fn dev_headless_hint_is_one_warning_line_pointing_above() {
+        let hint = dev_no_gui_hint();
+        assert!(hint.starts_with(WARNING_PREFIX), "{hint:?}");
+        assert!(!hint.contains('\n') && !hint.contains('\r'), "{hint:?}");
+        assert!(hint.contains("DISPLAY"), "{hint:?}");
+        assert!(hint.contains("WAYLAND_DISPLAY"), "{hint:?}");
+        assert!(hint.contains("browser was not opened"), "{hint:?}");
+        assert!(hint.contains("dev webui URL above"), "{hint:?}");
+        assert!(!hint.contains("stdout"), "{hint:?}");
     }
 
     // -- handoff (handoff-webui-browser) ------------------------------------

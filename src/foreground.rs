@@ -612,9 +612,13 @@ fn console_url(bound: &str, token: &str) -> String {
 /// Best-effort browser open: a failure only warns, and a blocked launcher
 /// runs on its own thread so it can never delay the program run. A headless
 /// session skips the attempt entirely (the URL was just printed, and the
-/// open itself could only fail).
+/// open itself could only fail) but says why on the line right after the URL:
+/// this call is synchronous, so the order is fixed without a race
+/// (foreground-run spec: 无图形会话时说明原因). `--no-open` never reaches
+/// here, so that path stays silent.
 fn try_open(url: &str) {
     if !crate::webui_open::gui_available() {
+        eprintln!("{}", crate::webui_open::dev_no_gui_hint());
         return;
     }
     let url = url.to_string();
