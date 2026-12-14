@@ -4,3 +4,4 @@
 /webui/dist
 /docker-out
 .ansible/.tmp/
+/appkeeper.toml
