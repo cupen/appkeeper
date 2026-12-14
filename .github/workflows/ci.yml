@@ -6,6 +6,19 @@ on:
   pull_request:
 
 jobs:
+  # Formatting is a gate of its own: `cargo test` never looks at it, and the
+  # workspace (appkeeper + xtask + appkeeper-bench) drifts one file at a time.
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+
   test:
     strategy:
       fail-fast: false
@@ -18,3 +31,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test --verbose
+
+  # The binary embeds webui/dist, and build.rs only runs `vite build` — type
+  # errors and failing unit tests never reach `cargo test`, so they would ship
+  # inside a release binary unnoticed. Gate them here.
+  webui:
+    name: webui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+      - name: Install dependencies
+        working-directory: webui
+        run: pnpm install --frozen-lockfile
+      - name: Type check
+        working-directory: webui
+        run: pnpm exec tsc --noEmit
+      - name: Unit tests
+        working-directory: webui
+        run: pnpm test

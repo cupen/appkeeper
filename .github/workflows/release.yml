@@ -35,6 +35,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      # Formatting gate: `cargo test` does not cover it, so an unformatted
+      # tree would otherwise reach a tag untouched.
+      - name: Check formatting
+        run: cargo fmt --all --check
+
       # D2: the tag is the version source of truth, checked read-only. A drift
       # fails the run before anything is built or published; Cargo.toml is
       # never rewritten by CI.
@@ -72,11 +77,37 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  # The published binary embeds webui/dist, and build.rs only runs `vite
+  # build`: a type error or a failing unit test never fails `cargo test`,
+  # so the release gate needs its own frontend job.
+  verify-webui:
+    name: verify-webui
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+
+      - name: Install dependencies
+        working-directory: webui
+        run: pnpm install --frozen-lockfile
+      - name: Type check
+        working-directory: webui
+        run: pnpm exec tsc --noEmit
+      - name: Unit tests
+        working-directory: webui
+        run: pnpm test
+
   # D9: native builds on the OS that owns each target. Windows is a single
   # matrix entry, so the msvc target is scheduled exactly once.
   build:
     name: build (${{ matrix.target }})
-    needs: verify
+    needs: [verify, verify-webui]
     strategy:
       fail-fast: false
       matrix:
