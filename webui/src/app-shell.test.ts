@@ -1013,3 +1013,111 @@ describe('degraded-transport banners (webui-resilience D1)', () => {
     shell.remove()
   })
 })
+
+// -- webui-overview-redesign 2.3: sidebar collapse --------------------------
+
+describe('wide-screen sidebar collapse (webui-ui: 侧栏折叠与紧凑行)', () => {
+  beforeEach(async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    FakeWebSocket.instances = []
+    localStorage.clear()
+    history.replaceState({}, '', '/app/alpha/program/web')
+    consoleStore.start()
+    const ws = FakeWebSocket.instances[0]!
+    ws.serverOpen()
+    ws.serverFrame(
+      snapshotFrame(
+        doc([
+          program('alpha', 'web'),
+          program('alpha', 'worker'),
+          program('beta', 'job'),
+          { ...program('', 'serve'), standalone: true },
+        ]),
+      ),
+    )
+    await tick()
+  })
+
+  afterEach(() => {
+    consoleStore.stop()
+    document.body.innerHTML = ''
+    localStorage.clear()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  async function mountShell(): Promise<AkApp> {
+    const el = document.createElement('ak-app') as AkApp
+    document.body.appendChild(el)
+    await el.updateComplete
+    return el
+  }
+
+  function nav(shell: AkApp): HTMLElement {
+    return shell.shadowRoot!.querySelector('nav')!
+  }
+
+  function collapseToggle(shell: AkApp): HTMLButtonElement {
+    return shell.shadowRoot!.querySelector<HTMLButtonElement>('.nav-collapse')!
+  }
+
+  it('collapses to a rail, persists the choice and keeps the selection identifiable', async () => {
+    const shell = await mountShell()
+    expect(nav(shell).getAttribute('data-collapsed')).toBe('false')
+    const toggle = collapseToggle(shell)
+    // An icon-only control keeps its accessible name.
+    expect(toggle.getAttribute('aria-label')).toBe('折叠侧栏')
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(toggle.querySelector('svg')?.childElementCount ?? 0).toBeGreaterThan(0)
+
+    toggle.click()
+    await shell.updateComplete
+    expect(nav(shell).getAttribute('data-collapsed')).toBe('true')
+    expect(toggle.getAttribute('aria-pressed')).toBe('true')
+    expect(toggle.getAttribute('aria-label')).toBe('展开侧栏')
+    // Persisted for the next visit.
+    expect(localStorage.getItem('ak.sidebar_collapsed')).toBe('true')
+
+    // The rail keeps one node per app/standalone program and marks the
+    // current selection — colour is not the only channel (aria-label).
+    const rail = shell.shadowRoot!.querySelector('.rail')!
+    expect([...rail.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual([
+      '/app/alpha',
+      '/app/beta',
+      '/program/serve',
+    ])
+    const active = rail.querySelector('[data-active="true"]')!
+    expect(active.getAttribute('href')).toBe('/app/alpha')
+    expect(active.getAttribute('aria-label')).toBe('alpha')
+    expect(active.getAttribute('title')).toBe('alpha')
+
+    // A fresh mount reads the persisted state.
+    shell.remove()
+    const fresh = await mountShell()
+    expect(nav(fresh).getAttribute('data-collapsed')).toBe('true')
+
+    // Expanding restores the tree with the selection intact.
+    collapseToggle(fresh).click()
+    await fresh.updateComplete
+    expect(nav(fresh).getAttribute('data-collapsed')).toBe('false')
+    const tree = fresh.shadowRoot!.querySelector('ak-console-tree') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    expect(
+      tree.shadowRoot.querySelector('a.prog[data-active="true"]')?.getAttribute('data-program'),
+    ).toBe('web')
+    fresh.remove()
+  })
+
+  it('ships the collapsed rail styles and hides the tree (structural)', () => {
+    const css = (AkApp.styles as unknown as { cssText: string }).cssText
+    // The rail frees the content column: the nav narrows and the tree leaves
+    // the flow, so the outlet takes the width back.
+    expect(css).toMatch(/nav\[data-collapsed='true'\]\s*\{[\s\S]{0,80}width:\s*56px/)
+    expect(css).toMatch(/nav\[data-collapsed='true'\][^{]*ak-console-tree[\s\S]{0,220}display:\s*none/)
+    // Every rail node is one compact row.
+    expect(css).toMatch(/\.rail-node\s*\{[\s\S]{0,160}height:\s*var\(--ak-row-h/)
+  })
+})
+

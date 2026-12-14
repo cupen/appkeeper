@@ -52,7 +52,7 @@ export const viewStyles = css`
   }
   .page-title {
     margin: 0;
-    font-size: var(--ak-fs-2xl);
+    font-size: var(--ak-fs-lg);
     font-weight: 650;
     letter-spacing: -0.015em;
     color: var(--ak-text-bright);

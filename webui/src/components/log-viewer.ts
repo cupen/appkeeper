@@ -39,9 +39,30 @@ import {
   type AnsiSegment,
 } from '../lib/ansi.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import { createIcon, icon } from './icons.js'
+import type { AkCheckbox, AkSegmented, AkSelect, ControlOption } from './controls.js'
+import './controls.js'
 
 const MAX_ENTRIES = 5000
 const MAX_RENDER_FPS_MS = 100
+
+/** Stream tabs, drawn by ak-segmented (webui-visual-system: 控件外观统一). */
+const STREAM_OPTIONS: ControlOption[] = [
+  { value: '0', label: 'stdout' },
+  { value: '1', label: 'stderr' },
+]
+
+/** Palette labels, in the order the toolbar renders them. */
+const PALETTE_LABEL: Record<LogStyle, string> = {
+  black: '终端黑',
+  white: '纸面白',
+  cream: '米黄',
+}
+
+const PALETTE_OPTIONS: ControlOption[] = LOG_STYLE_CHOICES.map((style) => ({
+  value: style,
+  label: PALETTE_LABEL[style],
+}))
 
 /**
  * Palette text/background values, mirrored from the component-local --log-*
@@ -161,110 +182,39 @@ export class AkLogViewer extends LitElement {
       --log-err: #a63d40;
       --log-gap: #8a6d3b;
     }
-    /* One baseline for the whole toolbar: the tab group, the follow checkbox
-       and the palette select all take the single control height, so their
-       text sits on the same line (webui-visual-system: 控件同源 / 工具条控件
-       等高对齐). */
+    /* One baseline for the whole toolbar: the stream tabs, the follow
+       checkbox and the palette select all take the single 32px control
+       height, so their text sits on the same line
+       (webui-visual-system: 控件同源 / 工具条控件等高对齐).
+       The toolbar WRAPS instead of squeezing: every control keeps its
+       intrinsic width (flex: 0 0 auto + min-width: max-content), so a label is
+       never compressed to its first character or broken across two lines —
+       when the row cannot hold everything it folds onto a second line
+       (webui-visual-system: 工具条控件完整显示). */
     .toolbar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: var(--ak-space-3);
+      gap: var(--ak-space-2) var(--ak-space-3);
       padding: var(--ak-space-1) var(--ak-space-2);
       background: var(--ak-surface);
       border-bottom: 1px solid var(--ak-border);
       font-size: var(--ak-fs-sm);
       flex: 0 0 auto;
     }
-    .tabs {
-      display: inline-flex;
-      height: var(--ak-control-h);
-      box-sizing: border-box;
-      border: 1px solid var(--ak-border);
-      border-radius: var(--ak-radius-sm, 6px);
-      overflow: hidden;
-    }
-    .tabs button {
-      height: 100%;
-      padding: 0 var(--ak-space-3);
-      box-sizing: border-box;
-      border: none;
-      background: transparent;
-      color: var(--ak-text-dim);
-      font: inherit;
-      font-size: var(--ak-fs-sm);
-      line-height: 1;
-      cursor: pointer;
-    }
-    .tabs button[aria-pressed='true'] {
-      background: var(--ak-accent-soft);
-      color: var(--ak-accent-hover);
-      font-weight: 600;
-    }
-    .follow {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--ak-space-2);
-      height: var(--ak-control-h);
-      color: var(--ak-text-dim);
-      cursor: pointer;
-      user-select: none;
-      font-size: var(--ak-fs-sm);
-    }
-    /* Themed checkbox: the platform's default control is a different blue in
-       both themes, so it is replaced by an accent-coloured box drawn from the
-       same tokens as the rest of the kit (webui-visual-system: 控件同源). The
-       tick is an inline SVG so it stays crisp and needs no extra asset. */
-    .follow input {
-      appearance: none;
-      -webkit-appearance: none;
+    /* Every toolbar control keeps its intrinsic width and its label on one
+       line. The search box is the only control allowed to shrink (down to a
+       usable width); the spacer absorbs the leftover space. */
+    .toolbar > * {
       flex: 0 0 auto;
-      margin: 0;
-      width: 16px;
-      height: 16px;
-      box-sizing: border-box;
-      border: 1px solid var(--ak-border-strong);
-      border-radius: 4px;
-      background: var(--ak-surface-2);
-      cursor: pointer;
-      display: inline-grid;
-      place-items: center;
-    }
-    .follow input:hover {
-      border-color: var(--ak-accent);
-    }
-    .follow input:checked {
-      border-color: var(--ak-accent-strong);
-      background-color: var(--ak-accent-strong);
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 6.4 4.6 9 10 3.2' fill='none' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-      background-size: 12px 12px;
-      background-position: center;
-      background-repeat: no-repeat;
-    }
-    .follow input:focus-visible {
-      outline: var(--ak-focus-ring);
-      outline-offset: 2px;
-    }
-    /* Palette switch: the toolbar keeps the surface's own colours — only the
-       log scroller below changes with the selected档. */
-    .palette {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--ak-space-1);
-      color: var(--ak-text-dim);
-      font-size: var(--ak-fs-sm);
       white-space: nowrap;
     }
-    .palette select {
-      height: var(--ak-control-h);
-      padding: 0 var(--ak-space-1);
-      box-sizing: border-box;
-      background: var(--ak-surface-2);
-      color: var(--ak-text);
-      border: 1px solid var(--ak-border);
-      border-radius: var(--ak-radius-sm, 6px);
-      font: inherit;
-      font-size: var(--ak-fs-xs);
-      cursor: pointer;
+    .toolbar > .search-input {
+      flex: 0 1 168px;
+      min-width: 120px;
+    }
+    .toolbar > .spacer {
+      flex: 1 1 auto;
     }
     /* Manual refresh (webui-ui: 暂停跟随时手动刷新) and the copy/download
        pair (webui-ui: 复制 / 下载当前缓冲) share one control look, so the
@@ -629,7 +579,13 @@ export class AkLogViewer extends LitElement {
     const row = document.createElement('div')
     if (e.kind === 'gap') {
       row.className = 'gap-row'
-      row.textContent = `⏭ 跳过 ${e.skipped.toLocaleString()} 行（输出过快，实时流已截断；文件与缓冲完整）`
+      const mark = createIcon('skip', 12)
+      if (mark) row.appendChild(mark)
+      row.appendChild(
+        document.createTextNode(
+          ` 跳过 ${e.skipped.toLocaleString()} 行（输出过快，实时流已截断；文件与缓冲完整）`,
+        ),
+      )
       return row
     }
     row.className = 'row'
@@ -805,14 +761,17 @@ export class AkLogViewer extends LitElement {
     }
   }
 
-  private static readonly PALETTE_LABEL: Record<LogStyle, string> = {
-    black: '终端黑',
-    white: '纸面白',
-    cream: '米黄',
+  private onStreamChange = (e: Event): void => {
+    this.setStream(Number((e.target as AkSegmented).value) as StreamId)
+  }
+
+  private onFollowChange = (e: Event): void => {
+    this.following = (e.target as AkCheckbox).checked
+    if (this.following) this.scrollToBottom()
   }
 
   private onPaletteChange(e: Event): void {
-    const value = (e.target as HTMLSelectElement).value as LogStyle
+    const value = (e.target as AkSelect).value as LogStyle
     if (!(LOG_STYLE_CHOICES as readonly string[]).includes(value)) return
     // Takes effect immediately (the styles key off the reflected attribute)
     // and persists for the next visit (webui-ui: 档位切换即时生效且持久).
@@ -845,36 +804,27 @@ export class AkLogViewer extends LitElement {
   render() {
     return html`
       <div class="toolbar">
-        <div class="tabs" role="group" aria-label="输出流">
-          <button aria-pressed=${this.stream === 0} @click=${() => this.setStream(0)}>stdout</button>
-          <button aria-pressed=${this.stream === 1} @click=${() => this.setStream(1)}>stderr</button>
-        </div>
-        <label class="follow">
-          <input
-            type="checkbox"
-            .checked=${this.following}
-            @change=${(e: Event) => {
-              this.following = (e.target as HTMLInputElement).checked
-              if (this.following) this.scrollToBottom()
-            }}
-          />
-          跟随
-        </label>
-        <label class="palette">
-          配色
-          <select
-            class="palette-select"
-            aria-label="日志配色档位"
-            .value=${this.palette}
-            @change=${this.onPaletteChange}
-          >
-            ${LOG_STYLE_CHOICES.map(
-              (style) => html`<option value=${style} ?selected=${style === this.palette}>
-                ${AkLogViewer.PALETTE_LABEL[style]}
-              </option>`,
-            )}
-          </select>
-        </label>
+        <ak-segmented
+          class="tabs"
+          label="输出流"
+          .options=${STREAM_OPTIONS}
+          .value=${String(this.stream)}
+          @change=${this.onStreamChange}
+        ></ak-segmented>
+        <ak-checkbox
+          class="follow"
+          label="跟随"
+          .checked=${this.following}
+          @change=${this.onFollowChange}
+        ></ak-checkbox>
+        <ak-select
+          class="palette-select"
+          caption="配色"
+          label="日志配色档位"
+          .options=${PALETTE_OPTIONS}
+          .value=${this.palette}
+          @change=${this.onPaletteChange}
+        ></ak-select>
         <button
           class="refresh"
           type="button"
@@ -919,7 +869,7 @@ export class AkLogViewer extends LitElement {
           aria-label="上一处匹配"
           @click=${() => this.jump(-1)}
         >
-          ↑
+          ${icon('arrow-up')}
         </button>
         <button
           class="search-nav next"
@@ -928,7 +878,7 @@ export class AkLogViewer extends LitElement {
           aria-label="下一处匹配"
           @click=${() => this.jump(1)}
         >
-          ↓
+          ${icon('arrow-down')}
         </button>
         <span class="search-count" aria-live="polite"></span>
         <span class="spacer"></span>

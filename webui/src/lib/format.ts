@@ -109,28 +109,6 @@ function formatRunDuration(secs: number | null | undefined): string {
   return `（运行 ${shown}s）`
 }
 
-/** A label for the backend lifecycle states (glyph + word, a11y). */
-export function stateGlyph(state: string): string {
-  switch (state) {
-    case 'running':
-      return '▶'
-    case 'starting':
-      return '◌'
-    case 'stopping':
-      return '◍'
-    case 'backoff':
-      return '↻'
-    case 'exited':
-      return '■'
-    case 'stopped':
-      return '⏹'
-    case 'fatal':
-      return '✖'
-    default:
-      return '•'
-  }
-}
-
 /**
  * Chinese word for a lifecycle slug (webui-ui: 状态展示). The vocabulary is
  * shared by the status badge, the sidebar tooltip/accessible name and the

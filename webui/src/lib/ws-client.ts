@@ -22,9 +22,16 @@ import {
   decodeFrame,
   decodeGapFrame,
   decodeLogFrame,
+  decodeMetricsDoc,
   encodeAction,
 } from './frames.js'
-import { MSG, type PendingDoc, type ProgramInfo, type StatusDoc } from './types.js'
+import {
+  MSG,
+  type MetricsHistoryDoc,
+  type PendingDoc,
+  type ProgramInfo,
+  type StatusDoc,
+} from './types.js'
 
 export type WsState = 'connecting' | 'open' | 'closed'
 
@@ -39,6 +46,12 @@ export interface WsClientHandlers {
   delta(programs: ProgramInfo[], pending?: PendingDoc, removed?: string[], appsGone?: string[]): void
   log(program: string, stream: 0 | 1, text: string): void
   gap(program: string, stream: 0 | 1, skipped: number): void
+  /**
+   * Metrics history. `replace` is the one-off HISTORY frame (the whole
+   * window, also on every reconnect); `append` is a per-tick SAMPLE frame
+   * carrying only the newest points.
+   */
+  metrics(doc: MetricsHistoryDoc, mode: 'replace' | 'append'): void
   error(message: string): void
   stateChange(state: WsState): void
   /**
@@ -203,6 +216,12 @@ export class WsClient {
         }
         return
       }
+      case MSG.METRICS_HISTORY:
+        this.handlers.metrics(decodeMetricsDoc(payload), 'replace')
+        return
+      case MSG.METRICS_SAMPLE:
+        this.handlers.metrics(decodeMetricsDoc(payload), 'append')
+        return
       case MSG.HEARTBEAT:
         return // silence timer already re-armed
       case MSG.ERROR: {

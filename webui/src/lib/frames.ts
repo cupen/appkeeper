@@ -11,7 +11,7 @@
  */
 
 import { decode as msgpackDecode } from '@msgpack/msgpack'
-import { MSG, type LogEntry, type StatusDoc } from './types.js'
+import { MSG, type LogEntry, type MetricsHistoryDoc, type StatusDoc } from './types.js'
 
 async function inflate(data: Uint8Array): Promise<Uint8Array> {
   const ds = new DecompressionStream('deflate')
@@ -42,6 +42,15 @@ export async function decodeFrame(data: Uint8Array): Promise<DecodedFrame> {
 /** Decode a snapshot/status payload (MessagePack) into the shared types. */
 export function decodeDoc<T>(payload: Uint8Array): T {
   return msgpackDecode(payload) as T
+}
+
+/**
+ * Decode a `METRICS_HISTORY` / `METRICS_SAMPLE` payload (MessagePack of the
+ * shared columnar series, src/metrics.rs). Nulls stay null — a missing sample
+ * point must render as a gap, never as 0.
+ */
+export function decodeMetricsDoc(payload: Uint8Array): MetricsHistoryDoc {
+  return msgpackDecode(payload) as MetricsHistoryDoc
 }
 
 /** Full log/gap frame reconstruction for decode helpers. */

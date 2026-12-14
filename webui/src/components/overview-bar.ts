@@ -15,6 +15,15 @@ import type { PendingDoc } from '../lib/types.js'
 import { formatBytes, formatPercent, formatUptime } from '../lib/format.js'
 import { REFRESH_CHOICES_MS, loadRefreshMs, saveRefreshMs, type RefreshMs } from '../lib/prefs.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import type { AkSelect, ControlOption } from './controls.js'
+import './controls.js'
+import './sparkline.js'
+
+/** Refresh-frequency options (webui-ui: 刷新频率控制). */
+const REFRESH_OPTIONS: ControlOption[] = REFRESH_CHOICES_MS.map((ms) => ({
+  value: String(ms),
+  label: `${ms / 1000}s`,
+}))
 import './confirm.js'
 import type { AkConfirm, ConfirmOutcomeDetail } from './confirm.js'
 
@@ -165,8 +174,8 @@ export class AkOverviewBar extends LitElement {
     .bar {
       display: grid;
       grid-template-areas: 'config uptime monitor cpu mem refresh';
-      /* The CPU/memory tracks are floors big enough for label + value + a
-         decorative meter, so no value is squeezed below its content width. */
+      /* The CPU/memory tracks are floors big enough for label + value + the
+         5-minute trend, so no value is squeezed below its content width. */
       grid-template-columns:
         minmax(0, 1fr) max-content max-content
         minmax(150px, 0.85fr) minmax(210px, 1fr) max-content;
@@ -185,18 +194,18 @@ export class AkOverviewBar extends LitElement {
           'config uptime monitor'
           'cpu mem refresh';
         /* Row 1 keeps the config path as the only flexible track (a path may
-           ellipsise). Row 2 gives CPU the stretchy track — its meter absorbs
+           ellipsise). Row 2 gives CPU the stretchy track — its trend absorbs
            the slack — while memory and the refresh control size to content,
            so neither a value nor the refresh selector is ever squeezed out. */
         grid-template-columns: minmax(0, 1fr) max-content max-content;
       }
     }
-    /* Below 900px the two meter bars give way to their numbers: they are
-       decoration (role=presentation), and dropping them is what keeps every
-       metric value and the refresh control inside the row at 820px without
-       an ellipsis. The values themselves never shrink. */
+    /* Below 900px the two trend lines give way to their numbers: they are
+       decoration (aria-hidden inside ak-sparkline), and dropping them is what
+       keeps every metric value and the refresh control inside the row at
+       820px without an ellipsis. The values themselves never shrink. */
     @media (max-width: 899.98px) {
-      .bar .meter {
+      .bar ak-sparkline {
         display: none;
       }
     }
@@ -245,7 +254,7 @@ export class AkOverviewBar extends LitElement {
       flex: 0 0 auto;
     }
     /* A metric value never shrinks: if the track is too tight the label or
-       the decorative meter gives way, not the number
+       the trend gives way, not the number
        (webui-visual-system: 顶栏指标完整显示). */
     .item .v {
       flex: 0 0 auto;
@@ -261,25 +270,13 @@ export class AkOverviewBar extends LitElement {
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .meter {
-      position: relative;
-      flex: 1 1 48px;
-      height: 4px;
+    /* The system trend (webui-ui: 健康摘要条 — 系统走势可见): 96×20 inline,
+       shrinks before any value does and disappears below 900px. */
+    .item ak-sparkline {
+      flex: 0 1 auto;
       min-width: 0;
       align-self: center;
-      border-radius: var(--ak-radius-full);
-      background: var(--ak-surface-3);
-      overflow: hidden;
-    }
-    .meter > span {
-      position: absolute;
-      inset: 0 auto 0 0;
-      border-radius: var(--ak-radius-full);
-      background: var(--ak-accent-strong);
-      transition: width 0.4s var(--ak-ease, ease);
-    }
-    .meter > span[data-hot='true'] {
-      background: var(--ak-signal);
+      margin-left: var(--ak-space-1);
     }
     .refresh {
       grid-area: refresh;
@@ -375,7 +372,7 @@ export class AkOverviewBar extends LitElement {
   }
 
   private onRefreshChange(e: Event): void {
-    const value = Number((e.target as HTMLSelectElement).value) as RefreshMs
+    const value = Number((e.target as AkSelect).value) as RefreshMs
     this.refreshMs = value
     saveRefreshMs(value)
     this.store.setRefreshInterval(value)
@@ -385,10 +382,10 @@ export class AkOverviewBar extends LitElement {
     const { doc } = this.consoleState
     const daemon = doc?.daemon
     const sys = daemon?.system
-    const memPct =
-      sys && sys.mem_total_bytes > 0
-        ? Math.min(100, (sys.mem_used_bytes / sys.mem_total_bytes) * 100)
-        : null
+    // The daemon's retained system window (design D2/D6): a fresh daemon has
+    // no points yet, and the sparkline then shows its placeholder instead of a
+    // flat zero line (webui-ui: 无历史时不伪造).
+    const sysSeries = this.store.metrics?.system ?? null
     const pending = this.consoleState.doc?.pending
     const pendingCount = this.devMode ? 0 : this.pendingCount()
     const flash = this.store.flash
@@ -451,27 +448,27 @@ export class AkOverviewBar extends LitElement {
         <span class="item cpu">
           <span class="k">系统 CPU</span>
           <span class="v">${formatPercent(sys?.cpu_percent ?? null)}</span>
-          <span class="meter" role="presentation"
-            ><span data-hot=${(sys?.cpu_percent ?? 0) > 75} style=${`width:${sys?.cpu_percent ?? 0}%`}></span
-          ></span>
+          <ak-sparkline .values=${sysSeries?.cpu ?? []} .ts=${sysSeries?.ts ?? []}></ak-sparkline>
         </span>
         <span class="item mem">
           <span class="k">系统内存</span>
           <span class="v">
             ${sys ? `${formatBytes(sys.mem_used_bytes)} / ${formatBytes(sys.mem_total_bytes)}` : '—'}
           </span>
-          <span class="meter" role="presentation"
-            ><span data-hot=${(memPct ?? 0) > 90} style=${`width:${memPct ?? 0}%`}></span
-          ></span>
+          <ak-sparkline
+            .values=${sysSeries?.mem_used ?? []}
+            .ts=${sysSeries?.ts ?? []}
+          ></ak-sparkline>
         </span>
-        <span class="refresh">
-          <label for="refresh-select">刷新</label>
-          <select id="refresh-select" .value=${String(this.refreshMs)} @change=${this.onRefreshChange}>
-            ${REFRESH_CHOICES_MS.map(
-              (ms) => html`<option value=${ms} ?selected=${ms === this.refreshMs}>${ms / 1000}s</option>`,
-            )}
-          </select>
-        </span>
+        <ak-select
+          class="refresh"
+          id="refresh-select"
+          caption="刷新"
+          label="刷新频率"
+          .options=${REFRESH_OPTIONS}
+          .value=${String(this.refreshMs)}
+          @change=${this.onRefreshChange}
+        ></ak-select>
       </div>
       <ak-confirm @ak-confirm=${this.onConfirm}></ak-confirm>
     `

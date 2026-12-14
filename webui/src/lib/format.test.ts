@@ -7,7 +7,6 @@ import {
   formatRate,
   formatUptime,
   formatWindow,
-  stateGlyph,
   stateLabel,
 } from './format.js'
 
@@ -88,13 +87,6 @@ describe('format', () => {
       formatLastExit({ last_exit_code: null, last_exit_duration_secs: null }),
     ).toBeNull()
     expect(formatLastExit({})).toBeNull()
-  })
-
-  it('gives every lifecycle state a distinct glyph', () => {
-    const states = ['starting', 'running', 'stopping', 'backoff', 'exited', 'stopped', 'fatal']
-    const glyphs = new Set(states.map(stateGlyph))
-    expect(glyphs.size).toBe(states.length)
-    expect(stateGlyph('unknown-state')).toBe('•')
   })
 
   it('maps every lifecycle state to its Chinese word', () => {

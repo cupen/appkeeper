@@ -7,6 +7,8 @@
 
 import { describe, expect, it } from 'vitest'
 import { AkOverviewBar } from './overview-bar.js'
+import type { ConsoleStore } from '../lib/store.js'
+import type { StatusDoc, SystemSeries } from '../lib/types.js'
 
 function css(): string {
   return (AkOverviewBar.styles as unknown as { cssText: string }).cssText
@@ -83,5 +85,87 @@ describe('overview bar layout (webui-visual-system: 顶栏指标完整显示)', 
       )
       expect(new Set(rows).size).toBe(1)
     }
+  })
+})
+
+// -- webui-overview-redesign 4.3: system trends in the bar ------------------
+
+/** A daemon snapshot: the bar reads the system values from here. */
+function doc(): StatusDoc {
+  return {
+    daemon: {
+      version: '0.1.0',
+      build: {
+        git_commit: '02d37e02dedc',
+        built_at: '2026-01-01T00:00:00Z',
+        target: 'x86_64-unknown-linux-gnu',
+        rustc: 'rustc 1.90.0 (0000000 2026-01-01)',
+      },
+      socket: '/tmp/ak.sock',
+      port: 9877,
+      apps: 1,
+      system: { cpu_percent: 12.5, mem_used_bytes: 2_147_483_648, mem_total_bytes: 8_589_934_592 },
+      monitor_interval: 1,
+      uptime_secs: 90,
+      config_source: '/tmp/appkeeper.toml',
+      log_buffer_lines: 1000,
+    },
+    pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
+    programs: [],
+  }
+}
+
+function series(): SystemSeries {
+  return { ts: [1_000, 2_000], cpu: [1, null], mem_used: [1, 2], mem_total: [9, 9] }
+}
+
+/** Stub store: the bar only reads the snapshot + the metrics window. */
+function bar(history: SystemSeries | null) {
+  const store = {
+    getSnapshot: () => ({ doc: doc(), transport: 'live' as const, mode: 'daemon' as const }),
+    subscribe: () => () => {},
+    start: () => {},
+    metrics: history === null ? null : { seq: 2, step_ms: 1_000, system: history, programs: [] },
+    flash: null,
+  } as unknown as ConsoleStore
+  const el = document.createElement('ak-overview-bar') as AkOverviewBar
+  el.store = store
+  document.body.appendChild(el)
+  return el
+}
+
+describe('overview bar system trends (webui-overview-redesign 4.3)', () => {
+  it('draws the system CPU and memory trend from the retained history', async () => {
+    const el = bar(series())
+    await el.updateComplete
+    const cpu = el.shadowRoot!.querySelector('.item.cpu ak-sparkline')!
+    const mem = el.shadowRoot!.querySelector('.item.mem ak-sparkline')!
+    expect(cpu.getAttribute('data-empty')).toBe('false')
+    expect(cpu.getAttribute('data-points')).toBe('2')
+    expect(mem.getAttribute('data-empty')).toBe('false')
+    // The values themselves stay readable text next to the decoration.
+    expect(el.shadowRoot!.textContent).toContain('12.5%')
+    expect(el.shadowRoot!.textContent).toContain('2.0 GiB / 8.0 GiB')
+    el.remove()
+  })
+
+  it('shows a placeholder — never a zero line — without history (无历史时不伪造)', async () => {
+    const el = bar(null)
+    await el.updateComplete
+    for (const spark of el.shadowRoot!.querySelectorAll('ak-sparkline')) {
+      expect(spark.getAttribute('data-empty')).toBe('true')
+      expect(spark.shadowRoot!.querySelector('path.line')).toBeNull()
+      expect(spark.shadowRoot!.textContent).toContain('无历史')
+    }
+    // The metric values are still there: only the trend is unavailable.
+    expect(el.shadowRoot!.textContent).toContain('12.5%')
+    el.remove()
+  })
+
+  it('hides the decorative trends below 900px instead of squeezing a value', () => {
+    const text = css()
+    expect(text).toMatch(/@media \(max-width: 899\.98px\)[\s\S]{0,200}\.bar ak-sparkline \{\s*display: none/)
+    // The old decorative meter is gone (replaced by the real trend line).
+    expect(text).not.toContain('.meter')
   })
 })

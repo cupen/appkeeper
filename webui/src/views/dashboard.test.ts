@@ -232,7 +232,7 @@ describe('dashboard (global program table)', () => {
     expect(el.shadowRoot!.querySelector('li[data-state]')).toBeNull()
     const t = table(el)
     expect(t.shadowRoot!.querySelector('.table-head .rate-select')).not.toBeNull()
-    expect(t.shadowRoot!.querySelectorAll('select.rate-select')).toHaveLength(1)
+    expect(t.shadowRoot!.querySelectorAll('ak-select.rate-select')).toHaveLength(1)
     store.stop()
     el.remove()
   })

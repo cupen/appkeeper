@@ -124,8 +124,9 @@ describe('ak-console-tree', () => {
   it('keeps long and short names on one fixed row height with ellipsis', async () => {
     const el = await mount()
     const styles = cssText()
-    // One control-height row for every program regardless of name length.
-    expect(styles).toMatch(/a\.prog\s*\{[^}]*min-height:\s*var\(--ak-control-h/)
+    // One 28px row for every program regardless of name length — the same
+    // band as a program table row (webui-visual-system: 行高紧凑一致).
+    expect(styles).toMatch(/a\.prog\s*\{[^}]*min-height:\s*var\(--ak-row-h/)
     // Names are single line and truncate; the row cannot grow.
     expect(styles).toMatch(/a\.prog \.name\s*\{[^}]*white-space:\s*nowrap/)
     expect(styles).toMatch(/a\.prog \.name\s*\{[^}]*text-overflow:\s*ellipsis/)

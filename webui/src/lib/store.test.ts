@@ -1,7 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConsoleStore } from './store.js'
-import { MSG, type ConsoleMode, type ProgramInfo, type StatusDoc } from './types.js'
+import {
+  MSG,
+  type ConsoleMode,
+  type MetricsHistoryDoc,
+  type ProgramInfo,
+  type ProgramSeries,
+  type StatusDoc,
+} from './types.js'
 import { encode } from '@msgpack/msgpack'
 
 class FakeWebSocket {
@@ -455,6 +462,109 @@ describe('store', () => {
     store.clearActionOutcomes()
     expect(store.actionOutcomes).toHaveLength(0)
     store.stop()
+  })
+
+  // -- webui-overview-redesign 3.4: metrics history cache -------------------
+
+  /** A metrics frame body: one program ('web') plus the system series. */
+  function metricsDoc(seq: number, ts: number[]): MetricsHistoryDoc {
+    const series: ProgramSeries = {
+      name: 'web',
+      ts,
+      cpu: ts.map((_, i) => (i === 0 ? null : 1.5)),
+      mem: ts.map(() => 2048),
+      log_ts: ts,
+      out: ts.map(() => 3),
+      err: ts.map(() => 0),
+    }
+    return {
+      seq,
+      step_ms: 1000,
+      system: {
+        ts,
+        cpu: ts.map(() => 1),
+        mem_used: ts.map(() => 2),
+        mem_total: ts.map(() => 3),
+      },
+      programs: [series],
+    }
+  }
+
+  it('replaces on a history frame and appends sample points, bounded to 300', async () => {
+    const { store, ws } = openStore()
+    ws.serverFrame(frameFor(MSG.METRICS_HISTORY, encode(metricsDoc(1, [1_000, 2_000]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metrics!.seq).toBe(1)
+    expect(store.metricsFor('web')!.ts).toEqual([1_000, 2_000])
+    expect(store.metricsFor('web')!.cpu).toEqual([null, 1.5])
+    expect(store.metrics!.system.ts).toEqual([1_000, 2_000])
+
+    // A SAMPLE frame appends its single point to every series.
+    ws.serverFrame(frameFor(MSG.METRICS_SAMPLE, encode(metricsDoc(2, [3_000]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metricsFor('web')!.ts).toEqual([1_000, 2_000, 3_000])
+    expect(store.metricsFor('web')!.log_ts).toEqual([1_000, 2_000, 3_000])
+    expect(store.metrics!.system.ts).toEqual([1_000, 2_000, 3_000])
+    expect(store.metrics!.seq).toBe(2)
+
+    // A racing tick (timestamp already cached) never duplicates a point.
+    ws.serverFrame(frameFor(MSG.METRICS_SAMPLE, encode(metricsDoc(2, [3_000]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metricsFor('web')!.ts).toEqual([1_000, 2_000, 3_000])
+
+    // A new HISTORY frame replaces the window wholesale (reconnect resync).
+    ws.serverFrame(frameFor(MSG.METRICS_HISTORY, encode(metricsDoc(4, [9_000]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metricsFor('web')!.ts).toEqual([9_000])
+
+    // Bounded: 320 points keep only the newest 300.
+    const many = Array.from({ length: 320 }, (_, i) => 10_000 + i)
+    ws.serverFrame(frameFor(MSG.METRICS_HISTORY, encode(metricsDoc(5, many) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metricsFor('web')!.ts).toHaveLength(300)
+    expect(store.metricsFor('web')!.ts[0]).toBe(10_020)
+    store.stop()
+  })
+
+  it('drops the series of a program removed through a STATUS delta', async () => {
+    const { store, ws } = openStore()
+    ws.serverFrame(frameFor(MSG.SNAPSHOT, encode(doc([prog('web')]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    ws.serverFrame(frameFor(MSG.METRICS_HISTORY, encode(metricsDoc(1, [1_000]) as never)))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metricsFor('web')).not.toBeNull()
+
+    const payload = JSON.stringify({ programs: [], removed: ['web'] })
+    ws.serverFrame(frameFor(MSG.STATUS, new TextEncoder().encode(payload) as never))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.metricsFor('web')).toBeNull()
+    store.stop()
+  })
+
+  it('refetches the whole history per poll tick when the socket is down', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockImplementation((url: string) =>
+      Promise.resolve({
+        ok: true,
+        json: async () => (url === '/api/overview' ? doc([prog('a')]) : metricsDoc(7, [1_000])),
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { store, ws } = openStore()
+    ws.serverFrame(frameFor(MSG.SNAPSHOT, encode(doc([prog('a')]) as never)))
+    await vi.advanceTimersByTimeAsync(1)
+    ws.serverClose()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(store.getSnapshot().transport).toBe('poll')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(fetchMock).toHaveBeenCalledWith('/api/metrics/history', {
+      credentials: 'same-origin',
+    })
+    expect(store.metricsFor('web')!.ts).toEqual([1_000])
+    // A non-history answer (no seq) is never cached.
+    expect(store.metricsFor('a')).toBeNull()
+    store.stop()
+    vi.useRealTimers()
   })
 
   it('removeProgram() posts to the standalone removal endpoint and drops the row', async () => {

@@ -23,7 +23,17 @@ import {
 } from './api.js'
 import { bootstrap } from './bootstrap.js'
 import { loadRefreshMs, saveRefreshMs, type RefreshMs } from './prefs.js'
-import type { ConsoleMode, PendingDoc, ProgramInfo, StatusDoc, StreamId } from './types.js'
+import {
+  HISTORY_POINTS,
+  type ConsoleMode,
+  type MetricsHistoryDoc,
+  type PendingDoc,
+  type ProgramInfo,
+  type ProgramSeries,
+  type StatusDoc,
+  type StreamId,
+  type SystemSeries,
+} from './types.js'
 import { WsClient, type WsState } from './ws-client.js'
 import type { ReactiveController, ReactiveControllerHost } from 'lit'
 
@@ -74,6 +84,129 @@ function actionKey(program: string, action: string): string {
   return `${program}\u0000${action}`
 }
 
+/** An empty series (before the first frame for that program). */
+function emptySeries(name: string): ProgramSeries {
+  return { name, ts: [], cpu: [], mem: [], log_ts: [], out: [], err: [] }
+}
+
+/** Keep only the newest `HISTORY_POINTS` points (the window is bounded). */
+function trimSeries(s: ProgramSeries): ProgramSeries {
+  const cut = Math.max(0, s.ts.length - HISTORY_POINTS)
+  const logCut = Math.max(0, s.log_ts.length - HISTORY_POINTS)
+  return {
+    name: s.name,
+    ts: s.ts.slice(cut),
+    cpu: s.cpu.slice(cut),
+    mem: s.mem.slice(cut),
+    log_ts: s.log_ts.slice(logCut),
+    out: s.out.slice(logCut),
+    err: s.err.slice(logCut),
+  }
+}
+
+/** A HISTORY frame replaces the whole window (design D6). */
+function normalizeHistory(doc: MetricsHistoryDoc): MetricsHistoryDoc {
+  const cut = Math.max(0, doc.system.ts.length - HISTORY_POINTS)
+  return {
+    seq: doc.seq,
+    step_ms: doc.step_ms,
+    system: {
+      ts: doc.system.ts.slice(cut),
+      cpu: doc.system.cpu.slice(cut),
+      mem_used: doc.system.mem_used.slice(cut),
+      mem_total: doc.system.mem_total.slice(cut),
+    },
+    programs: [...doc.programs]
+      .map(trimSeries)
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  }
+}
+
+/**
+ * Append a SAMPLE frame's points. Points are keyed by timestamp: a point at or
+ * before the last cached one is a racing tick, not new data (the server's
+ * incremental window can overlap by one tick).
+ */
+function appendSeries(current: ProgramSeries | undefined, incoming: ProgramSeries): ProgramSeries {
+  const base = current ?? emptySeries(incoming.name)
+  const lastTs = base.ts[base.ts.length - 1]
+  const lastLogTs = base.log_ts[base.log_ts.length - 1]
+  const ts: number[] = []
+  const cpu: (number | null)[] = []
+  const mem: (number | null)[] = []
+  const logTs: number[] = []
+  const out: (number | null)[] = []
+  const err: (number | null)[] = []
+  for (let i = 0; i < incoming.ts.length; i++) {
+    const t = incoming.ts[i]!
+    if (lastTs !== undefined && t <= lastTs) continue
+    ts.push(t)
+    cpu.push(incoming.cpu[i] ?? null)
+    mem.push(incoming.mem[i] ?? null)
+  }
+  for (let i = 0; i < incoming.log_ts.length; i++) {
+    const t = incoming.log_ts[i]!
+    if (lastLogTs !== undefined && t <= lastLogTs) continue
+    logTs.push(t)
+    out.push(incoming.out[i] ?? null)
+    err.push(incoming.err[i] ?? null)
+  }
+  return trimSeries({
+    name: base.name || incoming.name,
+    ts: [...base.ts, ...ts],
+    cpu: [...base.cpu, ...cpu],
+    mem: [...base.mem, ...mem],
+    log_ts: [...base.log_ts, ...logTs],
+    out: [...base.out, ...out],
+    err: [...base.err, ...err],
+  })
+}
+
+/** Append a SAMPLE frame to the cached window (system series included). */
+function appendSystem(current: SystemSeries, incoming: SystemSeries): SystemSeries {
+  const last = current.ts[current.ts.length - 1]
+  const ts: number[] = []
+  const cpu: (number | null)[] = []
+  const memUsed: number[] = []
+  const memTotal: number[] = []
+  for (let i = 0; i < incoming.ts.length; i++) {
+    const t = incoming.ts[i]!
+    if (last !== undefined && t <= last) continue
+    ts.push(t)
+    cpu.push(incoming.cpu[i] ?? null)
+    memUsed.push(incoming.mem_used[i] ?? 0)
+    memTotal.push(incoming.mem_total[i] ?? 0)
+  }
+  const merged: SystemSeries = {
+    ts: [...current.ts, ...ts],
+    cpu: [...current.cpu, ...cpu],
+    mem_used: [...current.mem_used, ...memUsed],
+    mem_total: [...current.mem_total, ...memTotal],
+  }
+  const cut = Math.max(0, merged.ts.length - HISTORY_POINTS)
+  return {
+    ts: merged.ts.slice(cut),
+    cpu: merged.cpu.slice(cut),
+    mem_used: merged.mem_used.slice(cut),
+    mem_total: merged.mem_total.slice(cut),
+  }
+}
+
+function appendHistory(
+  current: MetricsHistoryDoc | null,
+  incoming: MetricsHistoryDoc,
+): MetricsHistoryDoc {
+  if (!current) return normalizeHistory(incoming)
+  const byName = new Map(current.programs.map((s) => [s.name, s]))
+  for (const s of incoming.programs) byName.set(s.name, appendSeries(byName.get(s.name), s))
+  return {
+    seq: incoming.seq,
+    step_ms: incoming.step_ms,
+    system: appendSystem(current.system, incoming.system),
+    programs: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
+  }
+}
+
 export type LogListener = (frame: { program: string; stream: StreamId; text: string }) => void
 
 function wsUrl(): string {
@@ -83,6 +216,12 @@ function wsUrl(): string {
 
 export class ConsoleStore {
   private doc: StatusDoc | null = null
+  /**
+   * The retained metrics window (design D6). Deliberately outside `doc`: the
+   * status projection is shared with `/v1` and must not grow history fields.
+   * A HISTORY frame replaces it, a SAMPLE frame appends one point per series.
+   */
+  private metricsDoc: MetricsHistoryDoc | null = null
   private transport: Transport = 'connecting'
   /** `daemon` until `/api/mode` proves otherwise (spec: 未知/失败按 daemon). */
   private mode: ConsoleMode = 'daemon'
@@ -135,6 +274,7 @@ export class ConsoleStore {
       delta: (programs, pending, removed, appsGone) => {
         if (!this.doc) return
         this.mergeDelta(programs, removed)
+        this.dropMetrics(removed)
         if (appsGone?.length) {
           // A removed app record is authoritative even when it declared no
           // programs (nothing to drop from the projection) — remember it so
@@ -150,6 +290,12 @@ export class ConsoleStore {
       },
       gap: (program, stream, skipped) => {
         for (const g of this.gapListeners) g(program, stream, skipped)
+      },
+      metrics: (doc, mode) => {
+        // Points always enter the ring — display throttling only shapes the
+        // render cadence, never the history granularity (design D6).
+        this.metricsDoc = mode === 'replace' ? normalizeHistory(doc) : appendHistory(this.metricsDoc, doc)
+        this.emit()
       },
       error: () => {
         /* frame-level errors surface as logs; nothing actionable */
@@ -198,6 +344,16 @@ export class ConsoleStore {
   /** The serving host; `daemon` until the `/api/mode` probe resolves. */
   get consoleMode(): ConsoleMode {
     return this.mode
+  }
+
+  /** The retained metrics window (`null` before the first history frame). */
+  get metrics(): MetricsHistoryDoc | null {
+    return this.metricsDoc
+  }
+
+  /** One program's metrics series, or `null` when no history covers it. */
+  metricsFor(program: string): ProgramSeries | null {
+    return this.metricsDoc?.programs.find((s) => s.name === program) ?? null
   }
 
   /**
@@ -522,6 +678,33 @@ export class ConsoleStore {
     }
   }
 
+  /** Drop series of removed programs (the projection drops the rows). */
+  private dropMetrics(removed: string[] | undefined): void {
+    if (!this.metricsDoc || !removed?.length) return
+    const gone = new Set(removed)
+    const kept = this.metricsDoc.programs.filter((s) => !gone.has(s.name))
+    if (kept.length === this.metricsDoc.programs.length) return
+    this.metricsDoc = { ...this.metricsDoc, programs: kept }
+  }
+
+  /**
+   * Degraded transport: no WS frames arrive, so refetch the whole history per
+   * poll tick (design D5 — loopback plus gzip is enough). A malformed answer
+   * (a stubbed non-history endpoint) is ignored rather than cached.
+   */
+  private async refreshMetrics(): Promise<void> {
+    try {
+      const doc = await apiJson<MetricsHistoryDoc>('/api/metrics/history')
+      if (!doc || typeof doc.seq !== 'number' || !doc.system || !Array.isArray(doc.programs)) {
+        return
+      }
+      this.metricsDoc = normalizeHistory(doc)
+      this.emit()
+    } catch {
+      /* the transport banner already reports the outage */
+    }
+  }
+
   private async pollOnce(): Promise<void> {
     try {
       const res = await apiFetch('/api/overview')
@@ -538,6 +721,9 @@ export class ConsoleStore {
       // Polling succeeded → the backend is reachable (degraded but alive).
       if (this.transport !== 'live') this.setTransport('poll')
       this.emit()
+      // No WS frames arrive while degraded, so the history is refetched per
+      // tick (design D5). Only a reachable backend is asked.
+      void this.refreshMetrics()
     } catch {
       this.setTransport('offline')
       this.emit()

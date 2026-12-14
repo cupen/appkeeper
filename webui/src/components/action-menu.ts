@@ -1,8 +1,8 @@
 /**
  * Unified program action menu (webui-ui: 程序操作菜单).
  *
- * One component serves every entry point — row right-click, the ⋯ trigger
- * button and the keyboard Menu key all open the same floating layer, so the
+ * One component serves every entry point — row right-click, the row-tail
+ * trigger button and the keyboard Menu key all open the same floating layer, so the
  * state machine, confirmation step and action colours cannot drift between
  * surfaces (design D1):
  *
@@ -25,7 +25,8 @@
  *   (`--ak-status-done*`), restart amber (`--ak-status-working*`), stop red
  *   (`--ak-status-failed*`). Custom actions are neutral — they never borrow a
  *   lifecycle action colour. Colour is never the only channel — every item
- *   keeps its action word and a shape-distinct glyph (▶/⟳/■/⚙).
+ *   keeps its action word and a shape-distinct inline SVG glyph
+ *   (play / restart / stop / cog).
  */
 
 import { LitElement, css, html, nothing } from 'lit'
@@ -33,6 +34,7 @@ import { customElement, property, state } from 'lit/decorators.js'
 import { consoleStore, type ConsoleStore } from '../lib/store.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import { icon } from './icons.js'
 
 export type ProgramAction = 'start' | 'stop' | 'restart'
 export type MenuPhase = 'closed' | 'open' | 'confirming' | 'busy'
@@ -46,11 +48,11 @@ export const ACTION_LABEL: Record<ProgramAction, string> = {
   restart: '重启',
 }
 
-/** Shape-distinct glyphs so the three actions survive greyscale. */
+/** Shape-distinct icon names so the three actions survive greyscale. */
 export const ACTION_ICON: Record<ProgramAction, string> = {
-  start: '▶',
-  restart: '⟳',
-  stop: '■',
+  start: 'play',
+  restart: 'restart',
+  stop: 'stop',
 }
 
 /**
@@ -70,7 +72,7 @@ export function actionsFor(state: string): ProgramAction[] {
  * Whether a program has any menu at all (design D3): either a lifecycle
  * verb matches its state, or it declares custom actions — which every state
  * offers, including the transitional ones. Surfaces use this (not
- * {@link actionsFor}) to decide whether the ⋯ trigger exists.
+ * {@link actionsFor}) to decide whether the row-tail trigger exists.
  */
 export function hasMenuActions(
   p: Pick<ProgramInfo, 'state' | 'actions'>,
@@ -78,8 +80,8 @@ export function hasMenuActions(
   return actionsFor(p.state).length > 0 || (p.actions?.length ?? 0) > 0
 }
 
-/** Custom action glyph: neutral, distinct from the three lifecycle shapes. */
-export const CUSTOM_ACTION_ICON = '⚙'
+/** Custom action icon: neutral, distinct from the three lifecycle shapes. */
+export const CUSTOM_ACTION_ICON = 'cog'
 
 export interface ProgramActionResultDetail {
   ok: boolean
@@ -114,6 +116,16 @@ export class AkActionMenu extends LitElement {
   private detachCloseListeners: (() => void) | null = null
   /** `performance.now()` of the last close; drives the click-through guard. */
   private closedAt = -Infinity
+  /**
+   * Portal host in `<body>` (design D11). The overlay is `position: fixed`,
+   * which is only measured against the viewport while no ancestor establishes
+   * a containing block — a scrolling table, an animated route wrapper or a
+   * transformed shell would otherwise clip the menu or grow the page's
+   * scrollWidth. Rendering through a body-level shadow host keeps the
+   * element's place in the template tree (events, `@query`, focus return)
+   * while its pixels live at the top of the document.
+   */
+  private portal: HTMLDivElement | null = null
 
   static styles = css`
     /* Inner scrollers share the page's scrollbar look (控件同源). */
@@ -299,6 +311,52 @@ export class AkActionMenu extends LitElement {
     }
   `
 
+  protected createRenderRoot(): HTMLElement | DocumentFragment {
+    const host = document.createElement('div')
+    host.setAttribute('data-ak-action-menu-portal', '')
+    document.body.appendChild(host)
+    this.portal = host
+    // The component styles no longer reach this element (they live on the
+    // portal), so keep it out of its parent's layout explicitly: otherwise the
+    // zero-height element would add a flex gap after the log viewer.
+    this.style.display = 'contents'
+    const root = host.attachShadow({ mode: 'open' })
+    // Overriding createRenderRoot also skips LitElement's own style adoption,
+    // so the component styles are attached here — otherwise the overlay would
+    // render as an unstyled block (no `position: fixed`).
+    for (const style of (this.constructor as typeof AkActionMenu).elementStyles) {
+      const el = document.createElement('style')
+      // A css`` result in the browser; the constructable-sheet branch only
+      // exists for environments that cannot adopt a <style> element.
+      el.textContent = (style as unknown as { cssText?: string }).cssText ?? ''
+      root.appendChild(el)
+    }
+    return root
+  }
+
+  connectedCallback(): void {
+    super.connectedCallback()
+    // Re-attach the single portal host after a re-mount (a route change
+    // unmounts and remounts the owning surface).
+    if (this.portal && !this.portal.isConnected) document.body.appendChild(this.portal)
+  }
+
+  disconnectedCallback(): void {
+    this.detachCloseListeners?.()
+    this.detachCloseListeners = null
+    this.portal?.remove()
+    super.disconnectedCallback()
+  }
+
+  /**
+   * The shadow root the overlay renders into. It lives on the body-level
+   * portal host, not on this element, so consumers (and the browser e2e
+   * script) read `overlayRoot` instead of `shadowRoot`.
+   */
+  get overlayRoot(): ShadowRoot {
+    return this.renderRoot as ShadowRoot
+  }
+
   /** True while any visible phase is active (open / confirming / busy). */
   get isOpen(): boolean {
     return this.phase !== 'closed'
@@ -351,7 +409,7 @@ export class AkActionMenu extends LitElement {
     this.confirmAction = action
     this.phase = 'confirming'
     this.updateComplete.then(() => {
-      this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus()
+      this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus({ preventScroll: true })
     })
   }
 
@@ -385,7 +443,9 @@ export class AkActionMenu extends LitElement {
     this.detachCloseListeners?.()
     this.detachCloseListeners = null
     this.closedAt = performance.now()
-    this.trigger?.focus()
+    // Never scroll the surface while handing focus back: the menu must not
+    // move the page (webui-ui: 不位移页面).
+    this.trigger?.focus({ preventScroll: true })
     this.trigger = null
     this.dispatchEvent(
       new CustomEvent<MenuToggleDetail>('menu-toggle', {
@@ -439,9 +499,11 @@ export class AkActionMenu extends LitElement {
 
   private focusFirstItem(): void {
     // Focus goes to the first *enabled* item; the DOM query runs after the
-    // phase render via updateComplete in the caller paths.
+    // phase render via updateComplete in the caller paths. `preventScroll` is
+    // load-bearing: a scroll-into-view would fire the scroll listener that
+    // closes the menu (and shift the page while it opens).
     this.updateComplete.then(() => {
-      this.itemButtons().find((b) => !b.disabled)?.focus()
+      this.itemButtons().find((b) => !b.disabled)?.focus({ preventScroll: true })
     })
   }
 
@@ -523,7 +585,7 @@ export class AkActionMenu extends LitElement {
     this.confirmAction = null
     this.phase = 'confirming'
     this.updateComplete.then(() => {
-      this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus()
+      this.renderRoot.querySelector<HTMLButtonElement>('.confirm-action')?.focus({ preventScroll: true })
     })
   }
 
@@ -659,7 +721,7 @@ export class AkActionMenu extends LitElement {
           ?disabled=${busy}
           @click=${() => this.choose(action)}
         >
-          <span class="icon" aria-hidden="true">${ACTION_ICON[action]}</span>
+          <span class="icon" aria-hidden="true">${icon(ACTION_ICON[action]!)}</span>
           <span>${ACTION_LABEL[action]}</span>
         </button>`,
       )}
@@ -678,7 +740,7 @@ export class AkActionMenu extends LitElement {
           ?disabled=${busy}
           @click=${() => this.chooseCustom(a.name)}
         >
-          <span class="icon" aria-hidden="true">${CUSTOM_ACTION_ICON}</span>
+          <span class="icon" aria-hidden="true">${icon(CUSTOM_ACTION_ICON)}</span>
           <span>${busy && this.busyAction === a.name ? '执行中…' : a.name}</span>
         </button>`,
       )}

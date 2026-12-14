@@ -8,8 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '../views/program-detail.js'
 import type { AkProgramDetail } from '../views/program-detail.js'
 import type { AkActionMenu } from '../components/action-menu.js'
+import type { AkRateBars } from '../components/rate-bars.js'
 import type { ConsoleStore } from '../lib/store.js'
-import type { ProgramActionInfo, ProgramInfo, StatusDoc } from '../lib/types.js'
+import type { ProgramActionInfo, ProgramInfo, ProgramSeries, StatusDoc } from '../lib/types.js'
 
 function program(overrides: Partial<ProgramInfo> = {}): ProgramInfo {
   return {
@@ -64,8 +65,15 @@ function doc(p: ProgramInfo): StatusDoc {
   }
 }
 
-/** Store stub: the detail page only reads the snapshot + running states. */
-function stubStore(p: ProgramInfo, running: (action: string) => boolean = () => false) {
+/**
+ * Store stub: the detail page reads the snapshot, the running states and the
+ * retained metrics series (`null` = no history, the placeholder case).
+ */
+function stubStore(
+  p: ProgramInfo,
+  running: (action: string) => boolean = () => false,
+  series: ProgramSeries | null = null,
+) {
   const runAction = vi.fn().mockResolvedValue(null)
   const store = {
     getSnapshot: () => ({ doc: doc(p), transport: 'live' as const }),
@@ -73,6 +81,7 @@ function stubStore(p: ProgramInfo, running: (action: string) => boolean = () => 
     start: () => {},
     isActionRunning: (_program: string, action: string) => running(action),
     runAction,
+    metricsFor: () => series,
   } as unknown as ConsoleStore
   return { store, runAction }
 }
@@ -93,8 +102,9 @@ describe('ak-program-detail custom actions', () => {
   async function mount(
     p: ProgramInfo,
     running?: (action: string) => boolean,
+    series?: ProgramSeries | null,
   ): Promise<{ el: AkProgramDetail; runAction: ReturnType<typeof vi.fn> }> {
-    const { store, runAction } = stubStore(p, running)
+    const { store, runAction } = stubStore(p, running, series)
     const el = document.createElement('ak-program-detail') as AkProgramDetail
     el.store = store
     el.app = p.app
@@ -144,10 +154,10 @@ describe('ak-program-detail custom actions', () => {
     await el.updateComplete
 
     const menu = el.shadowRoot!.querySelector('ak-action-menu') as AkActionMenu
-    const confirm = menu.shadowRoot!.querySelector<HTMLButtonElement>('.confirm-action')!
+    const confirm = menu.overlayRoot.querySelector<HTMLButtonElement>('.confirm-action')!
     expect(confirm.dataset.kind).toBe('action')
-    expect(menu.shadowRoot!.textContent).toContain('web.rebuild')
-    expect(menu.shadowRoot!.textContent).toContain('make -j4')
+    expect(menu.overlayRoot.textContent).toContain('web.rebuild')
+    expect(menu.overlayRoot.textContent).toContain('make -j4')
     expect(runAction).not.toHaveBeenCalled()
 
     confirm.click()
@@ -298,5 +308,96 @@ describe('standalone program removal confirmation (design D5)', () => {
     expect(setFlash).toHaveBeenCalledWith('program[serve] removed; no apply needed', true)
     expect(nativeConfirm).not.toHaveBeenCalled()
     expect(location.pathname).toBe('/')
+  })
+})
+
+// -- webui-overview-redesign 4.2: the metrics panel -------------------------
+
+describe('ak-program-detail metrics panel (webui-overview-redesign 4.2)', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+    vi.restoreAllMocks()
+    localStorage.clear()
+  })
+
+  function series(): ProgramSeries {
+    return {
+      name: 'web',
+      ts: [1_000, 2_000, 3_000],
+      cpu: [1, null, 3],
+      mem: [10, null, 30],
+      log_ts: [2_000, 3_000],
+      out: [4, 5],
+      err: [0, 2],
+    }
+  }
+
+  async function mountDetail(s: ProgramSeries | null): Promise<AkProgramDetail> {
+    const { store } = stubStore(program(), () => false, s)
+    const el = document.createElement('ak-program-detail') as AkProgramDetail
+    el.store = store
+    el.app = 'demo'
+    el.program = 'web'
+    document.body.appendChild(el)
+    await el.updateComplete
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+    return el
+  }
+
+  function cells(el: AkProgramDetail): HTMLLIElement[] {
+    return [...el.shadowRoot!.querySelectorAll<HTMLLIElement>('.metrics > li')]
+  }
+
+  it('holds the four facts plus the three trend cells (指标面板含走势)', async () => {
+    const el = await mountDetail(series())
+    const list = cells(el)
+    expect(list).toHaveLength(7)
+    expect(list.slice(0, 4).map((c) => c.querySelector('.k')!.textContent)).toEqual([
+      'PID',
+      '运行时长',
+      '退出 / 重启',
+      '健康',
+    ])
+    expect(list.slice(4).map((c) => c.getAttribute('data-metric'))).toEqual(['cpu', 'mem', 'log'])
+    for (const cell of list.slice(4)) {
+      // Every trend cell renders the last five minutes' line (decorative svg).
+      expect(cell.querySelector('ak-sparkline')).not.toBeNull()
+    }
+    // The log-rate cell also carries the four-window comparison
+    // (webui-ui: 详情页四窗口对比).
+    const bars = list[6]!.querySelector('ak-rate-bars') as AkRateBars
+    expect(bars).not.toBeNull()
+    await bars.updateComplete
+    expect(
+      [...bars.shadowRoot!.querySelectorAll('.window')].map((w) => w.getAttribute('data-window')),
+    ).toEqual(['1s', '10s', '1m', '5m'])
+  })
+
+  it('feeds each sparkline from the retained series and shows both rate streams', async () => {
+    const el = await mountDetail(series())
+    const list = cells(el)
+    const cpu = list[4]!.querySelector('ak-sparkline')!
+    const mem = list[5]!.querySelector('ak-sparkline')!
+    const log = list[6]!.querySelector('ak-sparkline')!
+    expect(cpu.getAttribute('data-empty')).toBe('false')
+    expect(cpu.getAttribute('data-points')).toBe('3')
+    // The log series has its own timestamps (a restart clears it).
+    expect(log.getAttribute('data-span-ms')).toBe('1000')
+    expect(mem.getAttribute('data-empty')).toBe('false')
+    const rate = list[6]!.querySelector('.rate-values')!
+    expect(rate.textContent).toContain('输出')
+    expect(rate.textContent).toContain('错误')
+  })
+
+  it('shows the trend placeholder when the program has no samples (无历史显示占位)', async () => {
+    const el = await mountDetail(null)
+    const sparks = [...el.shadowRoot!.querySelectorAll('.metrics ak-sparkline')]
+    expect(sparks).toHaveLength(3)
+    for (const spark of sparks) {
+      expect(spark.getAttribute('data-empty')).toBe('true')
+      // No fabricated zero line.
+      expect(spark.shadowRoot!.querySelector('path.line')).toBeNull()
+    }
   })
 })

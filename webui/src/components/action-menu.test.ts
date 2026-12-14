@@ -125,20 +125,40 @@ describe('ak-action-menu', () => {
   })
 
   function overlay(): HTMLElement | null {
-    return el.shadowRoot!.querySelector('.overlay')
+    return el.overlayRoot.querySelector('.overlay')
   }
 
+  // -- design D11: the overlay lives at the shell layer, not in a scroller ---
+
+  it('renders its overlay through a body-level portal (no scrolling ancestor)', async () => {
+    el.openFor(program('web'), 10, 10)
+    await el.updateComplete
+    const portal = document.querySelector('[data-ak-action-menu-portal]')
+    expect(portal).not.toBeNull()
+    // The overlay is a child of the portal, i.e. of <body> — no table, view or
+    // animated wrapper can clip it or make the page scroll.
+    expect(portal!.shadowRoot?.querySelector('.overlay[role="menu"]')).not.toBeNull()
+    expect(el.shadowRoot).toBeNull()
+    el.remove()
+    // Unmounting the owner takes the portal with it (no leaked layer).
+    expect(document.querySelector('[data-ak-action-menu-portal]')).toBeNull()
+    el = document.createElement('ak-action-menu') as AkActionMenu
+    el.store = store
+    document.body.appendChild(el)
+    await el.updateComplete
+  })
+
   function items(): HTMLButtonElement[] {
-    return [...el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
+    return [...el.overlayRoot.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
   }
 
   function confirmButton(): HTMLButtonElement | null {
-    return el.shadowRoot!.querySelector<HTMLButtonElement>('.confirm-action')
+    return el.overlayRoot.querySelector<HTMLButtonElement>('.confirm-action')
   }
 
   /** Focused element inside the overlay (activeElement retargets to the host). */
   function focusedItem(): Element | null {
-    return el.shadowRoot!.activeElement
+    return el.overlayRoot.activeElement
   }
 
   function open(p: ProgramInfo, x = 20, y = 20, trigger: HTMLElement | null = null): void {
@@ -160,9 +180,10 @@ describe('ak-action-menu', () => {
     // Items expose the action word and glyph (colour is never the only channel).
     const stop = items()[0]!
     expect(stop.textContent).toContain('停止')
-    expect(stop.textContent).toContain('■')
+    // The glyph is a real inline SVG (webui-visual-system: 图标为可见图形节点).
+    expect(stop.querySelector('.icon svg')?.childElementCount ?? 0).toBeGreaterThan(0)
     expect(stop.getAttribute('aria-label')).toBe('停止 web')
-    expect(items()[1]!.textContent).toContain('⟳')
+    expect(items()[1]!.querySelector('.icon svg')?.childElementCount ?? 0).toBeGreaterThan(0)
   })
 
   it('offers only start for a stopped program and runs it without a confirm step', async () => {
@@ -185,7 +206,7 @@ describe('ak-action-menu', () => {
   it('asks for inline confirmation on stop: nothing requests before it', async () => {
     open(program('web'))
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
     await el.updateComplete
     expect(action).not.toHaveBeenCalled()
     const confirm = confirmButton()!
@@ -193,22 +214,22 @@ describe('ak-action-menu', () => {
     expect(confirm.textContent).toContain('停止')
     // The step names the program and the text sits in the same overlay.
     expect(overlay()!.textContent).toContain('web')
-    expect(el.shadowRoot!.querySelector('.confirm-cancel')).not.toBeNull()
+    expect(el.overlayRoot.querySelector('.confirm-cancel')).not.toBeNull()
   })
 
   it('confirm submits; cancel walks back to the menu with zero side effects', async () => {
     open(program('web'))
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
     await el.updateComplete
     // Cancel first: back to the item list, nothing sent.
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
     await el.updateComplete
     expect(action).not.toHaveBeenCalled()
     expect(overlay()?.getAttribute('role')).toBe('menu')
     expect(items().map((b) => b.dataset.kind)).toEqual(['stop', 'restart'])
     // Now confirm for real.
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-kind="restart"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-kind="restart"]')!.click()
     await el.updateComplete
     confirmButton()!.click()
     await el.updateComplete
@@ -223,7 +244,7 @@ describe('ak-action-menu', () => {
   it('disables every item while busy and surfaces failures instead of failing silently', async () => {
     open(program('web'))
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
     await el.updateComplete
     confirmButton()!.click()
     await el.updateComplete
@@ -249,7 +270,7 @@ describe('ak-action-menu', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(focusedItem()).toBe(items()[0])
 
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-kind="stop"]')!.click()
     await el.updateComplete
     // confirming → open.
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
@@ -358,7 +379,7 @@ describe('ak-action-menu', () => {
     expect(custom[0]!.getAttribute('aria-label')).toContain('migrate')
     expect(custom[0]!.getAttribute('title')).toContain('db migrate')
     // A separator marks the boundary; custom items stay neutral.
-    expect(el.shadowRoot!.querySelector('.menu-sep')?.getAttribute('role')).toBe('separator')
+    expect(el.overlayRoot.querySelector('.menu-sep')?.getAttribute('role')).toBe('separator')
     const cssText = (AkActionMenu.styles as unknown as { cssText: string }).cssText
     expect(cssText).toMatch(
       /\.menu-item\[data-kind='action'\]\s*\{[^}]*color:\s*var\(--ak-text\)/,
@@ -372,7 +393,7 @@ describe('ak-action-menu', () => {
     await el.updateComplete
     expect(items().map((b) => b.dataset.kind)).toEqual(['action', 'action'])
     // No built-in verbs → no separator to draw.
-    expect(el.shadowRoot!.querySelector('.menu-sep')).toBeNull()
+    expect(el.overlayRoot.querySelector('.menu-sep')).toBeNull()
   })
 
   it('keeps the projection order even when it differs from localeCompare', async () => {
@@ -397,13 +418,13 @@ describe('ak-action-menu', () => {
     el.store = store
     open(program('web', 'running', { actions: [rebuild] }))
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
     await el.updateComplete
 
     expect(runAction).not.toHaveBeenCalled()
     const confirm = confirmButton()!
     expect(confirm.dataset.kind).toBe('action')
-    const text = el.shadowRoot!.querySelector('.confirm')!.textContent!
+    const text = el.overlayRoot.querySelector('.confirm')!.textContent!
     expect(text).toContain('web.rebuild')
     expect(text).toContain('make -j4')
   })
@@ -413,7 +434,7 @@ describe('ak-action-menu', () => {
     el.store = store
     open(program('web', 'running', { actions: [rebuild] }))
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
     await el.updateComplete
     confirmButton()!.click()
     await el.updateComplete
@@ -423,10 +444,10 @@ describe('ak-action-menu', () => {
     // Busy: every item is disabled and the triggering one reads 执行中….
     expect(items().every((b) => b.disabled)).toBe(true)
     expect(
-      el.shadowRoot!.querySelector('.menu-item[data-action="rebuild"]')!.textContent,
+      el.overlayRoot.querySelector('.menu-item[data-action="rebuild"]')!.textContent,
     ).toContain('执行中…')
     // A second trigger while busy sends nothing.
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
     await el.updateComplete
     expect(runAction).toHaveBeenCalledTimes(1)
 
@@ -441,9 +462,9 @@ describe('ak-action-menu', () => {
     el.store = store
     open(program('web', 'running', { actions: [rebuild] }))
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.menu-item[data-action="rebuild"]')!.click()
     await el.updateComplete
-    el.shadowRoot!.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    el.overlayRoot.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
     await el.updateComplete
 
     expect(runAction).not.toHaveBeenCalled()
@@ -462,7 +483,7 @@ describe('ak-action-menu', () => {
     await el.updateComplete
     const confirm = confirmButton()!
     expect(confirm.dataset.kind).toBe('action')
-    expect(el.shadowRoot!.querySelector('.confirm')!.textContent).toContain('make -j4')
+    expect(el.overlayRoot.querySelector('.confirm')!.textContent).toContain('make -j4')
     expect(runAction).not.toHaveBeenCalled()
   })
 })

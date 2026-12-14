@@ -16,7 +16,9 @@ import { matchRoute, navigate, type RouteDef } from './router.js'
 import { ConsoleController, consoleStore } from './lib/store.js'
 import { isStandalone, type ProgramInfo } from './lib/types.js'
 import { getThemeMode, setThemeMode, type ThemeMode } from './theme.js'
+import { loadSidebarCollapsed, saveSidebarCollapsed } from './lib/prefs.js'
 import { scrollbarStyles } from './styles/shared.js'
+import { icon } from './components/icons.js'
 
 // Views (side-effect imports register the custom elements).
 import './views/dashboard.js'
@@ -58,6 +60,11 @@ export class AkApp extends LitElement {
   @state() private navOpen = false
   /** Current theme mode, mirrored into the brand slot's switch (design D4). */
   @state() private themeMode: ThemeMode = getThemeMode()
+  /**
+   * Wide-screen sidebar collapse (webui-ui: 侧栏折叠与紧凑行 / design D12),
+   * persisted so reopening the page keeps the choice.
+   */
+  @state() private navCollapsed: boolean = loadSidebarCollapsed()
 
   private params: Record<string, string> = {}
   /** Set while a removal-driven redirect is queued (one shot). */
@@ -106,6 +113,88 @@ export class AkApp extends LitElement {
       margin-top: var(--ak-space-3);
       flex: 1;
       min-height: 0;
+    }
+    /* Wide-screen collapse entry (webui-ui: 侧栏折叠与紧凑行): one 28px
+       icon button on the rail's brand row; hidden on narrow screens, where
+       the top bar's own toggle owns navigation. */
+    .nav-collapse {
+      align-self: flex-end;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: var(--ak-row-h, 28px);
+      height: var(--ak-row-h, 28px);
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: var(--ak-radius-sm);
+      background: none;
+      color: var(--ak-text-dim);
+      cursor: pointer;
+      box-sizing: border-box;
+    }
+    .nav-collapse:hover {
+      background: var(--ak-surface-2);
+      color: var(--ak-text-bright);
+    }
+    .nav-collapse:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
+    }
+    /* Collapsed rail: brand mark plus one shortcut per app/program, so the
+       current selection stays identifiable without the tree
+       (webui-ui: 折叠不丢选中项). */
+    .rail {
+      display: none;
+      margin-top: var(--ak-space-3);
+      flex-direction: column;
+      gap: 2px;
+      width: 100%;
+    }
+    .rail-node {
+      display: grid;
+      place-items: center;
+      height: var(--ak-row-h, 28px);
+      border-radius: var(--ak-radius-sm);
+      color: var(--ak-text-dim);
+      font-size: var(--ak-fs-xs, 12px);
+      font-weight: 600;
+      text-decoration: none;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    .rail-node:hover {
+      background: var(--ak-surface-2);
+      color: var(--ak-text);
+    }
+    .rail-node[data-active='true'] {
+      background: var(--ak-accent-soft);
+      color: var(--ak-accent-hover);
+    }
+    @media (min-width: 721px) {
+      nav[data-collapsed='true'] {
+        width: 56px;
+        padding-inline: var(--ak-space-1);
+      }
+      nav[data-collapsed='true'] .brand .name,
+      nav[data-collapsed='true'] .brand .mode-badge,
+      nav[data-collapsed='true'] .version,
+      nav[data-collapsed='true'] .theme-switch,
+      nav[data-collapsed='true'] ak-console-tree,
+      nav[data-collapsed='true'] .nav-toggle {
+        display: none;
+      }
+      nav[data-collapsed='true'] .brand-block {
+        align-items: center;
+      }
+      nav[data-collapsed='true'] .brand {
+        padding: var(--ak-space-2) 0;
+      }
+      nav[data-collapsed='true'] .nav-collapse {
+        align-self: center;
+      }
+      nav[data-collapsed='true'] .rail {
+        display: flex;
+      }
     }
     .brand-block {
       display: flex;
@@ -313,6 +402,10 @@ export class AkApp extends LitElement {
       .version {
         display: none;
       }
+      /* The wide-screen collapse entry does not exist on narrow screens. */
+      .nav-collapse {
+        display: none;
+      }
       /* Brand row keeps the theme switch beside it (4.3: never hidden). */
       .brand-block {
         flex-direction: row;
@@ -494,6 +587,12 @@ export class AkApp extends LitElement {
     this.navOpen = !this.navOpen
   }
 
+  /** Wide-screen collapse; the choice survives a reload (design D12). */
+  private toggleCollapsed(): void {
+    this.navCollapsed = !this.navCollapsed
+    saveSidebarCollapsed(this.navCollapsed)
+  }
+
   /** Close the narrow-screen drawer; return focus to the control that opened it. */
   private closeNav(): void {
     if (!this.navOpen) return
@@ -561,7 +660,21 @@ export class AkApp extends LitElement {
         ? decodeURIComponent(this.params['program'] ?? '')
         : ''
     return html`
-      <nav aria-label="Primary" data-nav-open=${this.navOpen ? 'true' : 'false'}>
+      <nav
+        aria-label="Primary"
+        data-nav-open=${this.navOpen ? 'true' : 'false'}
+        data-collapsed=${this.navCollapsed ? 'true' : 'false'}
+      >
+        <button
+          class="nav-collapse"
+          type="button"
+          aria-pressed=${String(this.navCollapsed)}
+          aria-label=${this.navCollapsed ? '展开侧栏' : '折叠侧栏'}
+          title=${this.navCollapsed ? '展开侧栏' : '折叠侧栏'}
+          @click=${() => this.toggleCollapsed()}
+        >
+          ${icon(this.navCollapsed ? 'chevrons-right' : 'chevrons-left')}
+        </button>
         <div class="brand-block">
           <a class="brand" href="/">
             <span class="mark" aria-hidden="true">ak</span>
@@ -609,11 +722,39 @@ export class AkApp extends LitElement {
           @click=${() => this.toggleNav()}
           @keydown=${(e: KeyboardEvent) => this.onNavToggleKeydown(e)}
         >
-          <span class="chevron" aria-hidden="true">${this.navOpen ? '▾' : '▸'}</span>
+          <span class="chevron" aria-hidden="true"
+            >${icon(this.navOpen ? 'chevron-down' : 'chevron-right')}</span
+          >
           <span class="nav-current">${this.currentNavLabel()}</span>
         </button>
         ${this.navOpen
           ? html`<div class="nav-scrim" @click=${() => this.closeNav()}></div>`
+          : nothing}
+        ${this.navCollapsed
+          ? html`<div class="rail" role="group" aria-label="应用快捷导航">
+              ${apps.map(
+                (app) => html`<a
+                  class="rail-node"
+                  href=${`/app/${encodeURIComponent(app.name)}`}
+                  data-app=${app.name}
+                  data-active=${app.name === selectedApp}
+                  title=${app.name}
+                  aria-label=${app.name}
+                  >${app.name.slice(0, 2)}</a
+                >`,
+              )}
+              ${standalonePrograms.map(
+                (p) => html`<a
+                  class="rail-node"
+                  href=${`/program/${encodeURIComponent(p.name)}`}
+                  data-program=${p.name}
+                  data-active=${this.routeId === 'standalone' && p.name === selectedProgram}
+                  title=${p.name}
+                  aria-label=${p.name}
+                  >${p.name.slice(0, 2)}</a
+                >`,
+              )}
+            </div>`
           : nothing}
         <ak-console-tree
           class="tree"

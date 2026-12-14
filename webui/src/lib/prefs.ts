@@ -1,10 +1,11 @@
 /**
- * User preferences (localStorage-backed). The console has exactly three:
+ * User preferences (localStorage-backed). The console has exactly four:
  * - refresh interval for list/metric display updates (log following is
  *   never throttled — webui-ui: 刷新频率控制),
  * - the log-rate window the rate columns show,
  * - the log-viewer colour palette (terminal black / paper white / cream —
- *   webui-visual-system: 日志窗口配色档位).
+ *   webui-visual-system: 日志窗口配色档位),
+ * - the sidebar's collapsed state on wide screens (webui-ui: 侧栏折叠与紧凑行).
  */
 
 export const REFRESH_CHOICES_MS = [1000, 3000, 5000, 10000] as const
@@ -19,6 +20,7 @@ export type LogStyle = (typeof LOG_STYLE_CHOICES)[number]
 const REFRESH_KEY = 'ak.refresh_ms'
 const WINDOW_KEY = 'ak.rate_window_s'
 const LOG_STYLE_KEY = 'ak.log_style'
+const SIDEBAR_KEY = 'ak.sidebar_collapsed'
 
 function loadNumber(key: string, allowed: readonly number[], fallback: number): number {
   try {
@@ -72,6 +74,23 @@ export function loadLogStyle(): LogStyle {
 export function saveLogStyle(style: LogStyle): void {
   try {
     localStorage.setItem(LOG_STYLE_KEY, style)
+  } catch {
+    /* session-only */
+  }
+}
+
+/** Sidebar collapse: expanded unless the user folded it away (default off). */
+export function loadSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+export function saveSidebarCollapsed(collapsed: boolean): void {
+  try {
+    localStorage.setItem(SIDEBAR_KEY, String(collapsed))
   } catch {
     /* session-only */
   }

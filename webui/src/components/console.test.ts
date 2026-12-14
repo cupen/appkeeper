@@ -213,13 +213,13 @@ describe('console components', () => {
     trigger.click()
     await el.updateComplete
     const menu = el.shadowRoot!.querySelector('ak-action-menu')!
-    const items = [...menu.shadowRoot!.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
+    const items = [...menu.overlayRoot.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
     expect(items.map((b) => b.dataset.kind)).toEqual(['stop', 'restart'])
     items[0]!.click()
     await el.updateComplete
     // inline confirmation step inside the menu: no request yet
     expect(fetchMock).not.toHaveBeenCalled()
-    menu.shadowRoot!.querySelector<HTMLButtonElement>('.confirm-action')!.click()
+    menu.overlayRoot.querySelector<HTMLButtonElement>('.confirm-action')!.click()
     await new Promise((r) => setTimeout(r, 0))
     await el.updateComplete
     expect(fetchMock).toHaveBeenCalledWith('/api/programs/web/stop', { method: 'POST', credentials: 'same-origin' })
@@ -251,9 +251,12 @@ describe('console components', () => {
     // The old card grid is gone.
     expect(root.querySelector('.grid')).toBeNull()
 
-    // Six compact metrics in one strip.
+    // Metrics panel: four facts + CPU / 内存 / 日志速率 with their 5-minute
+    // trends (webui-overview-redesign 4.2).
     const metrics = root.querySelector('.metrics')!
-    expect(metrics.querySelectorAll('li')).toHaveLength(6)
+    expect(metrics.querySelectorAll('li')).toHaveLength(7)
+    expect(metrics.querySelectorAll('ak-sparkline')).toHaveLength(3)
+    expect(metrics.querySelectorAll('ak-rate-bars')).toHaveLength(1)
     expect(metrics.textContent).toContain('PID')
     expect(metrics.textContent).toContain('12.5%')
     expect(metrics.textContent).toContain('4.0 KiB')
@@ -380,7 +383,7 @@ describe('console components', () => {
     trigger.click()
     await el.updateComplete
     const menu = el.shadowRoot!.querySelector('ak-action-menu')!
-    const items = [...menu.shadowRoot!.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
+    const items = [...menu.overlayRoot.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
     expect(items.map((b) => b.dataset.kind)).toEqual(['start'])
     items[0]!.click()
     await new Promise((r) => setTimeout(r, 0))

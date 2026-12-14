@@ -84,20 +84,27 @@
   --ak-space-10: 40px;
 
   /* Type scale (theme-invariant; the light re-map below only changes colours
-   * and shadows). Six absolute px steps — |px| so the root font size can never
-   * drift the computed values: xs = minimum auxiliary/labels, sm = table
-   * headers and explanatory text, md = body, lg = section, xl = sub-page
-   * heading, 2xl = page title. */
+   * and shadows). Five absolute px steps — |px| so the root font size can never
+   * drift the computed values: xs = minimum auxiliary/labels (12), sm = table
+   * headers and explanatory text (13), md = body (14), lg = section and page
+   * title (16), xl = the summary bar's big number (20). A denser, Datadog/
+   * Grafana-like ladder: no 18px or 24px step, because a denser console reads
+   * by weight and colour, not by growing type
+   * (webui-visual-system: 收敛的排版与间距尺度). */
   --ak-fs-xs: 12px;
   --ak-fs-sm: 13px;
   --ak-fs-md: 14px;
   --ak-fs-lg: 16px;
-  --ak-fs-xl: 18px;
-  --ak-fs-2xl: 24px;
+  --ak-fs-xl: 20px;
 
   /* One control height for selects, buttons and checkboxes: toolbar rows and
    * table action bars share a baseline instead of drifting (32px). */
   --ak-control-h: 32px;
+
+  /* One row height for dense data rows: a program row and a sidebar node are
+   * the same 28px band, so the tree and the tables read as one grid
+   * (webui-visual-system: 收敛的排版与间距尺度). */
+  --ak-row-h: 28px;
 
   /* The single page gutter. `ak-app`'s main applies it once; the overview bar
    * and routed views carry zero horizontal padding of their own so their left
@@ -108,10 +115,10 @@
    * and reads every width from here, so the dashboard and an app overview
    * share one column grid (webui-visual-system: 程序表列宽跨路由一致). The
    * status column is capped: a long reason wraps inside it instead of
-   * widening the column and squeezing the rest (design D2). The name column
+   * widening the column and squeezing the rest (design D8). The name column
    * is left auto so it absorbs the leftover width; every other column is
    * fixed, which is what keeps the cap honest at any viewport. */
-  --ak-col-status: 22rem;
+  --ak-col-status: 9rem;
   --ak-col-count: 72px;
   --ak-col-uptime: 96px;
   --ak-col-cpu: 80px;
@@ -119,8 +126,10 @@
   --ak-col-rate: 88px;
   --ak-col-ops: 56px;
   /* Fixed widths above + a readable name column; below this the table
-   * scrolls inside its panel (webui-visual-system: 长文本与溢出). */
-  --ak-table-min: 1100px;
+   * scrolls inside its panel (webui-visual-system: 长文本与溢出). 880px is
+   * what lets a 1280px viewport show every column with the sidebar expanded
+   * (design D8: 1280px 程序行完整). */
+  --ak-table-min: 880px;
 
   /* Fixed breakpoints (media queries cannot read custom properties — kept
    * here as the written contract): 1120px = overview bar collapses from one

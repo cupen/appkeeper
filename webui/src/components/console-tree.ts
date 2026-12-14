@@ -20,6 +20,7 @@ import { navigate } from '../router.js'
 import type { ProgramInfo } from '../lib/types.js'
 import { stateLabel } from '../lib/format.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import { icon } from './icons.js'
 
 export interface TreeApp {
   name: string
@@ -48,8 +49,10 @@ export class AkConsoleTree extends LitElement {
       display: flex;
       align-items: center;
       gap: var(--ak-space-2);
-      min-height: var(--ak-control-h, 32px);
-      padding: var(--ak-space-2) var(--ak-space-3);
+      /* Same 28px band as a program row: the tree and the tables read as one
+         grid (webui-visual-system: 侧栏折叠与紧凑行 / 行高紧凑一致). */
+      min-height: var(--ak-row-h, 28px);
+      padding: 0 var(--ak-space-2);
       border-radius: var(--ak-radius-md);
       text-decoration: none;
       color: var(--ak-text-bright);
@@ -70,6 +73,16 @@ export class AkConsoleTree extends LitElement {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    /* App node marker: an inline SVG panel glyph, never a text character
+       (webui-visual-system: 图标体系). */
+    .app-link .mark {
+      display: inline-flex;
+      flex: 0 0 auto;
+      color: var(--ak-text-dim);
+    }
+    .app-link[data-active='true'] .mark {
+      color: var(--ak-accent-hover);
     }
     /* App id beside the display name: present only when a display name is
        declared, weak enough to stay secondary, single-line with ellipsis. */
@@ -102,7 +115,8 @@ export class AkConsoleTree extends LitElement {
       display: flex;
       align-items: center;
       gap: var(--ak-space-2);
-      min-height: var(--ak-control-h, 32px);
+      /* Compact 28px rows, one line each (webui-ui: 侧栏折叠与紧凑行). */
+      min-height: var(--ak-row-h, 28px);
       padding: 0 var(--ak-space-2);
       border-radius: var(--ak-radius-sm, 6px);
       text-decoration: none;
@@ -234,7 +248,7 @@ export class AkConsoleTree extends LitElement {
           title=${title}
           @click=${(e: MouseEvent) => this.go(e, `/app/${encodeURIComponent(app.name)}`)}
         >
-          <span aria-hidden="true">▤</span>
+          <span class="mark" aria-hidden="true">${icon('app', 14)}</span>
           <span class="name">${app.name}</span>
           <span class="count">${app.programs.length}</span>
         </a>

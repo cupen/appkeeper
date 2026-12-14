@@ -145,6 +145,32 @@ describe('frames.decodeLogFrame / decodeGapFrame', () => {
   })
 })
 
+describe('frames.decodeMetricsDoc', () => {
+  it('decodes the shared columnar series with nulls preserved', async () => {
+    const doc = {
+      seq: 3,
+      step_ms: 1000,
+      system: { ts: [1, 2], cpu: [1.5, null], mem_used: [1, 2], mem_total: [3, 4] },
+      programs: [
+        {
+          name: 'web',
+          ts: [1, 2],
+          cpu: [null, 2.5],
+          mem: [null, 4096],
+          log_ts: [2],
+          out: [7],
+          err: [0],
+        },
+      ],
+    }
+    const frame = await buildFrame(MSG.METRICS_HISTORY, encode(doc))
+    const { type, payload } = await decodeFrame(frame)
+    expect(type).toBe(MSG.METRICS_HISTORY)
+    const { decodeMetricsDoc } = await import('./frames.js')
+    expect(decodeMetricsDoc(payload)).toEqual(doc)
+  })
+})
+
 describe('frames.encodeAction', () => {
   it('emits JSON the server parses (serde ClientAction)', () => {
     const bytes = encodeAction('subscribe', 'p', 1)

@@ -26,6 +26,47 @@ export interface SystemMetrics {
   mem_total_bytes: number
 }
 
+/** Points retained per metrics series (5 minutes at the 1 Hz cadence). */
+export const HISTORY_POINTS = 300
+
+/**
+ * One program's metrics series over the retained window (src/metrics.rs).
+ * Columnar: `ts`/`log_ts` are ascending epoch-ms timestamps, and a `null`
+ * value is a point that was not sampled — render a placeholder, never 0. The
+ * log series is aligned independently of the resource series because a restart
+ * clears it while the resource series keeps its points.
+ */
+export interface ProgramSeries {
+  name: string
+  ts: number[]
+  cpu: (number | null)[]
+  mem: (number | null)[]
+  log_ts: number[]
+  out: (number | null)[]
+  err: (number | null)[]
+}
+
+/** System metrics series (no per-program name). */
+export interface SystemSeries {
+  ts: number[]
+  cpu: (number | null)[]
+  mem_used: number[]
+  mem_total: number[]
+}
+
+/**
+ * The retained metrics history: `GET /api/metrics/history` (JSON) and the
+ * `METRICS_HISTORY` / `METRICS_SAMPLE` WS frames (MessagePack) carry this one
+ * shape. `seq` is the sampling tick counter; a SAMPLE frame carries only the
+ * new points.
+ */
+export interface MetricsHistoryDoc {
+  seq: number
+  step_ms: number
+  system: SystemSeries
+  programs: ProgramSeries[]
+}
+
 /** Build identity of the running binary (server: server.rs BuildInfo). */
 export interface BuildInfo {
   /** Short git hash, `-dirty` when tracked files were modified. */
@@ -170,6 +211,10 @@ export const MSG = {
   HEARTBEAT: 4,
   ERROR: 5,
   LOG_GAP: 6,
+  /** Full metrics window, sent once per connection after the snapshot. */
+  METRICS_HISTORY: 7,
+  /** One sampling tick: the newest point of every series. */
+  METRICS_SAMPLE: 8,
 } as const
 
 /** Entries a log viewer renders: real lines, or an explicit loss marker. */

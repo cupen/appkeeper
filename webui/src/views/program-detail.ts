@@ -6,7 +6,7 @@
  * the log viewer, which takes the remaining height (design D8).
  *
  * Status shape is owned by `ak-status-badge`; the title carries no duplicate
- * glyph. Program control is one ⋯ trigger that opens the shared
+ * glyph. Program control is one row-tail trigger that opens the shared
  * `ak-action-menu` (right-click anywhere on the page opens the same menu —
  * webui-ui: 单程序控制); there is no resident start/stop/restart button group
  * and no browser dialog. Action feedback rides the page's notice strip via
@@ -26,9 +26,11 @@ import {
   formatBytes,
   formatLastExit,
   formatPercent,
+  formatRate,
   formatUptime,
   stateLabel,
 } from '../lib/format.js'
+import { loadRateWindowS, type RateWindowS } from '../lib/prefs.js'
 import type { ProgramActionInfo, ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import {
@@ -40,8 +42,11 @@ import '../components/action-menu.js'
 import '../components/confirm.js'
 import '../components/status-badge.js'
 import '../components/log-viewer.js'
+import '../components/rate-bars.js'
+import '../components/sparkline.js'
 import type { AkConfirm, ConfirmOutcomeDetail } from '../components/confirm.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import { icon } from '../components/icons.js'
 
 interface HealthView {
   text: string
@@ -83,6 +88,12 @@ export class AkProgramDetail extends LitElement {
   @query('ak-confirm') private confirm!: AkConfirm
   @state() private notice: { ok: boolean; text: string } | null = null
   @state() private removing = false
+  /**
+   * The log-rate window the panel's rate value reflects (the same persisted
+   * preference the program tables use; the four-window bars always show all
+   * four, so the detail page needs no selector of its own).
+   */
+  @state() private rateWindow: RateWindowS = loadRateWindowS()
 
   static styles = css`
     /* Inner scrollers share the page's scrollbar look (控件同源). */
@@ -147,7 +158,7 @@ export class AkProgramDetail extends LitElement {
     h1 {
       margin: 0;
       min-width: 0;
-      font-size: var(--ak-fs-2xl);
+      font-size: var(--ak-fs-lg);
       font-weight: 650;
       letter-spacing: -0.015em;
       color: var(--ak-text-bright);
@@ -194,7 +205,7 @@ export class AkProgramDetail extends LitElement {
       opacity: 0.5;
       cursor: not-allowed;
     }
-    /* The single ⋯ trigger; it matches the top bar's control height so the
+    /* The single row-tail trigger; it matches the top bar's control height so the
        rows never look staggered. The action colours live inside the menu. */
     .op-trigger {
       display: inline-flex;
@@ -245,11 +256,14 @@ export class AkProgramDetail extends LitElement {
     .notice[data-tone='fatal'] strong {
       color: var(--ak-status-failed);
     }
-    /* Compact metric strip: six inline key/value cells; folds to two rows of
-       three at the narrow breakpoint (task 5.3). */
+    /* Metrics panel (webui-ui: 进程详情 — 指标面板): the four facts on row 1,
+       then CPU / 内存 / 日志速率 each with the last five minutes' trend, the
+       log rate spanning the two free columns. Every cell keeps its content
+       height — the log viewer alone takes the remaining height (指标条不被
+       压缩). */
     .metrics {
       display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       margin: 0;
       padding: 0;
       list-style: none;
@@ -266,9 +280,23 @@ export class AkProgramDetail extends LitElement {
       min-width: 0;
       padding: var(--ak-space-2) var(--ak-space-3);
       border-right: 1px solid var(--ak-border);
+      border-bottom: 1px solid var(--ak-border);
     }
-    .metrics > li:last-child {
+    /* The grid's last column and last row carry no trailing rule. */
+    .metrics > li:nth-child(4n) {
       border-right: none;
+    }
+    .metrics > li:nth-child(n + 5) {
+      border-bottom: none;
+    }
+    .metrics > li.rate {
+      grid-column: span 2;
+      border-right: none;
+    }
+    /* A trend sits under its value; the sparkline is decorative, the value
+       above it stays the readable channel (webui-visual-system: 图标体系). */
+    .metrics ak-sparkline {
+      margin-top: var(--ak-space-1);
     }
     /* Metric labels: sm step, secondary colour, no upper-casing — except the
        universal abbreviations (PID, CPU), which are written in caps already. */
@@ -308,6 +336,25 @@ export class AkProgramDetail extends LitElement {
     /* No health signal when the process is not up. */
     .metrics .v[data-tone='none'] .dot {
       display: none;
+    }
+    /* Log rate: both streams stay readable beside the four-window bars
+       (webui-ui: 详情页四窗口对比). */
+    .metrics .rate-values {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: var(--ak-space-1) var(--ak-space-2);
+      overflow: visible;
+      white-space: normal;
+    }
+    .metrics .stream {
+      display: inline-flex;
+      align-items: baseline;
+      gap: var(--ak-space-1);
+      font-variant-numeric: tabular-nums;
+    }
+    .metrics .stream-k {
+      font-size: var(--ak-fs-xs);
+      color: var(--ak-text-dim);
     }
     /* Mono command block: no wrapping, scrolls horizontally on its own so the
        page never gains a horizontal scrollbar. */
@@ -470,16 +517,20 @@ export class AkProgramDetail extends LitElement {
     }
     @media (max-width: 719.98px) {
       .metrics {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(2, minmax(0, 1fr));
       }
       .metrics > li {
         border-right: 1px solid var(--ak-border);
+        border-bottom: 1px solid var(--ak-border);
       }
-      .metrics > li:nth-child(3n) {
+      .metrics > li:nth-child(even) {
         border-right: none;
       }
-      .metrics > li:nth-child(-n + 3) {
-        border-bottom: 1px solid var(--ak-border);
+      .metrics > li.rate {
+        grid-column: span 2;
+      }
+      .metrics > li:last-child {
+        border-bottom: none;
       }
     }
   `
@@ -564,7 +615,7 @@ export class AkProgramDetail extends LitElement {
     const p = this.info
     if (!p) return nothing
     const standalone = p.app === '' && !this.devMode
-    // No resident button group: one ⋯ trigger opens the shared menu
+    // No resident button group: one row-tail trigger opens the shared menu
     // (webui-ui: 单程序控制 — MUST NOT 再渲染常驻按钮组). A program with no
     // menu at all (stopping, no declared actions): no trigger, no empty menu.
     const canAct = hasMenuActions(p)
@@ -590,7 +641,7 @@ export class AkProgramDetail extends LitElement {
               title="操作菜单"
               @click=${this.onTriggerClick}
             >
-              ⋯
+              ${icon('more')}
             </button>`
           : nothing}
       </span>
@@ -648,34 +699,89 @@ export class AkProgramDetail extends LitElement {
     }
   }
 
+  /** `w1` / `w10` / `w60` / `w300` for the selected rate window. */
+  private get rateKey(): 'w1' | 'w10' | 'w60' | 'w300' {
+    switch (this.rateWindow) {
+      case 1:
+        return 'w1'
+      case 60:
+        return 'w60'
+      case 300:
+        return 'w300'
+      default:
+        return 'w10'
+    }
+  }
+
+  /**
+   * The metrics panel (webui-ui: 进程详情 — 指标面板): the four facts on the
+   * first row, then CPU, memory and the log rate each with the last five
+   * minutes' trend; the log-rate cell also carries the four-window bars
+   * (webui-ui: 详情页四窗口对比).
+   *
+   * Every trend reads the daemon's retained window through the store; a
+   * program with no samples renders `ak-sparkline`'s placeholder — never a
+   * flat zero line (webui-ui: 无历史显示占位).
+   */
   private renderMetrics(p: ProgramInfo) {
     const health = this.healthOf(p)
+    const series = this.store.metricsFor?.(p.name) ?? null
+    const key = this.rateKey
+    const outRate = p.log_rate.out[key] ?? null
+    const errRate = p.log_rate.err[key] ?? null
     return html`<ul class="metrics" aria-label="运行指标">
-      <li>
+      <li class="fact">
         <span class="k">PID</span>
         <span class="v">${p.pid ?? '—'}</span>
       </li>
-      <li>
+      <li class="fact">
         <span class="k">运行时长</span>
         <span class="v">${formatUptime(p.uptime_secs)}</span>
       </li>
-      <li>
+      <li class="fact">
         <span class="k">退出 / 重启</span>
         <span class="v">${p.total_exits}</span>
       </li>
-      <li>
-        <span class="k">CPU</span>
-        <span class="v">${formatPercent(p.cpu_percent)}</span>
-      </li>
-      <li>
-        <span class="k">内存</span>
-        <span class="v">${formatBytes(p.mem_bytes)}</span>
-      </li>
-      <li>
+      <li class="fact">
         <span class="k">健康</span>
         <span class="v" data-tone=${health.tone}>
           <span class="dot" aria-hidden="true"></span>${health.text}
         </span>
+      </li>
+      <li class="trend" data-metric="cpu">
+        <span class="k">CPU</span>
+        <span class="v">${formatPercent(p.cpu_percent)}</span>
+        <ak-sparkline
+          variant="large"
+          .values=${series?.cpu ?? []}
+          .ts=${series?.ts ?? []}
+        ></ak-sparkline>
+      </li>
+      <li class="trend" data-metric="mem">
+        <span class="k">内存</span>
+        <span class="v">${formatBytes(p.mem_bytes)}</span>
+        <ak-sparkline
+          variant="large"
+          .values=${series?.mem ?? []}
+          .ts=${series?.ts ?? []}
+        ></ak-sparkline>
+      </li>
+      <li class="trend rate" data-metric="log">
+        <span class="k">日志速率</span>
+        <span class="v rate-values">
+          <span class="stream" data-stream="out"
+            ><span class="stream-k">输出</span>${formatRate(outRate)}</span
+          >
+          <span class="stream" data-stream="err"
+            ><span class="stream-k">错误</span>${formatRate(errRate)}</span
+          >
+        </span>
+        <ak-sparkline
+          variant="large"
+          .values=${series?.out ?? []}
+          .ts=${series?.log_ts ?? []}
+        ></ak-sparkline>
+        <ak-rate-bars .rates=${p.log_rate}></ak-rate-bars>
       </li>
     </ul>`
   }

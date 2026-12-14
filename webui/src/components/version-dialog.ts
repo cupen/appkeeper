@@ -14,6 +14,7 @@ import { LitElement, css, html } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
 import type { DaemonInfo } from '../lib/types.js'
 import { formatUptime } from '../lib/format.js'
+import { icon } from './icons.js'
 
 /** RFC 3339 UTC → local time; `unknown`/unparseable input is shown verbatim. */
 export function formatBuiltAt(raw: string): string {
@@ -99,7 +100,7 @@ export class AkVersionDialog extends LitElement {
         <header>
           <h2 id="ak-version-title">关于 appkeeper</h2>
           <button class="close" type="button" aria-label="关闭" @click=${() => this.close()}>
-            ✕
+            ${icon('close')}
           </button>
         </header>
         ${daemon

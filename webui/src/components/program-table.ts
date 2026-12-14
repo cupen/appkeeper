@@ -5,7 +5,7 @@
  * scoped/sorted), the optional `groups` view for the dashboard's single
  * grouped table, and which programs carry a pending change; the component
  * owns the column grid, number alignment, fatal styling, the log-rate window
- * switch in its title bar and the row-tail ⋯ trigger that opens the shared
+ * switch in its title bar and the row-tail trigger that opens the shared
  * `ak-action-menu` (row right-click opens the same menu — webui-ui: 列表行
  * 快捷操作).
  *
@@ -48,6 +48,15 @@ import './action-menu.js'
 import './status-badge.js'
 import { PROGRAM_COLUMNS } from './program-columns.js'
 import { scrollbarStyles } from '../styles/shared.js'
+import { icon } from './icons.js'
+import type { AkSelect, ControlOption } from './controls.js'
+import './controls.js'
+
+/** Log-rate window options, in the order the table title bar renders them. */
+const RATE_OPTIONS: ControlOption[] = RATE_WINDOW_CHOICES_S.map((s) => ({
+  value: String(s),
+  label: formatWindow(s),
+}))
 
 export interface ProgramSelectDetail {
   app: string
@@ -233,6 +242,14 @@ export class AkProgramTable extends LitElement {
     tbody tr:last-child td {
       border-bottom: 1px solid var(--ak-border);
     }
+    /* Dense data density (design D8): one 28px band per row, the same as a
+       sidebar node. A long status reason still wraps inside its capped column
+       and may grow that one row; everything else stays on the band. */
+    tbody td {
+      height: var(--ak-row-h, 28px);
+      padding-top: 0;
+      padding-bottom: 0;
+    }
     tbody tr {
       cursor: pointer;
       transition: background var(--ak-dur) var(--ak-ease);
@@ -352,11 +369,13 @@ export class AkProgramTable extends LitElement {
     tbody tr:focus-within .op-trigger {
       color: var(--ak-text);
     }
-    /* The single ⋯ trigger (webui-ui: 列表行快捷操作) — it opens the shared
+    /* The single row-tail trigger (webui-ui: 列表行快捷操作) — it opens the shared
        action menu; the destructive confirm lives inside the menu now. */
     .op-trigger {
-      height: var(--ak-control-h);
-      min-width: 32px;
+      /* A 24px hit target inside the 28px row, so the trigger never grows the
+         row past the density band (design D8: 行内触发按钮 ≥ 24px). */
+      height: 24px;
+      min-width: 24px;
       padding: 0 var(--ak-space-2);
       box-sizing: border-box;
       border: 1px solid var(--ak-border);
@@ -468,8 +487,8 @@ export class AkProgramTable extends LitElement {
   }
 
   /**
-   * Row right-click opens the same menu the ⋯ button does
-   * (webui-ui: 右键与 ⋯ 打开同一菜单). The native context menu is suppressed
+   * Row right-click opens the same menu the trigger button does
+   * (webui-ui: 右键与行尾按钮打开同一菜单). The native context menu is suppressed
    * for the whole row; a state with no actions (stopping) has no menu to show.
    */
   private onRowContextmenu(e: MouseEvent, p: ProgramInfo): void {
@@ -504,7 +523,7 @@ export class AkProgramTable extends LitElement {
   }
 
   private onRateChange(e: Event): void {
-    const value = Number((e.target as HTMLSelectElement).value) as RateWindowS
+    const value = Number((e.target as AkSelect).value) as RateWindowS
     if (!RATE_WINDOW_CHOICES_S.includes(value)) return
     this.rateWindow = value
     saveRateWindowS(value)
@@ -536,7 +555,7 @@ export class AkProgramTable extends LitElement {
         title="操作菜单"
         @click=${(e: MouseEvent) => this.onTriggerClick(e, p)}
       >
-        ⋯
+        ${icon('more')}
       </button>
     </span>`
   }
@@ -640,21 +659,14 @@ export class AkProgramTable extends LitElement {
           <span class="caption">${this.caption || `${this.rowCount} 个程序`}</span>
         </div>
         <div class="tools">
-          <label class="rate">
-            速率窗口
-            <select
-              class="rate-select"
-              aria-label="日志速率窗口"
-              .value=${String(this.rateWindow)}
-              @change=${this.onRateChange}
-            >
-              ${RATE_WINDOW_CHOICES_S.map(
-                (s) => html`<option value=${s} ?selected=${s === this.rateWindow}>
-                  ${formatWindow(s)}
-                </option>`,
-              )}
-            </select>
-          </label>
+          <ak-select
+            class="rate-select"
+            caption="速率窗口"
+            label="日志速率窗口"
+            .options=${RATE_OPTIONS}
+            .value=${String(this.rateWindow)}
+            @change=${this.onRateChange}
+          ></ak-select>
         </div>
       </div>
       ${this.feedback

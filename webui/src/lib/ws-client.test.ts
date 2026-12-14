@@ -82,6 +82,7 @@ describe('ws-client', () => {
       delta: (p) => events.push(`delta:${p.length}`),
       log: (p, s, text) => events.push(`log:${p}:${s}:${text.trim()}`),
       gap: (p, s, n) => events.push(`gap:${p}:${s}:${n}`),
+      metrics: (doc, mode) => events.push(`metrics:${mode}:${doc.seq}`),
       error: (m) => events.push(`error:${m}`),
       stateChange: (s) => events.push(`state:${s}`),
       handshakeRefused: () => {},
@@ -119,6 +120,40 @@ describe('ws-client', () => {
     client.close()
   })
 
+  it('dispatches metrics history and sample frames with their mode', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    FakeWebSocket.instances = []
+    const seen: Array<[string, number]> = []
+    const client = new WsClient('ws://test/ws', {
+      snapshot: () => {},
+      delta: () => {},
+      log: () => {},
+      gap: () => {},
+      metrics: (doc, mode) => seen.push([mode, doc.seq]),
+      error: () => {},
+      stateChange: () => {},
+      handshakeRefused: () => {},
+    })
+    client.connect()
+    const ws = FakeWebSocket.instances[0]!
+    ws.serverOpen()
+    const { encode } = await import('@msgpack/msgpack')
+    const doc = {
+      seq: 1,
+      step_ms: 1000,
+      system: { ts: [1], cpu: [null], mem_used: [0], mem_total: [0] },
+      programs: [],
+    }
+    ws.serverFrame(frameFor(MSG.METRICS_HISTORY, encode(doc as never)))
+    ws.serverFrame(frameFor(MSG.METRICS_SAMPLE, encode({ ...doc, seq: 2 } as never)))
+    await flushMicrotasks()
+    expect(seen).toEqual([
+      ['replace', 1],
+      ['append', 2],
+    ])
+    client.close()
+  })
+
   it('sends subscribe/unsubscribe actions as JSON binary', () => {
     vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
     FakeWebSocket.instances = []
@@ -127,6 +162,7 @@ describe('ws-client', () => {
       delta: () => {},
       log: () => {},
       gap: () => {},
+      metrics: () => {},
       error: () => {},
       stateChange: () => {},
       handshakeRefused: () => {},
@@ -156,6 +192,7 @@ describe('ws-client', () => {
       delta: () => {},
       log: () => {},
       gap: () => {},
+      metrics: () => {},
       error: () => {},
       stateChange: (s) => states.push(s),
       handshakeRefused: () => {},
@@ -186,6 +223,7 @@ describe('ws-client', () => {
       delta: () => {},
       log: () => {},
       gap: () => {},
+      metrics: () => {},
       error: (m) => errors.push(m),
       stateChange: () => {},
       handshakeRefused: () => {},

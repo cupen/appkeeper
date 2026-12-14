@@ -82,11 +82,11 @@ function menuEl(el: AkProgramTable): AkActionMenu {
 }
 
 function menuItems(el: AkProgramTable): HTMLButtonElement[] {
-  return [...menuEl(el).shadowRoot!.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
+  return [...menuEl(el).overlayRoot.querySelectorAll<HTMLButtonElement>('.menu-item[data-kind]')]
 }
 
 function confirmButton(el: AkProgramTable): HTMLButtonElement | null {
-  return menuEl(el).shadowRoot!.querySelector<HTMLButtonElement>('.confirm-action')
+  return menuEl(el).overlayRoot.querySelector<HTMLButtonElement>('.confirm-action')
 }
 
 describe('program-table', () => {
@@ -274,10 +274,10 @@ describe('program-table', () => {
     const el = await mount()
     const stdout = () => cells(el)[6]!.textContent?.trim()
     expect(stdout()).toBe('2.0/s')
-    const select = el.shadowRoot!.querySelector<HTMLSelectElement>('select.rate-select')!
+    const select = el.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
     expect(select.value).toBe('10')
     select.value = '60'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
     await el.updateComplete
     expect(stdout()).toBe('3.0/s')
     expect(localStorage.getItem('ak.rate_window_s')).toBe('60')
@@ -297,11 +297,11 @@ describe('program-table', () => {
         (tr) => tr.querySelectorAll('td')[6]!.textContent?.trim(),
       )
     // One control covers the whole table (webui-ui: 单一控件覆盖全部分组).
-    expect(el.shadowRoot!.querySelectorAll('select.rate-select')).toHaveLength(1)
+    expect(el.shadowRoot!.querySelectorAll('ak-select.rate-select')).toHaveLength(1)
     expect(rates()).toEqual(['2.0/s', '2.0/s'])
-    const select = el.shadowRoot!.querySelector<HTMLSelectElement>('select.rate-select')!
+    const select = el.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
     select.value = '60'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
     await el.updateComplete
     // Every group re-reads the new window immediately.
     expect(rates()).toEqual(['3.0/s', '3.0/s'])
@@ -311,11 +311,12 @@ describe('program-table', () => {
   it('keeps every table on the page on the same window', async () => {
     const first = await mount()
     const second = await mount()
-    const select = first.shadowRoot!.querySelector<HTMLSelectElement>('select.rate-select')!
+    const select = first.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
     select.value = '1'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
     await Promise.all([first.updateComplete, second.updateComplete])
-    expect(second.shadowRoot!.querySelector<HTMLSelectElement>('select.rate-select')!.value).toBe('1')
+    const mirror = second.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
+    expect(mirror.value).toBe('1')
     expect(cells(second)[6]!.textContent?.trim()).toBe('1.0/s')
     first.remove()
     second.remove()
@@ -436,10 +437,10 @@ describe('program-table', () => {
     const confirm = confirmButton(el)!
     expect(confirm).not.toBeNull()
     expect(confirm.dataset.kind).toBe('stop')
-    expect(menuEl(el).shadowRoot!.textContent).toContain('web')
+    expect(menuEl(el).overlayRoot.textContent).toContain('web')
 
     // Cancel: zero side effects, back to the item list.
-    menuEl(el).shadowRoot!.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
+    menuEl(el).overlayRoot.querySelector<HTMLButtonElement>('.confirm-cancel')!.click()
     await el.updateComplete
     expect(action).not.toHaveBeenCalled()
     expect(menuItems(el)).toHaveLength(2)

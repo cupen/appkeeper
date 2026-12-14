@@ -54,16 +54,16 @@ describe('accessibility baseline', () => {
     el.openFor(program('web'), 10, 10)
     await el.updateComplete
 
-    const overlay = el.shadowRoot!.querySelector('[role="menu"]')!
+    const overlay = el.overlayRoot.querySelector('[role="menu"]')!
     expect(overlay).not.toBeNull()
     expect(overlay.getAttribute('aria-label')).toContain('web')
-    const items = [...el.shadowRoot!.querySelectorAll('[role="menuitem"]')]
+    const items = [...el.overlayRoot.querySelectorAll('[role="menuitem"]')]
     expect(items.map((b) => b.getAttribute('data-kind'))).toEqual(['stop', 'restart'])
     for (const item of items) {
       // Accessible name carries the action word + program name, and the
       // glyph adds a shape channel (greyscale scenario, visual-system).
       expect(item.getAttribute('aria-label')).toMatch(/^(停止|重启) web$/)
-      expect(item.querySelector('.icon')?.textContent).not.toBe('')
+      expect(item.querySelector('.icon svg')?.childElementCount ?? 0).toBeGreaterThan(0)
     }
     // Every action colour comes from the status token families only.
     const css = (el.constructor as typeof AkActionMenu).styles.cssText as string

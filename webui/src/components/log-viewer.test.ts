@@ -161,8 +161,10 @@ describe('ak-log-viewer', () => {
 
   it('switching to stderr unsubscribes stdout and re-subscribes', async () => {
     const before = ws.sent.length
-    const buttons = el.shadowRoot!.querySelectorAll('.tabs button')
-    ;(buttons[1] as HTMLButtonElement).click()
+    const tabs = el.shadowRoot!.querySelector('ak-segmented') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    tabs.shadowRoot.querySelectorAll<HTMLButtonElement>('button')[1]!.click()
     await vi.advanceTimersByTimeAsync(10)
     expect(JSON.parse(new TextDecoder().decode(ws.sent.at(-2)!))).toEqual({
       action: 'unsubscribe',
@@ -199,14 +201,14 @@ describe('ak-log-viewer', () => {
   it('defaults to the terminal-black palette (webui-ui: 缺省黑底白字)', async () => {
     expect(el.palette).toBe('black')
     expect(el.getAttribute('data-log-palette')).toBe('black')
-    const select = el.shadowRoot!.querySelector<HTMLSelectElement>('select.palette-select')!
+    const select = el.shadowRoot!.querySelector('ak-select.palette-select') as unknown as HTMLElement & { value: string }
     expect(select.value).toBe('black')
   })
 
   it('switches palettes immediately and persists the choice (webui-ui: 档位切换即时生效且持久)', async () => {
-    const select = el.shadowRoot!.querySelector<HTMLSelectElement>('select.palette-select')!
+    const select = el.shadowRoot!.querySelector('ak-select.palette-select') as unknown as HTMLElement & { value: string }
     select.value = 'cream'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
     await el.updateComplete
     // Immediate effect: the host attribute that drives the variable groups.
     expect(el.getAttribute('data-log-palette')).toBe('cream')
@@ -281,25 +283,38 @@ describe('ak-log-viewer', () => {
 
   // -- refine-webui-visual-actions 5.4: 控件同源 -----------------------------
 
-  it('themes the follow checkbox instead of the platform default', () => {
-    const input = el.shadowRoot!.querySelector<HTMLInputElement>('.follow input[type="checkbox"]')!
-    expect(input).not.toBeNull()
-    const css = (el.constructor as typeof AkLogViewer).styles.cssText as string
-    // The default control is replaced (appearance: none) and drawn from the
-    // theme's accent token — no stray platform blue in either theme.
-    expect(css).toMatch(/\.follow input\s*\{[^}]*appearance:\s*none/)
-    expect(css).toMatch(/\.follow input:checked\s*\{[^}]*var\(--ak-accent-strong\)/)
-    expect(css).not.toContain('accent-color')
+  it('delegates the follow checkbox to the console control (no platform default)', () => {
+    const follow = el.shadowRoot!.querySelector('ak-checkbox.follow') as unknown as {
+      shadowRoot: ShadowRoot
+      checked: boolean
+    }
+    expect(follow).not.toBeNull()
+    // The control owns the pixels; the log viewer only supplies state
+    // (webui-visual-system: 控件外观统一).
+    expect(follow.checked).toBe(el.following)
+    expect(follow.shadowRoot.querySelector('input[type="checkbox"]')).not.toBeNull()
   })
 
-  it('puts the stdout/stderr tabs on the shared control baseline', () => {
+  it('uses the console controls for the stream tabs and the palette drop-down', () => {
+    const tabs = el.shadowRoot!.querySelector('ak-segmented.tabs') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    const palette = el.shadowRoot!.querySelector('ak-select.palette-select')!
+    expect(tabs).not.toBeNull()
+    expect(palette).not.toBeNull()
+    expect(
+      tabs.shadowRoot.querySelectorAll('[role="radio"]').length,
+    ).toBe(2)
+  })
+
+  it('wraps the toolbar instead of compressing its labels', () => {
     const css = (el.constructor as typeof AkLogViewer).styles.cssText as string
-    // Tab group, follow label and palette select all take --ak-control-h, so
-    // their text shares one baseline (webui-visual-system: 控件同源).
-    expect(css).toMatch(/\.tabs\s*\{[^}]*height:\s*var\(--ak-control-h\)/)
-    expect(css).toMatch(/\.tabs button\s*\{[^}]*height:\s*100%/)
-    expect(css).toMatch(/\.follow\s*\{[^}]*height:\s*var\(--ak-control-h\)/)
-    expect(css).toMatch(/\.palette select\s*\{[^}]*height:\s*var\(--ak-control-h\)/)
+    // A control label is never squeezed to its first character or broken
+    // across lines: the row folds instead
+    // (webui-visual-system: 工具条控件完整显示).
+    expect(css).toMatch(/\.toolbar\s*\{[^}]*flex-wrap:\s*wrap/)
+    expect(css).toMatch(/\.toolbar > \*\s*\{[^}]*flex:\s*0 0 auto/)
+    expect(css).toMatch(/\.toolbar > \*\s*\{[^}]*white-space:\s*nowrap/)
   })
 
   it('gives the inner log scroller the page scrollbar styling', () => {
@@ -384,9 +399,9 @@ describe('ak-log-viewer', () => {
   // -- webui-resilience-and-log-reading 3.2 / 3.3 / 3.4 --------------------
 
   async function selectPalette(style: 'black' | 'white' | 'cream'): Promise<void> {
-    const select = el.shadowRoot!.querySelector<HTMLSelectElement>('select.palette-select')!
+    const select = el.shadowRoot!.querySelector('ak-select.palette-select') as unknown as HTMLElement & { value: string }
     select.value = style
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
     await el.updateComplete
   }
 
@@ -455,7 +470,10 @@ describe('ak-log-viewer', () => {
 
     // Switch to stderr: the row is tagged and a plain line owns no inline
     // colour, so it inherits the red row colour on every palette.
-    el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.tabs button')[1]!.click()
+    const seg = el.shadowRoot!.querySelector('ak-segmented') as unknown as {
+      shadowRoot: ShadowRoot
+    }
+    seg.shadowRoot.querySelectorAll<HTMLButtonElement>('button')[1]!.click()
     await vi.advanceTimersByTimeAsync(10)
     for (const palette of ['black', 'white', 'cream'] as const) {
       await selectPalette(palette)
