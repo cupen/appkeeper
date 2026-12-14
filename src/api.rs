@@ -19,6 +19,11 @@ pub mod msg_type {
     /// A subscriber fell behind: N lines of one stream were dropped for it.
     /// Its own frame type so structural markers never mix with log content.
     pub const LOG_GAP: u8 = 6;
+    /// The retained metrics window, sent once per connection after the
+    /// snapshot (webui-api: 指标历史推送).
+    pub const METRICS_HISTORY: u8 = 7;
+    /// One sampling tick: the newest point of every series.
+    pub const METRICS_SAMPLE: u8 = 8;
     /// Payloads at least this large are zlib-compressed (flag bit 7).
     pub const COMPRESS_THRESHOLD: usize = 512;
 }
@@ -59,6 +64,24 @@ pub fn decode_ws_message(frame: &[u8]) -> Result<(u8, Vec<u8>), String> {
     dec.read_to_end(&mut payload)
         .map_err(|e| format!("zlib decompress failed: {e}"))?;
     Ok((msg_type, payload))
+}
+
+/// Encode a metrics frame (`METRICS_HISTORY` / `METRICS_SAMPLE`):
+/// MessagePack of the shared columnar structs. The REST endpoint serializes
+/// the same struct as JSON — one source, both encodings (design D3).
+pub fn encode_metrics_frame(msg_type: u8, doc: &crate::metrics::MetricsHistoryDoc) -> Vec<u8> {
+    let payload = rmp_serde::to_vec_named(doc).unwrap_or_default();
+    encode_ws_message(msg_type, &payload)
+}
+
+/// Decode a metrics frame (type + MessagePack series payload).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn decode_metrics_frame(
+    frame: &[u8],
+) -> Result<(u8, crate::metrics::MetricsHistoryDoc), String> {
+    let (msg_type, payload) = decode_ws_message(frame)?;
+    let doc = rmp_serde::from_slice(&payload).map_err(|e| format!("bad metrics frame: {e}"))?;
+    Ok((msg_type, doc))
 }
 
 /// Encode a log-chunk frame: type byte, u16 name length, program name,
@@ -152,6 +175,75 @@ mod tests {
         let (t, p) = decode_ws_message(&frame).unwrap();
         assert_eq!(t, msg_type::SNAPSHOT);
         assert_eq!(p, payload);
+    }
+
+    /// webui-overview-redesign 3.2: metrics frames carry the shared columnar
+    /// series (MessagePack on the wire, JSON on REST) — nulls survive, and a
+    /// full 300-point window is zlib-compressed.
+    #[test]
+    fn metrics_frame_roundtrip_preserves_nulls() {
+        use crate::metrics::{MetricsHistoryDoc, ProgramSeries, SystemSeries};
+        let doc = MetricsHistoryDoc {
+            seq: 42,
+            step_ms: 1_000,
+            system: SystemSeries {
+                ts: vec![1, 2],
+                cpu: vec![Some(3.5), None],
+                mem_used: vec![1, 2],
+                mem_total: vec![3, 4],
+            },
+            programs: vec![ProgramSeries {
+                name: "web".into(),
+                ts: vec![1, 2],
+                cpu: vec![None, Some(1.5)],
+                mem: vec![None, Some(4096)],
+                log_ts: vec![2],
+                out: vec![Some(7)],
+                err: vec![Some(0)],
+            }],
+        };
+        for t in [msg_type::METRICS_HISTORY, msg_type::METRICS_SAMPLE] {
+            let frame = encode_metrics_frame(t, &doc);
+            let (got_type, got) = decode_metrics_frame(&frame).unwrap();
+            assert_eq!(got_type, t);
+            assert_eq!(got, doc, "nulls and series survive the wire");
+        }
+        // New type bytes never collide with the existing ones.
+        assert_eq!(msg_type::METRICS_HISTORY, 7);
+        assert_eq!(msg_type::METRICS_SAMPLE, 8);
+    }
+
+    #[test]
+    fn metrics_frame_compresses_a_full_window() {
+        use crate::metrics::{HISTORY_POINTS, MetricsHistoryDoc, ProgramSeries, SystemSeries};
+        let n = HISTORY_POINTS;
+        let series: Vec<Option<u64>> = (0..n as i64).map(|i| Some((i % 7) as u64)).collect();
+        let doc = MetricsHistoryDoc {
+            seq: n as u64,
+            step_ms: 1_000,
+            system: SystemSeries {
+                ts: (0..n as i64).collect(),
+                cpu: series.iter().map(|v| v.map(|x| x as f64)).collect(),
+                mem_used: (0..n as u64).collect(),
+                mem_total: vec![1; n],
+            },
+            programs: (0..4)
+                .map(|p| ProgramSeries {
+                    name: format!("p{p}"),
+                    ts: (0..n as i64).collect(),
+                    cpu: vec![Some(1.0); n],
+                    mem: vec![Some(1); n],
+                    log_ts: (0..n as i64).collect(),
+                    out: vec![Some(0); n],
+                    err: vec![Some(0); n],
+                })
+                .collect(),
+        };
+        let frame = encode_metrics_frame(msg_type::METRICS_HISTORY, &doc);
+        assert_ne!(frame[0] & 0x80, 0, "a full window is compressed");
+        let (t, got) = decode_metrics_frame(&frame).unwrap();
+        assert_eq!(t, msg_type::METRICS_HISTORY);
+        assert_eq!(got, doc);
     }
 
     #[test]

@@ -175,6 +175,32 @@ async fn program_logs(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct MetricsQuery {
+    program: Option<String>,
+}
+
+/// `GET /api/metrics/history` — the retained metrics window (webui-api:
+/// 指标历史查询). Same session gate as the other `/api/*` reads; the optional
+/// `program` narrows it to one series (unknown → 404, never another program's
+/// data). Reading locks only the history area — never the supervision state
+/// across a syscall.
+async fn metrics_history(
+    State(sup): State<Arc<Supervisor>>,
+    Query(q): Query<MetricsQuery>,
+) -> Response {
+    match q.program.as_deref() {
+        Some(name) => {
+            let known = sup.state.lock().unwrap().programs.contains_key(name);
+            if !known {
+                return api_error(StatusCode::NOT_FOUND, &format!("unknown program {name:?}"));
+            }
+            Json(sup.metrics.history_of(Some(name))).into_response()
+        }
+        None => Json(sup.metrics.history()).into_response(),
+    }
+}
+
 async fn pending(State(sup): State<Arc<Supervisor>>) -> Json<crate::supervisor::PendingDoc> {
     let doc = sup.state.lock().unwrap().pending.clone();
     Json(doc)
@@ -340,6 +366,7 @@ pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token:
             post(program_custom_action),
         )
         .route("/api/programs/{name}/{action}", post(program_action))
+        .route("/api/metrics/history", get(metrics_history))
         .route("/api/pending", get(pending))
         .route("/api/apply", post(apply))
         .route("/api/apps/{name}/remove", post(app_remove))
@@ -867,6 +894,23 @@ async fn ws_session(socket: WebSocket, sup: Arc<Supervisor>, stop: Arc<WebuiLife
             .await;
     }
 
+    // Metrics history: once per connection, right after the snapshot
+    // (webui-api: 重连重发历史 — no cross-connection resume). The dev host has
+    // no sampler and MUST NOT forge a history, so it pushes neither history
+    // nor sample frames (dev-host contract).
+    let metrics_enabled = sup.host() != crate::supervisor::Host::Dev;
+    let mut last_metrics_seq = 0u64;
+    if metrics_enabled {
+        let history = sup.metrics.history();
+        last_metrics_seq = history.seq;
+        let _ = out_tx
+            .send(Some(api::encode_metrics_frame(
+                msg_type::METRICS_HISTORY,
+                &history,
+            )))
+            .await;
+    }
+
     let mut heartbeat = tokio::time::interval(WS_HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut subs: HashMap<(String, Stream), tokio::task::JoinHandle<()>> = HashMap::new();
@@ -974,6 +1018,22 @@ async fn ws_session(socket: WebSocket, sup: Arc<Supervisor>, stop: Arc<WebuiLife
                     if let Ok(bytes) = serde_json::to_vec(&payload) {
                         let _ = out_tx
                             .send(Some(api::encode_ws_message(msg_type::STATUS, &bytes)))
+                            .await;
+                    }
+                }
+                // Metrics: one SAMPLE frame per new sampling tick (the
+                // sampler's cadence, not the poll's). A missed tick leaves a
+                // gap in the series rather than a duplicated point.
+                if metrics_enabled {
+                    let seq = sup.metrics.seq();
+                    if seq != last_metrics_seq {
+                        let sample = sup.metrics.samples_after(last_metrics_seq);
+                        last_metrics_seq = seq;
+                        let _ = out_tx
+                            .send(Some(api::encode_metrics_frame(
+                                msg_type::METRICS_SAMPLE,
+                                &sample,
+                            )))
                             .await;
                     }
                 }
@@ -2013,6 +2073,202 @@ mod tests {
             mem_total_bytes: 8192,
         });
         (sup, name)
+    }
+
+    /// Inject one history tick (the sampler is the only writer in
+    /// production; tests write the table directly).
+    fn seed_history(sup: &Arc<Supervisor>, name: &str, ts: i64) {
+        sup.metrics.record_sample(
+            ts,
+            vec![crate::metrics::ProgramSample {
+                name: name.to_string(),
+                generation: 0,
+                cpu_percent: Some(12.5),
+                mem_bytes: Some(4096),
+                out: Some(3),
+                err: Some(1),
+            }],
+            Some(crate::metrics::SystemPoint {
+                ts,
+                cpu_percent: Some(3.5),
+                mem_used_bytes: 1024,
+                mem_total_bytes: 8192,
+            }),
+        );
+    }
+
+    /// webui-overview-redesign 3.3: `GET /api/metrics/history` sits behind
+    /// the console session gate, filters by `program` (unknown → 404), and is
+    /// compressed for the browser.
+    #[tokio::test]
+    async fn api_metrics_history_requires_a_session_and_serves_the_series() {
+        let (sup, name) = sup_with_metrics();
+        seed_history(&sup, &name, 1_000);
+        let app = build_router(sup.clone(), test_stop(), "tok");
+
+        // No session → 401 and not one series in the body.
+        let (status, body, _) = call(app.clone(), "GET", "/api/metrics/history", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains(&name),
+            "401 must not leak history"
+        );
+
+        // Exchange the token for a session cookie, then read the series.
+        let (status, _, set_cookie) = call(
+            app.clone(),
+            "POST",
+            "/api/auth",
+            None,
+            Some(r#"{"token":"tok"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+        let (status, body, _) = call(
+            app.clone(),
+            "GET",
+            "/api/metrics/history",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let doc: crate::metrics::MetricsHistoryDoc = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc.step_ms, crate::metrics::HISTORY_STEP_MS);
+        let series = doc.programs.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(series.ts, vec![1_000]);
+        assert_eq!(series.cpu, vec![Some(12.5)]);
+        assert_eq!(series.log_ts, vec![1_000]);
+        assert_eq!(series.out, vec![Some(3)]);
+        assert_eq!(doc.system.ts, vec![1_000]);
+
+        // `program=` narrows to one series; an unknown name is a 404.
+        let (status, body, _) = call(
+            app.clone(),
+            "GET",
+            "/api/metrics/history?program=ghost",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v.get("error").is_some(), "404 carries an error object: {v}");
+        assert!(v.get("programs").is_none(), "no other program's history");
+
+        // The browser asks for gzip; the response is compressed.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/metrics/history")
+                    .header("cookie", &cookie)
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "history is served compressed"
+        );
+    }
+
+    /// webui-overview-redesign 3.3: the snapshot is followed by one history
+    /// frame, and each new sampling tick pushes a SAMPLE frame carrying only
+    /// the new point.
+    #[tokio::test]
+    async fn ws_pushes_history_then_samples() {
+        let (sup, name) = sup_with_metrics();
+        seed_history(&sup, &name, 1_000);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sup2 = sup.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(sup2, test_stop(), "")).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+
+        // First frame: the full snapshot; second: the whole history.
+        let msg = ws.next().await.unwrap().unwrap();
+        let (t, _) = api::decode_ws_message(&msg.into_data()).unwrap();
+        assert_eq!(t, msg_type::SNAPSHOT, "the first frame is the snapshot");
+        let msg = ws.next().await.unwrap().unwrap();
+        let (t, history) = api::decode_metrics_frame(&msg.into_data()).unwrap();
+        assert_eq!(t, msg_type::METRICS_HISTORY);
+        let series = history.programs.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(series.ts, vec![1_000]);
+        assert_eq!(history.system.ts, vec![1_000]);
+
+        // A new tick arrives as a SAMPLE frame within one poll.
+        seed_history(&sup, &name, 2_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "no sample frame");
+            let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("a frame arrives")
+                .expect("the stream stays open")
+                .unwrap();
+            let Ok((t, payload)) = api::decode_ws_message(&msg.into_data()) else {
+                continue;
+            };
+            if t != msg_type::METRICS_SAMPLE {
+                continue;
+            }
+            let doc: crate::metrics::MetricsHistoryDoc = rmp_serde::from_slice(&payload).unwrap();
+            let s = doc.programs.iter().find(|p| p.name == name).unwrap();
+            assert_eq!(s.ts, vec![2_000], "only the new point is pushed");
+            assert_eq!(doc.seq, 2);
+            break;
+        }
+    }
+
+    /// webui-overview-redesign 3.3 / dev-host contract: the dev host has no
+    /// sampler — the endpoint returns an empty window and `/ws` pushes no
+    /// metrics frames (no forged history).
+    #[tokio::test]
+    async fn dev_host_serves_an_empty_history_and_pushes_none() {
+        let (dev, _dir) = dev_sup();
+        let (status, body) = get(
+            build_router(dev.clone(), test_stop(), ""),
+            "/api/metrics/history",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["programs"], serde_json::json!([]));
+        assert_eq!(v["system"]["ts"], serde_json::json!([]));
+        assert_eq!(v["step_ms"], crate::metrics::HISTORY_STEP_MS);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dev2 = dev.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(dev2, test_stop(), "")).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let msg = ws.next().await.unwrap().unwrap();
+        let (t, _) = api::decode_ws_message(&msg.into_data()).unwrap();
+        assert_eq!(t, msg_type::SNAPSHOT);
+        // Whatever else arrives (the interval's immediate heartbeat tick, a
+        // status delta), it is never a metrics frame: no forged history.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1_200);
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+            let (t, _) = api::decode_ws_message(&msg.into_data()).unwrap();
+            assert_ne!(t, msg_type::METRICS_HISTORY, "no history frame in dev");
+            assert_ne!(t, msg_type::METRICS_SAMPLE, "no sample frame in dev");
+        }
     }
 
     #[tokio::test]
