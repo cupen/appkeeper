@@ -16701,6 +16701,75 @@ async fn dev_ws_connect(
     Ok(ws)
 }
 
+/// Connect with a session, send one log subscribe action, and read every
+/// binary frame for `window`. The first frame is the snapshot; log frames
+/// carry the replayed tail and then live output.
+async fn dev_ws_log_frames(
+    port: u16,
+    cookie: &str,
+    program: &str,
+    stream: &str,
+    window: Duration,
+) -> Result<Vec<Vec<u8>>> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut ws = dev_ws_connect(port, Some(cookie))
+        .await
+        .context("ws connect with a session for log follow")?;
+    let mut frames = Vec::new();
+    let first = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .context("the console sends a first frame")?;
+    match first {
+        Some(Ok(Message::Binary(data))) => frames.push(data.to_vec()),
+        other => bail!("the first ws frame is binary: {other:?}"),
+    }
+    let action = serde_json::json!({
+        "action": "subscribe", "program": program, "stream": stream
+    });
+    ws.send(Message::Binary(serde_json::to_vec(&action)?.into()))
+        .await
+        .context("send the subscribe action")?;
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, ws.next()).await {
+            Ok(Some(Ok(Message::Binary(data)))) => frames.push(data.to_vec()),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => bail!("ws log frame error: {e}"),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    Ok(frames)
+}
+
+/// Decode one WS log frame (type 3, uncompressed): `(program, stream, text)`.
+/// Small log frames are never compressed; anything else returns `None`.
+fn ws_log_frame(frame: &[u8]) -> Option<(String, u8, String)> {
+    let first = *frame.first()?;
+    if first & 0x7f != 3 || first & 0x80 != 0 {
+        return None;
+    }
+    let rest = &frame[1..];
+    if rest.len() < 3 {
+        return None;
+    }
+    let name_len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    let end = 2 + name_len;
+    if rest.len() < end + 1 {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&rest[2..end]).into_owned();
+    let stream = rest[end];
+    let text = String::from_utf8_lossy(&rest[end + 1..]).into_owned();
+    Some((name, stream, text))
+}
+
 /// Connect with a session, keep the first frame, then read for `window` while
 /// `trigger` runs on a side thread. Returns every binary frame in order.
 async fn dev_ws_collect(
@@ -17147,7 +17216,7 @@ fn dev_console_scenarios(
     )?;
 
     step(
-        "DC5. the dev capability gate: remove/apply/pending are 403, logs is 404, and nothing changed",
+        "DC5. the dev capability gate: remove/apply/pending are 403, logs is 200 from the memory ring, and nothing changed",
     );
     for (method, path) in [
         ("POST", "/api/apps/devshop/remove"),
@@ -17166,10 +17235,21 @@ fn dev_console_scenarios(
         code == 403,
         &format!("the gate answers before the session guard too: {code} {body}"),
     )?;
+    let (code, body) = dev_http(&base, None, "GET", "/api/programs/web/logs", None)?;
+    expect(
+        code == 401,
+        &format!("the dev log endpoint still requires a session: {code} {body}"),
+    )?;
     let (code, body) = dev_http(&base, Some(&cookie), "GET", "/api/programs/web/logs", None)?;
     expect(
-        code == 404 && body.contains("不采集程序输出"),
-        &format!("dev collects no program output: {code} {body}"),
+        code == 200,
+        &format!("the dev log endpoint serves the memory ring: {code} {body}"),
+    )?;
+    let log_doc: serde_json::Value =
+        serde_json::from_str(&body).with_context(|| format!("the log tail parses: {body}"))?;
+    expect(
+        log_doc["program"] == "web" && log_doc["lines"].is_array(),
+        &format!("the log endpoint keeps the daemon shape: {body}"),
     )?;
     let after_gate = dev_program(&dev_overview(&base, &cookie)?, "web")?;
     expect(
@@ -17177,14 +17257,107 @@ fn dev_console_scenarios(
         &format!("the refused calls changed nothing: {after_gate}"),
     )?;
 
-    step(
-        "DC6. `/ws` needs a session, its first frame is a snapshot, a stop pushes STATUS, and no log frame ever arrives",
-    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .context("build a tokio runtime for the ws client")?;
+
+    step(
+        "DC5b. dev logs tail then follow over /ws: the ring tail is replayed first, then new output arrives as log frames",
+    );
+    let log_proj = root.join("logproj");
+    std::fs::create_dir_all(&log_proj).context("create the log scenario project")?;
+    std::fs::write(
+        log_proj.join(DECLARATION_FILE),
+        "[program.emitter]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"echo log-first; sleep 3; echo log-second; sleep 100000\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    )?;
+    let log_proj_s = log_proj.display().to_string();
+    let mut log_dev = spawn_dev(
+        bin,
+        &log_proj,
+        &["dev", &log_proj_s, "--no-open"],
+        &env,
+        &root.join("dev-log.out"),
+        &root.join("dev-log.err"),
+    )?;
+    let log_err = wait_file_contains(
+        &root.join("dev-log.err"),
+        "ak: dev webui: ",
+        Duration::from_secs(20),
+    )?;
+    let (log_base, log_port, log_token) = parse_dev_console_url(&log_err)?;
+    let (log_code, log_cookie) = dev_exchange(&log_base, &log_token)?;
+    expect(
+        log_code == 200 && log_cookie.is_some(),
+        &format!("the log scenario gets a session: {log_code}"),
+    )?;
+    let log_cookie = log_cookie.context("the log scenario session cookie")?;
+    dev_wait_state(
+        &log_base,
+        &log_cookie,
+        "emitter",
+        "running",
+        Duration::from_secs(20),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, body) = dev_http(
+            &log_base,
+            Some(&log_cookie),
+            "GET",
+            "/api/programs/emitter/logs?stream=out&tail=5",
+            None,
+        )?;
+        if code == 200 && body.contains("log-first") {
+            break;
+        }
+        expect(
+            Instant::now() < deadline,
+            &format!("the tail carries log-first: {code} {body}"),
+        )?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log_frames = rt.block_on(dev_ws_log_frames(
+        log_port,
+        &log_cookie,
+        "emitter",
+        "out",
+        Duration::from_secs(5),
+    ))?;
+    let mut log_text = String::new();
+    for frame in &log_frames {
+        if let Some((name, stream, text)) = ws_log_frame(frame)
+            && name == "emitter"
+            && stream == 0
+        {
+            log_text.push_str(&text);
+        }
+    }
+    expect(
+        log_text.contains("log-first"),
+        &format!("the ring tail is replayed on subscribe: {log_text:?}"),
+    )?;
+    expect(
+        log_text.contains("log-second"),
+        &format!("new output is followed as log frames: {log_text:?}"),
+    )?;
+    expect(
+        log_text.find("log-first") < log_text.find("log-second"),
+        &format!("tail precedes the followed line: {log_text:?}"),
+    )?;
+    log_dev.sigterm()?;
+    let log_exit = log_dev.wait_exit(Duration::from_secs(20))?;
+    expect(
+        log_exit == 130,
+        &format!("the log scenario exits 130 on SIGTERM, got {log_exit}"),
+    )?;
+
+    step(
+        "DC6. `/ws` needs a session, its first frame is a snapshot, a stop pushes STATUS, and an unsubscribed session gets no log frames",
+    );
     match rt.block_on(dev_ws_connect(port, None)) {
         Ok(_) => bail!("the console accepted /ws without a session"),
         Err(boxed) => match *boxed {
