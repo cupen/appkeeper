@@ -166,7 +166,9 @@ describe('console components', () => {
     // 版本号) — the overview bar must not repeat it.
     expect(text).not.toContain('0.1.0')
     expect(el.shadowRoot!.querySelector('.version')).toBeNull()
-    expect(text).toContain('/tmp/appkeeper.toml')
+    // The config source is metadata, not a metric: it moved into the console
+    // info popup, so the bar must not carry it either (brand-info-popup D6).
+    expect(text).not.toContain('/tmp/appkeeper.toml')
     expect(text).toContain('21.5%')
     expect(text).toContain('4.0 GiB')
     const select = el.shadowRoot!.querySelector('#refresh-select') as HTMLSelectElement

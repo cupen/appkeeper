@@ -15,7 +15,6 @@ import { customElement, state } from 'lit/decorators.js'
 import { matchRoute, navigate, type RouteDef } from './router.js'
 import { ConsoleController, consoleStore } from './lib/store.js'
 import { isStandalone, type ProgramInfo } from './lib/types.js'
-import { getThemeMode, setThemeMode, type ThemeMode } from './theme.js'
 import { loadSidebarCollapsed, saveSidebarCollapsed } from './lib/prefs.js'
 import { scrollbarStyles } from './styles/shared.js'
 import { icon } from './components/icons.js'
@@ -27,7 +26,7 @@ import './views/program-detail.js'
 import './components/console-tree.js'
 import './components/overview-bar.js'
 import './components/credential-gate.js'
-import './components/version-dialog.js'
+import './components/info-dialog.js'
 import './components/action-results.js'
 
 // Exported for tests: the route resolution audit iterates these. Deep links
@@ -41,25 +40,20 @@ export const ROUTES: RouteDef[] = [
   { id: 'standalone', pattern: '/program/:program' },
 ]
 
-/** Theme-mode labels: the brand slot's three-way switch (design D4). */
-const THEME_LABELS: Record<ThemeMode, string> = {
-  system: '跟随系统',
-  dark: '暗',
-  light: '亮',
-}
-const THEME_MODES: ThemeMode[] = ['system', 'dark', 'light']
 
 @customElement('ak-app')
 export class AkApp extends LitElement {
   private console = new ConsoleController(this, consoleStore)
 
   @state() private routeId: string = 'dashboard'
-  /** About dialog visibility (show-build-version D3/D4). */
-  @state() private versionDialogOpen = false
+  /**
+   * The one console-info popup (brand-info-popup D2): both entries — the
+   * brand info icon and the version slot's double-click — open this, so the
+   * shell holds a single boolean and never a second metadata surface.
+   */
+  @state() private infoOpen = false
   /** Narrow-screen drawer state: collapsed by default (design D3). */
   @state() private navOpen = false
-  /** Current theme mode, mirrored into the brand slot's switch (design D4). */
-  @state() private themeMode: ThemeMode = getThemeMode()
   /**
    * Wide-screen sidebar collapse (webui-ui: 侧栏折叠与紧凑行 / design D12),
    * persisted so reopening the page keeps the choice.
@@ -67,6 +61,8 @@ export class AkApp extends LitElement {
   @state() private navCollapsed: boolean = loadSidebarCollapsed()
 
   private params: Record<string, string> = {}
+  /** The element that opened the info popup; focus returns to it on close. */
+  private infoTrigger: HTMLElement | null = null
   /** Set while a removal-driven redirect is queued (one shot). */
   private redirecting = false
   private onNavigateBound: () => void = () => {}
@@ -175,10 +171,7 @@ export class AkApp extends LitElement {
         width: 56px;
         padding-inline: var(--ak-space-1);
       }
-      nav[data-collapsed='true'] .brand .name,
-      nav[data-collapsed='true'] .brand .mode-badge,
-      nav[data-collapsed='true'] .version,
-      nav[data-collapsed='true'] .theme-switch,
+      nav[data-collapsed='true'] .brand-text,
       nav[data-collapsed='true'] ak-console-tree,
       nav[data-collapsed='true'] .nav-toggle {
         display: none;
@@ -186,7 +179,13 @@ export class AkApp extends LitElement {
       nav[data-collapsed='true'] .brand-block {
         align-items: center;
       }
+      /* The rail keeps the mark and the info icon only, stacked and centred
+         inside the 56px track, so the theme entry survives the collapse
+         (brand-info-popup D7). */
       nav[data-collapsed='true'] .brand {
+        flex-direction: column;
+        align-items: center;
+        gap: var(--ak-space-1);
         padding: var(--ak-space-2) 0;
       }
       nav[data-collapsed='true'] .nav-collapse {
@@ -202,19 +201,22 @@ export class AkApp extends LitElement {
       align-items: flex-start;
       min-width: 0;
     }
+    /* Brand block (brand-info-popup D3): the mark beside one text column that
+       stacks the app name + DEV badge above the version, so mark, name and
+       version read as a single unit instead of three loose lines. Top-aligned
+       (not centred) is what lets the text column keep its own rhythm when the
+       mark is resized. */
     .brand {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: var(--ak-space-3);
       padding: var(--ak-space-2);
-      text-decoration: none;
-      color: var(--ak-text-bright);
     }
     .brand .mark {
       display: grid;
       place-items: center;
-      width: 28px;
-      height: 28px;
+      width: 34px;
+      height: 34px;
       flex: 0 0 auto;
       border-radius: var(--ak-radius-md);
       background: linear-gradient(135deg, var(--ak-accent-strong), #4338ca);
@@ -225,6 +227,34 @@ export class AkApp extends LitElement {
       box-shadow:
         var(--ak-shadow-1),
         inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    }
+    /* Name row above, version row below — one shared left edge, so no offset
+       arithmetic is needed to align the version with the name. */
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      min-width: 0;
+    }
+    .brand-name {
+      display: flex;
+      align-items: center;
+      gap: var(--ak-space-2);
+      min-width: 0;
+      /* Tight line box: name + 2px + version must not outgrow the 34px
+         mark, or the version row would add height to the brand block
+         (webui-ui: 不改变品牌行高). */
+      line-height: 1.2;
+    }
+    .brand-name a {
+      color: var(--ak-text-bright);
+      text-decoration: none;
+      border-radius: var(--ak-radius-sm);
+    }
+    .brand-name a:focus-visible {
+      outline: var(--ak-focus-ring);
+      outline-offset: 2px;
     }
     .brand .name {
       font-weight: 700;
@@ -249,16 +279,16 @@ export class AkApp extends LitElement {
       font-weight: 700;
       letter-spacing: 0.08em;
     }
-    /* Version slot under the app name (show-build-version D3): same small
-       grey type as the old brand caption, aligned with the name text, and it
-       never adds height to the brand row itself. */
+    /* Version slot under the app name (brand-info-popup D3): the metadata step
+       of the type ladder (11px), 2px under the name, same grey as the brand
+       caption — the one place the 2xs step is allowed. */
     .version {
-      margin-left: calc(var(--ak-space-2) + 28px + var(--ak-space-3));
       padding: 0;
       border: none;
       background: none;
       font: inherit;
-      font-size: var(--ak-fs-xs, 12px);
+      font-size: var(--ak-fs-2xs, 11px);
+      line-height: 1.2;
       color: var(--ak-text-dim);
       cursor: pointer;
       border-radius: var(--ak-radius-sm);
@@ -276,39 +306,32 @@ export class AkApp extends LitElement {
       outline: var(--ak-focus-ring, 1px solid #7c86ff);
       outline-offset: 2px;
     }
-    /* Three-way theme switch in the brand slot; visible on narrow, unlike version. */
-    .theme-switch {
+    /* Info entry (brand-info-popup D2/D7): a 28px icon-only hit area beside
+       the app name — the discoverable half of the pair whose other half is the
+       version slot's double-click. Icon-only, so its accessible name is the
+       label; it rides the same 28px row height as every other rail control. */
+    .info-btn {
+      align-self: center;
       display: inline-flex;
-      gap: 2px;
-      margin-left: calc(var(--ak-space-2) + 28px + var(--ak-space-3));
-      padding: 2px;
-      border: 1px solid var(--ak-border);
-      border-radius: var(--ak-radius-full);
-      background: var(--ak-surface-2);
-      box-sizing: border-box;
-    }
-    .theme-btn {
-      appearance: none;
-      border: none;
+      align-items: center;
+      justify-content: center;
+      width: var(--ak-row-h, 28px);
+      height: var(--ak-row-h, 28px);
+      flex: 0 0 auto;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: var(--ak-radius-sm);
       background: none;
       color: var(--ak-text-dim);
-      font: inherit;
-      font-size: var(--ak-fs-xs, 12px);
-      line-height: 1;
-      padding: 0 var(--ak-space-2);
-      min-height: calc(var(--ak-control-h, 32px) - 8px);
-      border-radius: var(--ak-radius-full);
       cursor: pointer;
+      box-sizing: border-box;
     }
-    .theme-btn:hover {
-      color: var(--ak-text);
+    .info-btn:hover {
+      background: var(--ak-surface-2);
+      color: var(--ak-text-bright);
     }
-    .theme-btn[aria-pressed='true'] {
-      background: var(--ak-accent-soft);
-      color: var(--ak-accent-hover);
-    }
-    .theme-btn:focus-visible {
-      outline: var(--ak-focus-ring, 1px solid #7c86ff);
+    .info-btn:focus-visible {
+      outline: var(--ak-focus-ring);
       outline-offset: 2px;
     }
     /* Narrow-screen top bar: the toggle replaces the always-on tree. */
@@ -406,7 +429,8 @@ export class AkApp extends LitElement {
       .nav-collapse {
         display: none;
       }
-      /* Brand row keeps the theme switch beside it (4.3: never hidden). */
+      /* The top bar keeps the brand row inline: the name keeps the info icon
+         beside it (the version slot hides, brand-info-popup D7/D8). */
       .brand-block {
         flex-direction: row;
         align-items: center;
@@ -414,9 +438,6 @@ export class AkApp extends LitElement {
         flex-wrap: wrap;
         position: relative;
         z-index: 22;
-      }
-      .theme-switch {
-        margin-left: auto;
       }
       .nav-toggle {
         display: flex;
@@ -607,19 +628,21 @@ export class AkApp extends LitElement {
     this.toggleNav()
   }
 
-  private selectTheme(mode: ThemeMode): void {
-    setThemeMode(mode)
-    this.themeMode = getThemeMode()
-  }
-
   /** Version slot label: the projected daemon version, `v—` before any projection. */
   private versionLabel(): string {
     const version = this.console.snapshot.doc?.daemon.version
     return version ? `v${version}` : 'v—'
   }
 
-  private openVersionDialog(): void {
-    this.versionDialogOpen = true
+  /**
+   * Open the one console-info popup. The trigger is remembered because the
+   * dialog is unmounted on close, and the trigger sits outside it either way
+   * (brand-info-popup D2: one popup, one state, focus returns where it came
+   * from).
+   */
+  private openInfoDialog(trigger: HTMLElement | null): void {
+    this.infoTrigger = trigger
+    this.infoOpen = true
   }
 
   /**
@@ -630,14 +653,15 @@ export class AkApp extends LitElement {
   private onVersionKeydown(e: KeyboardEvent): void {
     if (e.key !== 'Enter' && e.key !== ' ') return
     e.preventDefault()
-    this.openVersionDialog()
+    this.openInfoDialog(e.currentTarget as HTMLElement)
   }
 
-  private async closeVersionDialog(): Promise<void> {
-    this.versionDialogOpen = false
+  private async closeInfoDialog(): Promise<void> {
+    const trigger = this.infoTrigger
+    this.infoOpen = false
+    this.infoTrigger = null
     await this.updateComplete
-    // The trigger is outside the dialog, so focusing it never re-opens.
-    this.renderRoot.querySelector<HTMLButtonElement>('.version')?.focus()
+    trigger?.focus()
   }
 
   protected render(): unknown {
@@ -676,41 +700,39 @@ export class AkApp extends LitElement {
           ${icon(this.navCollapsed ? 'chevrons-right' : 'chevrons-left')}
         </button>
         <div class="brand-block">
-          <a class="brand" href="/">
+          <div class="brand">
             <span class="mark" aria-hidden="true">ak</span>
-            <span class="name">appkeeper</span>
-            ${this.devMode
-              ? html`<span class="mode-badge" role="status" aria-label="开发模式">DEV</span>`
-              : nothing}
-          </a>
-          <button
-            class="version"
-            type="button"
-            title="双击查看版本详情"
-            aria-label=${`appkeeper 版本 ${this.versionLabel()}，双击查看版本详情`}
-            aria-haspopup="dialog"
-            aria-expanded=${String(this.versionDialogOpen)}
-            @dblclick=${() => this.openVersionDialog()}
-            @keydown=${(e: KeyboardEvent) => this.onVersionKeydown(e)}
-          >
-            ${this.versionLabel()}
-          </button>
-          <div class="theme-switch" role="group" aria-label="明暗主题">
-            ${THEME_MODES.map(
-              (mode) => html`
-                <button
-                  type="button"
-                  class="theme-btn"
-                  data-mode=${mode}
-                  aria-pressed=${String(this.themeMode === mode)}
-                  aria-label=${`主题：${THEME_LABELS[mode]}`}
-                  title=${THEME_LABELS[mode]}
-                  @click=${() => this.selectTheme(mode)}
-                >
-                  ${THEME_LABELS[mode]}
-                </button>
-              `,
-            )}
+            <div class="brand-text">
+              <div class="brand-name">
+                <a href="/"><span class="name">appkeeper</span></a>
+                ${this.devMode
+                  ? html`<span class="mode-badge" role="status" aria-label="开发模式">DEV</span>`
+                  : nothing}
+              </div>
+              <button
+                class="version"
+                type="button"
+                title="双击查看版本详情"
+                aria-label=${`appkeeper 版本 ${this.versionLabel()}，双击查看版本详情`}
+                aria-haspopup="dialog"
+                aria-expanded=${String(this.infoOpen)}
+                @dblclick=${(e: MouseEvent) => this.openInfoDialog(e.currentTarget as HTMLElement)}
+                @keydown=${(e: KeyboardEvent) => this.onVersionKeydown(e)}
+              >
+                ${this.versionLabel()}
+              </button>
+            </div>
+            <button
+              class="info-btn"
+              type="button"
+              aria-label="控制台信息"
+              title="控制台信息"
+              aria-haspopup="dialog"
+              aria-expanded=${String(this.infoOpen)}
+              @click=${(e: MouseEvent) => this.openInfoDialog(e.currentTarget as HTMLElement)}
+            >
+              ${icon('about')}
+            </button>
           </div>
         </div>
         <button
@@ -796,12 +818,12 @@ export class AkApp extends LitElement {
                 : html`<ak-dashboard></ak-dashboard>`}
         </div>
       </main>
-      ${this.versionDialogOpen
-        ? html`<ak-version-dialog
+      ${this.infoOpen
+        ? html`<ak-info-dialog
             .daemon=${doc?.daemon ?? null}
             .programCount=${doc?.programs.length ?? 0}
-            @ak-version-closed=${() => void this.closeVersionDialog()}
-          ></ak-version-dialog>`
+            @ak-info-closed=${() => void this.closeInfoDialog()}
+          ></ak-info-dialog>`
         : nothing}
       <!-- Custom-action results live at the shell layer so they survive
            route changes until dismissed (webui-ui: 结果面板跨路由保留). -->

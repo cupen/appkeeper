@@ -17,30 +17,30 @@ function css(): string {
 describe('overview bar layout (webui-visual-system: 顶栏指标完整显示)', () => {
   it('folds to two rows below 1120px without squeezing any metric', () => {
     const text = css()
-    // The >=1120px layout stays a single row.
+    // The >=1120px layout stays a single row of five cells — no config cell
+    // (brand-info-popup D6).
+    expect(text).toMatch(/grid-template-areas:\s*'uptime monitor cpu mem refresh'/)
+    // The mid-width layout is two rows: uptime/monitor, then cpu/mem/refresh.
+    // The `.` spacer keeps both rows the same width so the declaration is valid.
     expect(text).toMatch(
-      /grid-template-areas:\s*'config uptime monitor cpu mem refresh'/,
+      /@media \(max-width: 1119\.98px\)[\s\S]{0,500}grid-template-areas:\s*'uptime monitor \.'\s*'cpu mem refresh'/,
     )
-    // The mid-width layout is two rows; the refresh control sits inside row 2
-    // (it used to span both rows and could be pushed to the edge).
+    // Both metric labels size to content; only the refresh track stretches, so
+    // neither a value nor the refresh selector shrinks below its content.
     expect(text).toMatch(
-      /@media \(max-width: 1119\.98px\)[\s\S]{0,400}grid-template-areas:\s*'config uptime monitor'\s*'cpu mem refresh'/,
-    )
-    // Row 2 mixes one stretchy CPU track with content-sized memory/refresh
-    // tracks, so neither the memory reading nor the refresh selector is ever
-    // allowed to shrink below its content.
-    expect(text).toMatch(
-      /@media \(max-width: 1119\.98px\)[\s\S]{0,600}grid-template-columns:\s*minmax\(0, 1fr\) max-content max-content/,
+      /@media \(max-width: 1119\.98px\)[\s\S]{0,600}grid-template-columns:\s*max-content max-content minmax\(0, 1fr\)/,
     )
   })
 
-  it('never ellipsises a metric value (only the config path truncates)', () => {
+  it('never ellipsises a metric value and carries no truncatable cell', () => {
     const text = css()
     // The generic value cell keeps its content width and no ellipsis.
     expect(text).toMatch(/\.item \.v\s*\{[^}]*white-space:\s*nowrap/)
     expect(text).not.toMatch(/\.item \.v\s*\{[^}]*text-overflow:\s*ellipsis/)
-    // Only `.config .v` is allowed to truncate — a path is not a metric.
-    expect(text).toMatch(/\.config \.v\s*\{[^}]*text-overflow:\s*ellipsis/)
+    // The config path left the bar entirely (brand-info-popup D6): no config
+    // cell, no ellipsis rule, no grid track.
+    expect(text).not.toContain('.config')
+    expect(text).not.toMatch(/grid-template-areas:[^;]*config/)
   })
 
   it('keeps the refresh control visible with its own content width', () => {
@@ -61,13 +61,13 @@ describe('overview bar layout (webui-visual-system: 顶栏指标完整显示)', 
 
   // -- fix-webui-detail-and-bar-layout 2.1 ---------------------------------
 
-  it('folds to two columns and five complete rows below 720px (webui-visual-system: 窄屏指标完整)', () => {
+  it('folds to two columns and four complete rows below 720px (webui-visual-system: 窄屏指标完整)', () => {
     const text = css()
     // Every row declares exactly the two cells the template defines, so the
-    // declaration is valid (the old one-cell `'config'` first row was dropped
-    // wholesale, silently falling back to the wide three-column layout).
+    // declaration is valid (a ragged row is dropped wholesale, silently
+    // falling back to the wide three-column layout).
     expect(text).toMatch(
-      /@media \(max-width: 719\.98px\)[\s\S]{0,400}grid-template-areas:\s*'config config'\s*'uptime monitor'\s*'cpu cpu'\s*'mem mem'\s*'refresh refresh'/,
+      /@media \(max-width: 719\.98px\)[\s\S]{0,400}grid-template-areas:\s*'uptime monitor'\s*'cpu cpu'\s*'mem mem'\s*'refresh refresh'/,
     )
     expect(text).toMatch(
       /@media \(max-width: 719\.98px\)[\s\S]{0,500}grid-template-columns:\s*minmax\(0, 1fr\) max-content/,
@@ -133,6 +133,26 @@ function bar(history: SystemSeries | null) {
   document.body.appendChild(el)
   return el
 }
+
+// -- webui-brand-info-popup 3.3: five cells, no config source ---------------
+
+describe('overview bar cells (brand-info-popup 3.3)', () => {
+  it('renders only uptime, monitor, system CPU/memory and refresh', async () => {
+    const el = bar(series())
+    await el.updateComplete
+    const barEl = el.shadowRoot!.querySelector('.bar')!
+    const items = [...barEl.querySelectorAll('.item')].map((i) => i.className)
+    expect(items).toEqual(['item uptime', 'item monitor', 'item cpu', 'item mem'])
+    // The refresh control is the fifth cell.
+    expect(barEl.querySelector('ak-select.refresh')).not.toBeNull()
+    // The config path lives in the info popup, never in the bar.
+    const text = el.shadowRoot!.textContent!.replace(/\s+/g, ' ')
+    expect(text).not.toContain('/tmp/appkeeper.toml')
+    expect(text).not.toContain('配置')
+    expect(barEl.querySelector('[title]')).toBeNull()
+    el.remove()
+  })
+})
 
 describe('overview bar system trends (webui-overview-redesign 4.3)', () => {
   it('draws the system CPU and memory trend from the retained history', async () => {

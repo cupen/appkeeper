@@ -84,13 +84,15 @@
   --ak-space-10: 40px;
 
   /* Type scale (theme-invariant; the light re-map below only changes colours
-   * and shadows). Five absolute px steps — |px| so the root font size can never
-   * drift the computed values: xs = minimum auxiliary/labels (12), sm = table
-   * headers and explanatory text (13), md = body (14), lg = section and page
-   * title (16), xl = the summary bar's big number (20). A denser, Datadog/
-   * Grafana-like ladder: no 18px or 24px step, because a denser console reads
-   * by weight and colour, not by growing type
+   * and shadows). Six absolute px steps — |px| so the root font size can never
+   * drift the computed values: 2xs = metadata only (11, the brand version
+   * slot), xs = minimum auxiliary/labels (12), sm = table headers and
+   * explanatory text (13), md = body (14), lg = section and page title (16),
+   * xl = the summary bar's big number (20). A denser, Datadog/Grafana-like
+   * ladder: no 18px or 24px step, because a denser console reads by weight and
+   * colour, not by growing type
    * (webui-visual-system: 收敛的排版与间距尺度). */
+  --ak-fs-2xs: 11px;
   --ak-fs-xs: 12px;
   --ak-fs-sm: 13px;
   --ak-fs-md: 14px;

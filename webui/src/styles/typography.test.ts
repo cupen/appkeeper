@@ -21,7 +21,8 @@ function tokenValue(name: string): string {
 }
 
 describe('type scale, row height and control height (webui-visual-system: 收敛的排版与间距尺度)', () => {
-  it('ships exactly five absolute-px steps: 12 / 13 / 14 / 16 / 20', () => {
+  it('ships exactly six absolute-px steps: 11 / 12 / 13 / 14 / 16 / 20', () => {
+    expect(tokenValue('--ak-fs-2xs')).toBe('11px')
     expect(tokenValue('--ak-fs-xs')).toBe('12px')
     expect(tokenValue('--ak-fs-sm')).toBe('13px')
     expect(tokenValue('--ak-fs-md')).toBe('14px')
@@ -31,7 +32,7 @@ describe('type scale, row height and control height (webui-visual-system: 收敛
 
   it('declares no step outside the ladder (18px / 24px are retired)', () => {
     const declared = [...tokensCss.matchAll(/--ak-fs-[a-z0-9]+:\s*([^;]+);/g)].map((m) => m[1]!.trim())
-    expect(declared.sort()).toEqual(['12px', '13px', '14px', '16px', '20px'])
+    expect(declared.sort()).toEqual(['11px', '12px', '13px', '14px', '16px', '20px'])
     expect(declared).not.toContain('18px')
     expect(declared).not.toContain('24px')
   })

@@ -1,11 +1,11 @@
 /**
- * Daemon overview bar (webui-ui: 守护进程概况): config source, monitor
- * interval, uptime, system CPU/memory — the page-level strip that covers
- * every app — plus the refresh-frequency selector (1/3/5/10s, default 3s,
- * persisted). The selector throttles LIST/METRIC display updates only; log
- * following is realtime regardless (webui-ui: 刷新频率控制). The daemon
- * version lives only in the sidebar brand slot (webui-ui: 品牌位版本号) —
- * this bar deliberately does not repeat it.
+ * Daemon overview bar (webui-ui: 守护进程概况): monitor interval, uptime,
+ * system CPU/memory — the page-level strip that covers every app — plus the
+ * refresh-frequency selector (1/3/5/10s, default 3s, persisted). The selector
+ * throttles LIST/METRIC display updates only; log following is realtime
+ * regardless (webui-ui: 刷新频率控制). Low-frequency metadata — the config
+ * source and the daemon version — lives in the console-info popup opened from
+ * the brand slot, never in this bar (brand-info-popup D6).
  */
 
 import { LitElement, css, html, nothing } from 'lit'
@@ -160,25 +160,27 @@ export class AkOverviewBar extends LitElement {
       color: var(--ak-text);
     }
 
-    /* Daemon overview: an explicit grid, never flex-wrap. Fixed breakpoints
-     *   ≥1120px — one row of six columns;
-     *   720–1119px — two rows (config/uptime/monitor, then CPU/mem/refresh);
+    /* Daemon overview: an explicit grid, never flex-wrap. Five cells only —
+     * uptime, monitor interval, system CPU, system memory and the refresh
+     * control. The config source and the version are metadata, not metrics:
+     * both live in the console-info popup opened from the brand slot
+     * (brand-info-popup D6), so the bar no longer carries a truncatable cell.
+     * Fixed breakpoints:
+     *   ≥1120px — one row of five columns;
+     *   720–1119px — two rows (uptime/monitor, then CPU/mem/refresh);
      *   ≤720px — two columns so nothing is pushed off-screen.
      * Metric values never truncate: at a narrow width the bar folds into the
      * next row instead of ellipsising a number
-     * (webui-visual-system: 顶栏指标完整显示). Only the config path is allowed
-     * to truncate — a path is not a metric. No version cell: the daemon
-     * version lives only in the sidebar brand slot (webui-ui: 品牌位版本号与
-     * 关于对话框). No margin-left:auto anywhere: a lone control cannot jump to
-     * a row's right edge (webui-visual-system: 断点行为). */
+     * (webui-visual-system: 顶栏指标完整显示). No margin-left:auto anywhere: a
+     * lone control cannot jump to a row's right edge
+     * (webui-visual-system: 断点行为). */
     .bar {
       display: grid;
-      grid-template-areas: 'config uptime monitor cpu mem refresh';
+      grid-template-areas: 'uptime monitor cpu mem refresh';
       /* The CPU/memory tracks are floors big enough for label + value + the
          5-minute trend, so no value is squeezed below its content width. */
       grid-template-columns:
-        minmax(0, 1fr) max-content max-content
-        minmax(150px, 0.85fr) minmax(210px, 1fr) max-content;
+        max-content max-content minmax(150px, 0.85fr) minmax(210px, 1fr) max-content;
       align-items: center;
       gap: var(--ak-space-2);
       padding: var(--ak-space-2) var(--ak-space-3);
@@ -190,14 +192,15 @@ export class AkOverviewBar extends LitElement {
     }
     @media (max-width: 1119.98px) {
       .bar {
+        /* Two rows in reading order: uptime/monitor, then CPU/mem/refresh. The
+           trailing empty cell (a lone period) keeps every row the same width —
+           a ragged row invalidates the whole declaration (design D2). */
         grid-template-areas:
-          'config uptime monitor'
+          'uptime monitor .'
           'cpu mem refresh';
-        /* Row 1 keeps the config path as the only flexible track (a path may
-           ellipsise). Row 2 gives CPU the stretchy track — its trend absorbs
-           the slack — while memory and the refresh control size to content,
-           so neither a value nor the refresh selector is ever squeezed out. */
-        grid-template-columns: minmax(0, 1fr) max-content max-content;
+        /* Both metric labels size to content; the refresh track absorbs the
+           slack so nothing is squeezed out of the row. */
+        grid-template-columns: max-content max-content minmax(0, 1fr);
       }
     }
     /* Below 900px the two trend lines give way to their numbers: they are
@@ -209,14 +212,13 @@ export class AkOverviewBar extends LitElement {
         display: none;
       }
     }
-    /* Two columns, five rows. Every row must declare exactly as many cells as
-       there are tracks: a ragged row (the old one-cell 'config' first row)
-       makes the browser drop the whole grid-template-areas declaration,
-       silently falling back to the wide three-column layout (design D2). */
+    /* Two columns, four rows. Every row must declare exactly as many cells as
+       there are tracks: a ragged row makes the browser drop the whole
+       grid-template-areas declaration, silently falling back to the wide
+       layout (design D2). */
     @media (max-width: 719.98px) {
       .bar {
         grid-template-areas:
-          'config config'
           'uptime monitor'
           'cpu cpu'
           'mem mem'
@@ -230,9 +232,6 @@ export class AkOverviewBar extends LitElement {
       gap: var(--ak-space-1);
       min-width: 0;
       white-space: nowrap;
-    }
-    .config {
-      grid-area: config;
     }
     .uptime {
       grid-area: uptime;
@@ -262,14 +261,7 @@ export class AkOverviewBar extends LitElement {
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
-    /* A long config path truncates instead of widening the row; the title
-       attribute on the item keeps the full path reachable. A path is a
-       location, not a metric — it is the only value allowed to ellipsise. */
-    .config .v {
-      flex: 0 1 auto;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
+
     /* The system trend (webui-ui: 健康摘要条 — 系统走势可见): 96×20 inline,
        shrinks before any value does and disappears below 900px. */
     .item ak-sparkline {
@@ -433,10 +425,6 @@ export class AkOverviewBar extends LitElement {
           </div>`
         : nothing}
       <div class="bar" role="status" aria-label="守护进程概况">
-        <span class="item config" title=${daemon?.config_source ?? ''}>
-          <span class="k">配置</span>
-          <span class="v">${daemon?.config_source ?? '—'}</span>
-        </span>
         <span class="item uptime"
           ><span class="k">运行时长</span
           ><span class="v">${formatUptime(daemon?.uptime_secs)}</span></span

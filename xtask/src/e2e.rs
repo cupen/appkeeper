@@ -9930,7 +9930,9 @@ try {{
   if (bar.docScrollWidth > bar.docClientWidth + 1) {{
     throw new Error('390x800: the page must not gain a horizontal scrollbar: ' + JSON.stringify(bar));
   }}
-  const wanted = ['item config', 'item uptime', 'item monitor', 'item cpu', 'item mem'];
+  // Five cells: the config source moved into the console-info popup
+  // (brand-info-popup D6), so the bar carries no truncatable cell.
+  const wanted = ['item uptime', 'item monitor', 'item cpu', 'item mem'];
   const got = bar.items.map((i) => i.cls);
   if (JSON.stringify(got) !== JSON.stringify(wanted)) {{
     throw new Error('390x800: unexpected overview bar items: ' + JSON.stringify(got));
@@ -9949,60 +9951,189 @@ try {{
       throw new Error('390x800: bar item ' + item.cls + ' escapes the bar: ' + JSON.stringify(item));
     }}
   }}
+  if (bar.items.some((i) => i.cls.includes('config'))) {{
+    throw new Error('390x800: the bar must not carry a config cell: ' + JSON.stringify(got));
+  }}
   if (bar.refreshRight === null || bar.refreshRight > bar.innerWidth + 1) {{
     throw new Error('390x800: the refresh control leaves the viewport: ' + JSON.stringify(bar));
   }}
   ok('390x800: every overview bar item fits (no horizontal overflow, no ellipsised value)');
 
-  // -- theme switch at 320px: inside the viewport, clear of its neighbours ---
+  // -- info entry at 320px: visible, opens the dialog, themes reachable -----
+  // The theme switch moved into the console-info popup (brand-info-popup D5),
+  // so the narrow-screen check moves with it: the entry must fit the top bar,
+  // and every mode must stay clickable inside the dialog at 320px.
   await page.setViewportSize({{ width: 320, height: 800 }});
   await sleep(300);
-  const theme = await page.evaluate(() => {{
+  const entry = await page.evaluate(() => {{
     const root = document.querySelector('ak-app')?.shadowRoot;
-    const sw = root?.querySelector('.theme-switch');
-    if (!sw) return null;
+    const btn = root?.querySelector('.info-btn');
+    if (!btn) return null;
     const box = (el) => {{
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return {{ x: r.x, y: r.y, right: r.right, bottom: r.bottom }};
     }};
+    const hits = (a, b) => !!a && !!b && a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
+    const self = box(btn);
+    const neighbours = [
+      ['drawer toggle', box(root.querySelector('.nav-toggle'))],
+      ['brand name', box(root.querySelector('.brand-block .name'))],
+      ['version slot', box(root.querySelector('.version'))],
+    ].filter(([, other]) => hits(self, other));
     return {{
       innerWidth: window.innerWidth,
       docScrollWidth: document.documentElement.scrollWidth,
       docClientWidth: document.documentElement.clientWidth,
-      switch: box(sw),
-      navToggle: box(root.querySelector('.nav-toggle')),
-      name: box(root.querySelector('.brand-block .name')),
-      version: box(root.querySelector('.version')),
-      modes: [...sw.querySelectorAll('.theme-btn')].map((el) => el.dataset.mode),
+      entry: self,
+      label: btn.getAttribute('aria-label'),
+      overlaps: neighbours.map(([label]) => label),
     }};
   }});
-  if (!theme) throw new Error('320x800: the theme switch is missing');
-  if (theme.docScrollWidth > theme.docClientWidth + 1) {{
-    throw new Error('320x800: the page must not gain a horizontal scrollbar: ' + JSON.stringify(theme));
+  if (!entry || !entry.entry) throw new Error('320x800: the brand info entry is missing');
+  if (entry.docScrollWidth > entry.docClientWidth + 1) {{
+    throw new Error('320x800: the page must not gain a horizontal scrollbar: ' + JSON.stringify(entry));
   }}
-  if (theme.switch.right > theme.innerWidth + 1) {{
-    throw new Error('320x800: the theme switch leaves the viewport: ' + JSON.stringify(theme));
+  if (entry.entry.right > entry.innerWidth + 1) {{
+    throw new Error('320x800: the info entry leaves the viewport: ' + JSON.stringify(entry));
   }}
-  const hits = (a, b) => !!a && !!b && a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-  for (const [label, other] of [
-    ['drawer toggle', theme.navToggle],
-    ['brand name', theme.name],
-    ['version slot', theme.version],
-  ]) {{
-    if (hits(theme.switch, other)) {{
-      throw new Error('320x800: the theme switch overlaps the ' + label + ': ' + JSON.stringify(theme));
-    }}
+  if (!entry.label) throw new Error('320x800: the info entry has no accessible name');
+  if (entry.overlaps.length > 0) {{
+    throw new Error('320x800: the info entry overlaps the ' + entry.overlaps.join(', ') + ': ' + JSON.stringify(entry));
   }}
-  if (theme.modes.length !== 3 || !['system', 'dark', 'light'].every((m) => theme.modes.includes(m))) {{
-    throw new Error('320x800: unexpected theme modes: ' + JSON.stringify(theme));
+  await page.evaluate(() => {{
+    document.querySelector('ak-app')?.shadowRoot?.querySelector('.info-btn')?.click();
+  }});
+  await page.waitForFunction(() =>
+    !!document
+      .querySelector('ak-app')
+      ?.shadowRoot?.querySelector('ak-info-dialog')
+      ?.shadowRoot?.querySelector('dialog[open]'),
+  );
+  const appearance = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-info-dialog')?.shadowRoot;
+    const btns = [...(root?.querySelectorAll('.theme-btn') ?? [])];
+    const dialog = root?.querySelector('dialog')?.getBoundingClientRect() ?? null;
+    return {{
+      innerWidth: window.innerWidth,
+      docScrollWidth: document.documentElement.scrollWidth,
+      docClientWidth: document.documentElement.clientWidth,
+      dialog: dialog ? {{ x: dialog.x, right: dialog.right, bottom: dialog.bottom }} : null,
+      modes: btns.map((el) => el.dataset.mode),
+      outside: btns.filter((el) => {{
+        const b = el.getBoundingClientRect();
+        return b.x < -1 || b.right > window.innerWidth + 1;
+      }}).length,
+    }};
+  }});
+  if (!appearance.dialog) throw new Error('320x800: the info dialog did not open');
+  if (appearance.docScrollWidth > appearance.docClientWidth + 1) {{
+    throw new Error('320x800: the dialog must not add a horizontal scrollbar: ' + JSON.stringify(appearance));
+  }}
+  if (appearance.outside > 0) {{
+    throw new Error('320x800: a theme mode leaves the viewport: ' + JSON.stringify(appearance));
+  }}
+  if (appearance.modes.length !== 3 || !['system', 'dark', 'light'].every((m) => appearance.modes.includes(m))) {{
+    throw new Error('320x800: unexpected theme modes: ' + JSON.stringify(appearance));
   }}
   // Trial clicks prove each mode is reachable at this width: playwright pierces
   // the shadow root and checks the element actually receives the pointer event.
-  for (const mode of theme.modes) {{
+  for (const mode of appearance.modes) {{
     await page.locator('.theme-btn[data-mode="' + mode + '"]').click({{ trial: true, timeout: 3000 }});
   }}
-  ok('320x800: the theme switch fits, clears its neighbours, and every mode is clickable');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () => !document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-info-dialog'),
+  );
+  const focusBack = await page.evaluate(() =>
+    !!document
+      .querySelector('ak-app')
+      ?.shadowRoot?.activeElement?.classList?.contains('info-btn'),
+  );
+  if (!focusBack) {{
+    throw new Error('320x800: closing the info dialog must hand focus back to the entry');
+  }}
+  ok('320x800: the info entry fits, opens the dialog, all three themes clickable');
+
+  // -- collapsed rail: the same theme entry survives the 56px track --------
+  // brand-info-popup D7: collapsing the sidebar must not cost the theme entry.
+  await page.setViewportSize({{ width: 1440, height: 900 }});
+  await new Promise((r) => setTimeout(r, 200));
+  await page.evaluate(() => {{
+    document.querySelector('ak-app')?.shadowRoot?.querySelector('.nav-collapse')?.click();
+  }});
+  await page.waitForFunction(() =>
+    document
+      .querySelector('ak-app')
+      ?.shadowRoot?.querySelector('nav')
+      ?.getAttribute('data-collapsed') === 'true',
+  );
+  const collapsed = await page.evaluate(() => {{
+    const root = document.querySelector('ak-app')?.shadowRoot;
+    const nav = root?.querySelector('nav');
+    const btn = root?.querySelector('.info-btn');
+    const navRect = nav?.getBoundingClientRect();
+    const btnRect = btn?.getBoundingClientRect();
+    return {{
+      railWidth: navRect?.width ?? 0,
+      entryVisible: !!btnRect && btnRect.width > 0 && btnRect.height > 0,
+      insideRail:
+        !!btnRect && !!navRect && btnRect.left >= navRect.left - 1 && btnRect.right <= navRect.right + 1,
+      // The whole text column (name + version) leaves the rail; a hidden
+      // ancestor still reports its child's own display, so measure the
+      // column and a child's box instead.
+      textHidden:
+        getComputedStyle(root.querySelector('.brand .brand-text')).display === 'none',
+      nameBox: (root.querySelector('.brand .name')?.getBoundingClientRect().width ?? 0),
+      versionBox: (root.querySelector('.version')?.getBoundingClientRect().width ?? 0),
+    }};
+  }});
+  if (Math.abs(collapsed.railWidth - 56) > 1) {{
+    throw new Error('collapsed: the rail must be 56px: ' + JSON.stringify(collapsed));
+  }}
+  if (!collapsed.entryVisible || !collapsed.insideRail) {{
+    throw new Error('collapsed: the info entry must stay visible inside the rail: ' + JSON.stringify(collapsed));
+  }}
+  if (!collapsed.textHidden || collapsed.nameBox > 0 || collapsed.versionBox > 0) {{
+    throw new Error('collapsed: the rail must hide the name and version: ' + JSON.stringify(collapsed));
+  }}
+  await page.evaluate(() => {{
+    document.querySelector('ak-app')?.shadowRoot?.querySelector('.info-btn')?.click();
+  }});
+  await page.waitForFunction(() =>
+    !!document
+      .querySelector('ak-app')
+      ?.shadowRoot?.querySelector('ak-info-dialog')
+      ?.shadowRoot?.querySelector('dialog[open]'),
+  );
+  const collapsedModes = await page.evaluate(() => {{
+    const dlg = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-info-dialog')?.shadowRoot;
+    return [...(dlg?.querySelectorAll('.theme-btn') ?? [])].map((el) => el.dataset.mode);
+  }});
+  if (collapsedModes.length !== 3) {{
+    throw new Error('collapsed: the dialog must offer three modes: ' + JSON.stringify(collapsedModes));
+  }}
+  for (const mode of collapsedModes) {{
+    await page.locator('.theme-btn[data-mode="' + mode + '"]').click({{ trial: true, timeout: 3000 }});
+  }}
+  await page.locator('.theme-btn[data-mode="light"]').click();
+  await page.waitForFunction(() =>
+    !document.documentElement.classList.contains('wa-dark'),
+  );
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(
+    () => !document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-info-dialog'),
+  );
+  await page.evaluate(() => {{
+    document.querySelector('ak-app')?.shadowRoot?.querySelector('.nav-collapse')?.click();
+  }});
+  await page.waitForFunction(() =>
+    document
+      .querySelector('ak-app')
+      ?.shadowRoot?.querySelector('nav')
+      ?.getAttribute('data-collapsed') === 'false',
+  );
+  ok('collapsed 56px rail keeps the info entry and the three-way theme switch');
 }} finally {{
   await browser.close();
 }}
@@ -11072,13 +11203,21 @@ try {{
   }});
   ok('console loads with no pending badge');
 
-  // Brand identity: the visible logo mark reads `ak` (branding spec).
+  // Brand identity: the visible logo mark reads `ak` (branding spec) at the
+  // 34px brand size the tightened brand block asks for (brand-info-popup D3).
   const mark = await page.evaluate(() => {{
     const app = document.querySelector('ak-app');
-    return app?.shadowRoot?.querySelector('.brand .mark')?.textContent?.trim() ?? null;
+    const el = app?.shadowRoot?.querySelector('.brand .mark');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {{ text: el.textContent?.trim() ?? '', width: r.width, height: r.height }};
   }});
-  if (mark !== 'ak') throw new Error('brand mark should read ak, got ' + JSON.stringify(mark));
-  ok('brand mark reads ak');
+  if (!mark) throw new Error('the brand mark is missing');
+  if (mark.text !== 'ak') throw new Error('brand mark should read ak, got ' + JSON.stringify(mark));
+  if (Math.abs(mark.width - 34) > 1 || Math.abs(mark.height - 34) > 1) {{
+    throw new Error('the brand mark must be 34px square: ' + JSON.stringify(mark));
+  }}
+  ok('brand mark reads ak at 34px');
 
   // -- show-build-version: brand version slot + about dialog --------------
   // The slot under the brand name carries the daemon's projected version. A
@@ -11099,6 +11238,7 @@ try {{
       text: el.textContent?.trim() ?? '',
       popup: el.getAttribute('aria-haspopup'),
       visible: r.width > 0 && r.height > 0,
+      fontSize: parseFloat(getComputedStyle(el).fontSize),
       x: r.left + r.width / 2,
       y: r.top + r.height / 2,
     }};
@@ -11109,19 +11249,23 @@ try {{
   }}
   if (!slot.visible) throw new Error('version slot is not visible at 1440');
   if (slot.popup !== 'dialog') throw new Error('version slot must advertise aria-haspopup=dialog');
-  ok('version slot reads ' + slot.text + ' and advertises a dialog');
+  // The 2xs step (11px) is the metadata size reserved for this slot.
+  if (Math.abs(slot.fontSize - 11) > 0.5) {{
+    throw new Error('the version slot must use the 11px metadata step, got ' + slot.fontSize);
+  }}
+  ok('version slot reads ' + slot.text + ' at 11px and advertises a dialog');
 
   const urlBeforeDialog = page.url();
   await page.mouse.dblclick(slot.x, slot.y);
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
-    const host = app?.shadowRoot?.querySelector('ak-version-dialog');
+    const host = app?.shadowRoot?.querySelector('ak-info-dialog');
     return !!host?.shadowRoot?.querySelector('dialog[open]');
   }});
   const about = await page.evaluate(() => {{
     const app = document.querySelector('ak-app');
     const dlg = app?.shadowRoot
-      ?.querySelector('ak-version-dialog')
+      ?.querySelector('ak-info-dialog')
       ?.shadowRoot?.querySelector('dialog');
     const rows = {{}};
     for (const dl of dlg?.querySelectorAll('dl') ?? []) {{
@@ -11197,7 +11341,7 @@ try {{
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
-    return !app?.shadowRoot?.querySelector('ak-version-dialog');
+    return !app?.shadowRoot?.querySelector('ak-info-dialog');
   }});
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
@@ -11221,13 +11365,13 @@ try {{
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
-    return app?.shadowRoot?.querySelectorAll('ak-version-dialog').length === 1;
+    return app?.shadowRoot?.querySelectorAll('ak-info-dialog').length === 1;
   }});
   ok('Enter on the focused version slot opens exactly one dialog');
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => {{
     const app = document.querySelector('ak-app');
-    return !app?.shadowRoot?.querySelector('ak-version-dialog');
+    return !app?.shadowRoot?.querySelector('ak-info-dialog');
   }});
 
   const wideBrand = await page.evaluate(() => {{
@@ -11243,10 +11387,11 @@ try {{
       slot: b(root?.querySelector('.version')),
     }};
   }});
-  // The slot sits under the app name and aligns with the name text (the spec's
-  // "应用名下小号灰字"), not with the logo mark.
-  if (wideBrand.slot.top < wideBrand.brand.bottom - 1) {{
-    throw new Error('the version slot must sit below the brand row: ' + JSON.stringify(wideBrand));
+  // The slot sits under the app name inside the same text column and shares
+  // its left edge (brand-info-popup D3: mark + text column, no offset
+  // arithmetic), so it reads as part of the name, not as part of the mark.
+  if (wideBrand.slot.top < wideBrand.name.bottom - 1) {{
+    throw new Error('the version slot must sit below the app name: ' + JSON.stringify(wideBrand));
   }}
   if (Math.abs(wideBrand.slot.left - wideBrand.name.left) > 1) {{
     throw new Error(
@@ -13027,10 +13172,33 @@ try {{
     const view = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-program-detail');
     return !!view?.shadowRoot?.querySelector('ak-log-viewer');
   }});
+  // The theme switch lives in the console-info popup now (brand-info-popup
+  // D5): every interaction opens that popup, uses the segment, and closes it
+  // again so the page underneath (the log viewer here) is untouched.
+  const openInfo = async () => {{
+    await page.evaluate(() => {{
+      document.querySelector('ak-app')?.shadowRoot?.querySelector('.info-btn')?.click();
+    }});
+    await page.waitForFunction(
+      () =>
+        !!document
+          .querySelector('ak-app')
+          ?.shadowRoot?.querySelector('ak-info-dialog')
+          ?.shadowRoot?.querySelector('dialog[open]'),
+    );
+  }};
+  const closeInfo = async () => {{
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(
+      () => !document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-info-dialog'),
+    );
+  }};
   const clickTheme = async (mode) => {{
+    await openInfo();
     await page.evaluate((m) => {{
       document
         .querySelector('ak-app')
+        ?.shadowRoot?.querySelector('ak-info-dialog')
         ?.shadowRoot?.querySelector('.theme-btn[data-mode="' + m + '"]')
         ?.click();
     }}, mode);
@@ -13038,27 +13206,39 @@ try {{
       (m) =>
         document
           .querySelector('ak-app')
+          ?.shadowRoot?.querySelector('ak-info-dialog')
           ?.shadowRoot?.querySelector('.theme-btn[data-mode="' + m + '"]')
           ?.getAttribute('aria-pressed') === 'true',
       mode,
     );
+    await closeInfo();
   }};
-  const readTheme = () =>
-    page.evaluate(() => {{
+  const readTheme = async () => {{
+    const viewer = await page.evaluate(() => {{
       const app = document.querySelector('ak-app');
-      const viewer = app?.shadowRoot
+      const view = app?.shadowRoot
         ?.querySelector('ak-program-detail')
         ?.shadowRoot?.querySelector('ak-log-viewer');
       return {{
-        pressed: [...(app?.shadowRoot?.querySelectorAll('.theme-btn') ?? [])]
+        palette: view?.getAttribute('data-log-palette') ?? null,
+        viewerBg: view ? getComputedStyle(view).backgroundColor : null,
+      }};
+    }});
+    await openInfo();
+    const state = await page.evaluate(() => {{
+      const app = document.querySelector('ak-app');
+      const dlg = app?.shadowRoot?.querySelector('ak-info-dialog')?.shadowRoot;
+      return {{
+        pressed: [...(dlg?.querySelectorAll('.theme-btn') ?? [])]
           .filter((b) => b.getAttribute('aria-pressed') === 'true')
           .map((b) => b.dataset.mode),
         darkClass: document.documentElement.classList.contains('wa-dark'),
         stored: localStorage.getItem('ak:theme'),
-        palette: viewer?.getAttribute('data-log-palette') ?? null,
-        viewerBg: viewer ? getComputedStyle(viewer).backgroundColor : null,
       }};
     }});
+    await closeInfo();
+    return {{ ...state, palette: viewer.palette, viewerBg: viewer.viewerBg }};
+  }};
   const themeInitial = await readTheme();
   await clickTheme('dark');
   const themeDark = await readTheme();
@@ -13086,21 +13266,12 @@ try {{
   // Reload: the persisted choice survives a fresh page (pre-paint re-applies
   // it, so the shell mounts already in light mode).
   await page.reload();
-  await page.waitForFunction(() => {{
-    return !!document
-      .querySelector('ak-app')
-      ?.shadowRoot?.querySelector('.theme-btn[data-mode="light"]');
-  }});
-  const afterReload = await page.evaluate(() => {{
-    const app = document.querySelector('ak-app');
-    return {{
-      pressed: [...(app?.shadowRoot?.querySelectorAll('.theme-btn') ?? [])]
-        .filter((b) => b.getAttribute('aria-pressed') === 'true')
-        .map((b) => b.dataset.mode),
-      darkClass: document.documentElement.classList.contains('wa-dark'),
-      stored: localStorage.getItem('ak:theme'),
-    }};
-  }});
+  await page.waitForFunction(() =>
+    !!document.querySelector('ak-app')?.shadowRoot?.querySelector('.info-btn'),
+  );
+  // The pressed state is only observable inside the popup now, so reopen it
+  // and read the segment after the reload.
+  const afterReload = await readTheme();
   if (
     JSON.stringify(afterReload.pressed) !== JSON.stringify(['light']) ||
     afterReload.darkClass ||
@@ -13150,8 +13321,10 @@ try {{
     }});
     const p = await ctx.newPage();
     await p.goto(LAUNCH_URL);
+    // The theme entry is the brand info icon: the segment itself only exists
+    // while the popup is open, so the shell must be scrubbed for this hook.
     await p.waitForFunction(() =>
-      !!document.querySelector('ak-app')?.shadowRoot?.querySelector('.theme-btn'),
+      !!document.querySelector('ak-app')?.shadowRoot?.querySelector('.info-btn'),
     );
     // The first paint can lag the shell mount, so wait for a real paint entry
     // before judging: measured against an empty list the no-flip assertion

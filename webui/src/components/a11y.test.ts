@@ -87,3 +87,57 @@ describe('accessibility baseline', () => {
     expect(app).toContain(':focus-visible')
   })
 })
+
+// -- webui-brand-info-popup 3.4: the info entry is a graphic, not a glyph ---
+
+/** Characters the spec bans as icons (webui-visual-system: 图标体系). */
+const BANNED_GLYPHS = [
+  '▸',
+  '▾',
+  '⋯',
+  '✕',
+  '✖',
+  '×',
+  '↑',
+  '↓',
+  '▶',
+  '⟳',
+  '↻',
+  '■',
+  '⚙',
+  '☰',
+  '☀',
+  '☾',
+  '⏸',
+  '◌',
+  '•',
+]
+
+describe('brand info entry accessibility (brand-info-popup 3.4)', () => {
+  async function source(name: string): Promise<string> {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const { fileURLToPath } = await import('node:url')
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    return fs.readFileSync(path.join(here, name), 'utf8')
+  }
+
+  it('gives the icon-only entry an accessible name and dialog semantics', async () => {
+    const shell = await source('../app-shell.ts')
+    const button = shell.slice(shell.indexOf('class="info-btn"') - 200)
+    expect(button).toContain('aria-label="控制台信息"')
+    expect(button).toContain('aria-haspopup="dialog"')
+    expect(button).toContain("\${icon('about')}")
+    // Icon-only control: no text label may smuggle in as its name.
+    const body = button.slice(button.indexOf('>'), button.indexOf('</button>'))
+    expect(body).not.toMatch(/[\u4e00-\u9fff]/)
+  })
+
+  it('draws the entry from the inline SVG set, never a Unicode glyph', async () => {
+    for (const file of ['../app-shell.ts', 'info-dialog.ts']) {
+      const text = await source(file)
+      const offenders = BANNED_GLYPHS.filter((glyph) => text.includes(glyph))
+      expect(offenders, `${file} must use inline SVG icons`).toEqual([])
+    }
+  })
+})

@@ -13,7 +13,6 @@ import { consoleStore } from './lib/store.js'
 import { STORED_TOKEN_KEY, resetAuth } from './lib/credentials.js'
 import { resetBootstrap } from './lib/bootstrap.js'
 import { MSG, type ProgramInfo, type StatusDoc } from './lib/types.js'
-import { applyThemeMode } from './theme.js'
 import { encode } from '@msgpack/msgpack'
 
 describe('shell route surface', () => {
@@ -178,7 +177,7 @@ describe('brand version slot and about dialog (show-build-version 3.1/3.3)', () 
   }
 
   function dialog(el: AkApp): HTMLElement | null {
-    return el.shadowRoot!.querySelector('ak-version-dialog')
+    return el.shadowRoot!.querySelector('ak-info-dialog')
   }
 
   it('keeps the brand mark and shows a version placeholder with no projection', async () => {
@@ -186,8 +185,9 @@ describe('brand version slot and about dialog (show-build-version 3.1/3.3)', () 
     const mark = shell.shadowRoot!.querySelector('.brand .mark')
     expect(mark?.textContent?.trim()).toBe('ak')
     expect(shell.shadowRoot!.querySelector('.brand .name')?.textContent?.trim()).toBe('appkeeper')
-    // The version button sits outside the anchor: a click cannot navigate.
-    expect(shell.shadowRoot!.querySelector('.brand .version')).toBeNull()
+    // The version slot lives in the brand text column (the mark + name row is
+    // the only link), so activating it can never navigate.
+    expect(shell.shadowRoot!.querySelector('.brand-text .version')).not.toBeNull()
     const button = versionButton(shell)
     expect(button.textContent?.trim()).toBe('v—')
     expect(button.getAttribute('aria-haspopup')).toBe('dialog')
@@ -275,8 +275,37 @@ describe('brand version slot and about dialog (show-build-version 3.1/3.3)', () 
     const cssText = (AkApp.styles as unknown as { cssText: string }).cssText
     expect(cssText).toContain('.brand-block')
     expect(cssText).toMatch(/@media \(max-width: 720px\)[\s\S]*\.version\s*\{\s*display: none/)
-    // Alignment to the app name: mark width + brand gap.
-    expect(cssText).toContain('margin-left: calc(var(--ak-space-2) + 28px + var(--ak-space-3))')
+    // No offset arithmetic: the slot shares the column's left edge with the name.
+    expect(cssText).not.toMatch(/\.version\s*\{[^}]*margin-left/)
+  })
+
+  // -- webui-brand-info-popup 1.3: brand block geometry ---------------------
+
+  it('reflows the brand slot as mark + one text column (1.3)', async () => {
+    const shell = await mount()
+    const root = shell.shadowRoot!
+    const text = root.querySelector('.brand .brand-text')
+    expect(text).not.toBeNull()
+    // The version is inside the name column, right beneath the name row.
+    const version = root.querySelector<HTMLButtonElement>('.brand-text .version')!
+    expect(version).not.toBeNull()
+    expect(version.closest('.brand-name')).toBeNull()
+    const rows = [...text!.children].map((el) => el.className)
+    expect(rows).toEqual(['brand-name', 'version'])
+    // The mark grew to 34px; the text column is the flex-start column.
+    const cssText = (AkApp.styles as unknown as { cssText: string }).cssText
+    expect(cssText).toMatch(/\.brand \.mark\s*\{[^}]*width:\s*34px/)
+    expect(cssText).toMatch(/\.brand \.mark\s*\{[^}]*height:\s*34px/)
+    expect(cssText).toMatch(/\.brand\s*\{[^}]*align-items:\s*flex-start/)
+    expect(cssText).toMatch(/\.version\s*\{[^}]*font-size:\s*var\(--ak-fs-2xs/)
+    expect(cssText).toMatch(/\.version\s*\{[^}]*line-height:\s*1\.2/)
+    // The name is still the home link; activating the version does not navigate.
+    const home = root.querySelector<HTMLAnchorElement>('.brand-name a')!
+    expect(home.getAttribute('href')).toBe('/')
+    version.click()
+    await shell.updateComplete
+    expect(location.pathname).toBe('/')
+    shell.remove()
   })
 
   // -- fix-webui-detail-and-bar-layout 4.2 ---------------------------------
@@ -804,9 +833,9 @@ describe('narrow-screen navigation drawer (3.1/3.2)', () => {
   })
 })
 
-// -- webui-navigation-density-and-theme 4.1/4.3: theme switch ---------------
+// -- webui-brand-info-popup 3.1: one info entry, one dialog ----------------
 
-describe('brand-slot theme switch (4.1/4.3)', () => {
+describe('brand info entry (brand-info-popup 3.1)', () => {
   beforeEach(() => {
     vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
@@ -832,73 +861,185 @@ describe('brand-slot theme switch (4.1/4.3)', () => {
     return el
   }
 
-  function themeBtn(shell: AkApp, mode: string): HTMLButtonElement {
-    return shell.shadowRoot!.querySelector<HTMLButtonElement>(`.theme-btn[data-mode="${mode}"]`)!
+  function infoBtn(shell: AkApp): HTMLButtonElement {
+    return shell.shadowRoot!.querySelector<HTMLButtonElement>('.info-btn')!
   }
 
-  it('offers system/dark/light, defaulting to system', async () => {
+  function versionBtn(shell: AkApp): HTMLButtonElement {
+    return shell.shadowRoot!.querySelector<HTMLButtonElement>('.version')!
+  }
+
+  function dialogs(shell: AkApp): HTMLElement[] {
+    return [...shell.shadowRoot!.querySelectorAll<HTMLElement>('ak-info-dialog')]
+  }
+
+  function dialogRoot(shell: AkApp): ShadowRoot {
+    return (dialogs(shell)[0] as unknown as { shadowRoot: ShadowRoot }).shadowRoot
+  }
+
+  /** Two ticks: the dialog's own first render lands one microtask later. */
+  async function settle(shell: AkApp): Promise<void> {
+    await tick()
+    await shell.updateComplete
+    await tick()
+    await shell.updateComplete
+  }
+
+  it('exposes one 28px info icon with an accessible name (3.1)', async () => {
     const shell = await mountShell()
-    const buttons = [...shell.shadowRoot!.querySelectorAll<HTMLButtonElement>('.theme-btn')]
-    expect(buttons.map((b) => b.dataset.mode)).toEqual(['system', 'dark', 'light'])
-    for (const b of buttons) {
-      expect(b.tagName).toBe('BUTTON')
-      expect(b.getAttribute('aria-label')).toBeTruthy()
-    }
-    expect(themeBtn(shell, 'system').getAttribute('aria-pressed')).toBe('true')
-    expect(themeBtn(shell, 'dark').getAttribute('aria-pressed')).toBe('false')
-    shell.remove()
-  })
-
-  it('flips the wa-dark class and persists the chosen mode', async () => {
-    const shell = await mountShell()
-    themeBtn(shell, 'dark').click()
-    await shell.updateComplete
-    expect(document.documentElement.classList.contains('wa-dark')).toBe(true)
-    expect(localStorage.getItem('ak:theme')).toBe('dark')
-    expect(themeBtn(shell, 'dark').getAttribute('aria-pressed')).toBe('true')
-
-    themeBtn(shell, 'light').click()
-    await shell.updateComplete
-    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
-    expect(localStorage.getItem('ak:theme')).toBe('light')
-    expect(themeBtn(shell, 'light').getAttribute('aria-pressed')).toBe('true')
-
-    // Back to system: the OS preference decides again (dark in the test env).
-    themeBtn(shell, 'system').click()
-    await shell.updateComplete
-    expect(localStorage.getItem('ak:theme')).toBe('system')
-    shell.remove()
-  })
-
-  it('keeps the chosen mode across a reload (pre-paint + fresh mount)', async () => {
-    const shell = await mountShell()
-    themeBtn(shell, 'light').click()
-    await shell.updateComplete
-    shell.remove()
-
-    // Simulate a fresh page: the pre-paint script re-derives the class.
-    document.documentElement.classList.add('wa-dark')
-    applyThemeMode()
-    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
-
-    const fresh = await mountShell()
-    expect(themeBtn(fresh, 'light').getAttribute('aria-pressed')).toBe('true')
-    fresh.remove()
-  })
-
-  it('stays visible and keyboard-operable on narrow screens (4.3)', async () => {
+    const btn = infoBtn(shell)
+    expect(btn).not.toBeNull()
+    expect(btn.getAttribute('aria-label')).toBe('控制台信息')
+    expect(btn.getAttribute('aria-haspopup')).toBe('dialog')
+    expect(btn.getAttribute('aria-expanded')).toBe('false')
+    // Icon-only: the glyph is an inline SVG, never a text character.
+    expect(btn.querySelector('svg')).not.toBeNull()
+    expect(btn.textContent!.trim()).toBe('')
     const css = (AkApp.styles as unknown as { cssText: string }).cssText
-    expect(css).toMatch(/\.theme-switch\s*\{[^}]*display:\s*inline-flex/)
-    expect(css).not.toMatch(/\.theme-switch\s*\{[^}]*display:\s*none/)
-
-    const shell = await mountShell()
-    const btn = themeBtn(shell, 'light')
-    btn.focus()
-    expect(shell.shadowRoot!.activeElement).toBe(btn)
-    btn.click()
-    await shell.updateComplete
-    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
+    expect(css).toMatch(/\.info-btn\s*\{[^}]*width:\s*var\(--ak-row-h/)
+    expect(css).toMatch(/\.info-btn\s*\{[^}]*height:\s*var\(--ak-row-h/)
     shell.remove()
+  })
+
+  it('opens the info dialog from the icon and hands focus back to it (3.1)', async () => {
+    const shell = await mountShell()
+    expect(dialogs(shell)).toHaveLength(0)
+
+    infoBtn(shell).click()
+    await settle(shell)
+    expect(dialogs(shell)).toHaveLength(1)
+    expect(infoBtn(shell).getAttribute('aria-expanded')).toBe('true')
+
+    dialogRoot(shell).querySelector<HTMLButtonElement>('.close')!.click()
+    await settle(shell)
+    expect(dialogs(shell)).toHaveLength(0)
+    expect(infoBtn(shell).getAttribute('aria-expanded')).toBe('false')
+    expect(shell.shadowRoot!.activeElement).toBe(infoBtn(shell))
+    shell.remove()
+  })
+
+  it('opens the same dialog from the version double-click, focus back to the slot (3.1)', async () => {
+    const shell = await mountShell()
+
+    versionBtn(shell).dispatchEvent(new MouseEvent('dblclick', { bubbles: true, composed: true }))
+    await settle(shell)
+    expect(dialogs(shell)).toHaveLength(1)
+    expect(dialogRoot(shell).querySelector('dialog')).not.toBeNull()
+
+    dialogRoot(shell)
+      .querySelector('dialog')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle(shell)
+    expect(dialogs(shell)).toHaveLength(0)
+    expect(shell.shadowRoot!.activeElement).toBe(versionBtn(shell))
+    shell.remove()
+  })
+
+  it('never mounts a second dialog while one entry is already open (3.1)', async () => {
+    const shell = await mountShell()
+
+    infoBtn(shell).click()
+    await settle(shell)
+    versionBtn(shell).dispatchEvent(new MouseEvent('dblclick', { bubbles: true, composed: true }))
+    await settle(shell)
+    infoBtn(shell).click()
+    await settle(shell)
+
+    expect(dialogs(shell)).toHaveLength(1)
+    shell.remove()
+  })
+
+  it('leaves the theme switch to the dialog — the shell carries none (3.1)', async () => {
+    const shell = await mountShell()
+    expect(shell.shadowRoot!.querySelector('.theme-switch')).toBeNull()
+    expect(shell.shadowRoot!.querySelectorAll('.theme-btn')).toHaveLength(0)
+    const css = (AkApp.styles as unknown as { cssText: string }).cssText
+    expect(css).not.toContain('.theme-switch')
+    expect(css).not.toContain('.theme-btn')
+
+    infoBtn(shell).click()
+    await settle(shell)
+    const light = dialogRoot(shell).querySelector<HTMLButtonElement>('.theme-btn[data-mode="light"]')!
+    light.click()
+    await settle(shell)
+    expect(localStorage.getItem('ak:theme')).toBe('light')
+    expect(document.documentElement.classList.contains('wa-dark')).toBe(false)
+    expect(light.getAttribute('aria-pressed')).toBe('true')
+    shell.remove()
+  })
+})
+
+// -- webui-brand-info-popup 3.2: the icon survives every layout ------------
+
+describe('info entry across layouts (brand-info-popup 3.2)', () => {
+  beforeEach(() => {
+    vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    FakeWebSocket.instances = []
+    localStorage.clear()
+    document.documentElement.classList.add('wa-dark')
+    history.replaceState({}, '', '/')
+  })
+
+  afterEach(() => {
+    consoleStore.stop()
+    document.body.innerHTML = ''
+    localStorage.clear()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  async function mountShell(): Promise<AkApp> {
+    const el = document.createElement('ak-app') as AkApp
+    document.body.appendChild(el)
+    await el.updateComplete
+    return el
+  }
+
+  function css(): string {
+    return (AkApp.styles as unknown as { cssText: string }).cssText
+  }
+
+  function infoBtn(shell: AkApp): HTMLButtonElement | null {
+    return shell.shadowRoot!.querySelector<HTMLButtonElement>('.info-btn')
+  }
+
+  // Branch 1 — wide, sidebar expanded: mark, name, version and the icon.
+  it('wide expanded rail renders the icon beside the name and version (3.2)', async () => {
+    const shell = await mountShell()
+    expect(shell.shadowRoot!.querySelector('nav')!.getAttribute('data-collapsed')).toBe('false')
+    expect(infoBtn(shell)).not.toBeNull()
+    expect(infoBtn(shell)!.getAttribute('aria-label')).toBe('控制台信息')
+    // Nothing hides it in the wide layout.
+    expect(css()).not.toMatch(/\.info-btn\s*\{[^}]*display:\s*none/)
+    shell.remove()
+  })
+
+  // Branch 2 — wide, sidebar collapsed to the 56px track.
+  it('collapsed 56px rail keeps the icon and hides name + version (3.2)', async () => {
+    const shell = await mountShell()
+    shell.shadowRoot!.querySelector<HTMLButtonElement>('.nav-collapse')!.click()
+    await shell.updateComplete
+    expect(shell.shadowRoot!.querySelector('nav')!.getAttribute('data-collapsed')).toBe('true')
+    expect(infoBtn(shell)).not.toBeNull()
+    expect(infoBtn(shell)!.getAttribute('aria-label')).toBe('控制台信息')
+    const text = css()
+    // The text column (name + version) leaves the rail; the icon does not.
+    expect(text).toMatch(/nav\[data-collapsed='true'\] \.brand-text,\s*nav\[data-collapsed='true'\] ak-console-tree/)
+    expect(text).not.toMatch(/nav\[data-collapsed='true'\] \.info-btn[^{]*\{[^}]*display:\s*none/)
+    // Mark and icon stack and centre inside the track.
+    expect(text).toMatch(/nav\[data-collapsed='true'\] \.brand \{[^}]*flex-direction:\s*column/)
+    expect(text).toMatch(/nav\[data-collapsed='true'\] \.brand \{[^}]*align-items:\s*center/)
+    shell.remove()
+  })
+
+  // Branch 3 — narrow (≤720px) top bar: the version hides, the icon stays.
+  it('narrow top bar hides the version but keeps the icon (3.2)', () => {
+    const text = css()
+    expect(text).toMatch(/@media \(max-width: 720px\)[\s\S]*\.version\s*\{\s*display:\s*none/)
+    // The narrow block never touches the info button.
+    expect(text).not.toMatch(/@media \(max-width: 720px\)[\s\S]*\.info-btn\s*\{[^}]*display:\s*none/)
+    expect(text).toMatch(/\.info-btn\s*\{[^}]*width:\s*var\(--ak-row-h/)
   })
 })
 

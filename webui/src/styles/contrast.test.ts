@@ -219,3 +219,38 @@ describe('non-text contrast (webui-visual-system: 图标与控件的非文字对
     expect(measured['light --ak-accent / --ak-surface-3']).toBeCloseTo(5.12, 2)
   })
 })
+
+// -- webui-brand-info-popup 3.4: the brand version slot stays readable ------
+
+/**
+ * The brand version slot is the one sanctioned 11px step. Small type is only
+ * acceptable on the dim-but-readable token, so both facts are locked here: a
+ * future edit cannot shrink it onto a weaker colour or re-tune the colour
+ * under the 4.5:1 floor in either theme.
+ */
+describe('brand version slot contrast (brand-info-popup 3.4)', () => {
+  const shellSource = readFileSync(join(here, '..', 'app-shell.ts'), 'utf8')
+  const versionBlock = shellSource.match(/\.version\s*\{([^}]*)\}/)?.[1] ?? ''
+
+  it('takes the dim text token at the 2xs step, not an ad-hoc colour', () => {
+    expect(versionBlock, 'app-shell.ts must declare .version').not.toBe('')
+    expect(versionBlock).toMatch(/font-size:\s*var\(--ak-fs-2xs/)
+    expect(versionBlock).toMatch(/color:\s*var\(--ak-text-dim\)/)
+  })
+
+  for (const [theme, map] of [
+    ['dark', dark],
+    ['light', light],
+  ] as const) {
+    it(`${theme}: the version text clears 4.5:1 on every surface`, () => {
+      const failures: string[] = []
+      for (const surface of SURFACE_TOKENS) {
+        const ratio = contrastRatio(token(map, '--ak-text-dim'), token(map, surface))
+        if (ratio < 4.5) {
+          failures.push(`${theme} --ak-text-dim on ${surface} = ${ratio.toFixed(2)}:1 (needs 4.5)`)
+        }
+      }
+      expect(failures).toEqual([])
+    })
+  }
+})
