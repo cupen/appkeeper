@@ -2,8 +2,9 @@
 //!
 //! Everything here runs the REAL binary as a child process — the foreground
 //! runner owns signal handling, stdio and exit codes, which only exist across
-//! a process boundary. No network and no fixed ports are used; the only
-//! listeners are ephemeral `127.0.0.1:0` sockets owned by the test itself.
+//! a process boundary. No external network and no fixed ports are used; the
+//! only listeners are ephemeral `127.0.0.1:0` sockets (the embedded dev
+//! console included) owned by the test itself.
 //!
 //! `ak dev` refuses elevation by design, so on a root session every scenario
 //! is skipped instead of failing (the e2e harness covers that path where
@@ -190,8 +191,9 @@ fn skip_if_root() -> bool {
 
 // -- output and lifecycle ------------------------------------------------------
 
-/// Single program: stdout/stderr are inherited (no prefix), lifecycle events
-/// go to stderr, and the child's exit code is passed through.
+/// Single program with the console on (default): stdout/stderr are captured
+/// and echoed raw (no prefix), lifecycle events go to stderr, and the child's
+/// exit code is passed through.
 #[test]
 fn single_program_passthrough_and_exit_code() {
     if skip_if_root() {
@@ -932,7 +934,8 @@ fn fatal_stops_the_rest_and_fails_dependents() {
 }
 
 /// No declaration needs a daemon: the run works with no socket present and
-/// writes nothing into `app_dir` / `state_dir` / `log_dir`.
+/// writes nothing into the declaration directory or `app_dir` / `state_dir` /
+/// `log_dir` — including the default captured (console-on) path.
 #[test]
 fn no_daemon_and_zero_disk_writes() {
     if skip_if_root() {
@@ -961,17 +964,15 @@ fn no_daemon_and_zero_disk_writes() {
     );
     let snapshot = || -> Vec<String> {
         let mut v = Vec::new();
-        for d in ["apps", "state", "logs"] {
-            let mut stack = vec![ws.path(d)];
-            while let Some(p) = stack.pop() {
-                for entry in std::fs::read_dir(&p).unwrap() {
-                    let entry = entry.unwrap();
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path.clone());
-                    }
-                    v.push(path.display().to_string());
+        let mut stack = vec![ws.root.clone()];
+        while let Some(p) = stack.pop() {
+            for entry in std::fs::read_dir(&p).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path.clone());
                 }
+                v.push(path.display().to_string());
             }
         }
         v.sort();
@@ -984,7 +985,85 @@ fn no_daemon_and_zero_disk_writes() {
         !ws.path("ak.sock").exists(),
         "ak dev must not create the control endpoint"
     );
-    assert_eq!(before, snapshot(), "zero writes under app/state/log dirs");
+    assert_eq!(
+        before,
+        snapshot(),
+        "zero writes in the declaration dir and app/state/log dirs"
+    );
+}
+
+/// The default captured path plus a program restart still writes nothing:
+/// the run's own capture files are part of the baseline, and stopping after
+/// at least one restart leaves every path unchanged.
+#[cfg(unix)]
+#[test]
+fn capture_and_restart_path_write_nothing() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("zero-restart");
+    for d in ["apps", "state", "logs"] {
+        std::fs::create_dir_all(ws.path(d)).unwrap();
+    }
+    let cfg = ws.path("daemon.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[daemon]\napp_dir = \"{}\"\nstate_dir = \"{}\"\nlog_dir = \"{}\"\n\
+             socket = \"{}\"\n\n[app-default]\nstartsecs = 0.0\n",
+            ws.path("apps").display(),
+            ws.path("state").display(),
+            ws.path("logs").display(),
+            ws.path("ak.sock").display()
+        ),
+    )
+    .unwrap();
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"echo tick; sleep 0.05; exit 0\"]\n\
+         startsecs = 0.0\nrestart = \"always\"\nrestart_backoff = 0.05\n",
+    );
+    // The test's own capture files pre-exist, so the baseline includes them.
+    std::fs::File::create(ws.path("ak.out")).unwrap();
+    std::fs::File::create(ws.path("ak.err")).unwrap();
+    let snapshot = || -> Vec<String> {
+        let mut v = Vec::new();
+        let mut stack = vec![ws.root.clone()];
+        while let Some(p) = stack.pop() {
+            for entry in std::fs::read_dir(&p).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path.clone());
+                }
+                v.push(path.display().to_string());
+            }
+        }
+        v.sort();
+        v
+    };
+    let before = snapshot();
+    let running = ws.start(&["-c", cfg.to_str().unwrap()]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if ws.read("ak.out").matches("tick").count() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no restart output: {:?} / {:?}",
+            ws.read("ak.out"),
+            ws.read("ak.err")
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+    assert_eq!(
+        before,
+        snapshot(),
+        "zero writes across the captured run and its restarts"
+    );
 }
 
 /// `-f` names any file and `-e` substitutes placeholders in memory only.
@@ -1181,12 +1260,13 @@ fn declared_name_may_differ_from_directory() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 }
 
-/// Under a real pseudo-terminal the single child still sees a TTY (the direct
-/// shape inherits stdio and does not create a process group). Linux-only: the
+/// Single program under a real pseudo-terminal: with the console on (the
+/// default) stdout is a pipe (not a TTY) and the output still appears on the
+/// terminal; `--no-webui` keeps the inherited stdio/TTY. Linux-only: the
 /// check rides util-linux `script`.
 #[cfg(target_os = "linux")]
 #[test]
-fn single_program_keeps_tty_semantics() {
+fn single_program_stdout_tty_depends_on_the_console() {
     if skip_if_root() {
         return;
     }
@@ -1206,20 +1286,83 @@ fn single_program_keeps_tty_semantics() {
     std::fs::write(
         &decl,
         "[program.api]\ncommand = \"sh\"\n\
-         args = [\"-c\", \"if [ -t 1 ]; then echo TTY; else echo NOTTY; fi; sleep 0.1\"]\n\
+         args = [\"-c\", \"if [ -t 1 ]; then echo stdout_is_tty=1; else echo stdout_is_tty=0; fi; echo visible-line; sleep 0.1\"]\n\
          startsecs = 0.0\nrestart = \"no\"\n",
     )
     .unwrap();
-    let cmd = format!("{} dev -f {}", bin().display(), decl.display());
-    let out = Command::new("script")
-        .args(["-q", "-e", "-c", &cmd, "/dev/null"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run script");
+    let run = |extra: &str| -> Output {
+        let cmd = if extra.is_empty() {
+            format!("{} dev -f {} --no-open", bin().display(), decl.display())
+        } else {
+            format!("{} dev -f {} {}", bin().display(), decl.display(), extra)
+        };
+        Command::new("script")
+            .args(["-q", "-e", "-c", &cmd, "/dev/null"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run script")
+    };
+    // Default (console on): captured through a pipe, output still echoed raw.
+    let out = run("");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("TTY") && !stdout.contains("NOTTY"),
-        "the child must see the terminal: {stdout:?} / {out:?}"
+        stdout.contains("stdout_is_tty=0") && !stdout.contains("stdout_is_tty=1"),
+        "default capture makes stdout a pipe: {stdout:?} / {out:?}"
+    );
+    assert!(
+        stdout.contains("visible-line"),
+        "captured output is still echoed to the terminal: {stdout:?}"
+    );
+
+    // --no-webui: inherited stdio, the child detects a TTY.
+    let out = run("--no-webui");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("stdout_is_tty=1"),
+        "--no-webui keeps the child's TTY: {stdout:?} / {out:?}"
+    );
+    assert!(
+        stdout.contains("visible-line"),
+        "the passthrough output still appears: {stdout:?}"
+    );
+}
+
+/// Single program with the console on: stdin still inherits `ak dev`'s stdin
+/// (only stdout/stderr are captured).
+#[test]
+fn default_capture_still_inherits_stdin() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("stdin");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"read line; echo got:$line\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    );
+    use std::io::Write;
+    let mut child = Command::new(bin())
+        .current_dir(&ws.root)
+        .args(["dev", "--no-open"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ak dev");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin pipe")
+        .write_all(b"hello-stdin\n")
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("wait ak dev");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("got:hello-stdin"),
+        "the child read the inherited stdin: {out:?}"
     );
 }
 
@@ -1264,4 +1407,301 @@ fn ignored_log_and_action_features_are_announced_once() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, [DECLARATION_FILE], "no log file was created");
+}
+
+/// The bootstrap URL `ak dev` prints on stderr: `(base, token)`.
+fn dev_console_parts(stderr: &str) -> (String, String) {
+    let url = stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("ak: dev webui: "))
+        .expect("the console bootstrap URL on stderr");
+    let (base, token) = url.split_once("/?token=").expect("URL carries ?token=");
+    (base.to_string(), token.to_string())
+}
+
+/// Exchange the bootstrap token for a session cookie (the dev host's only
+/// session entry point; the log endpoint requires it).
+fn dev_session(base: &str, token: &str) -> String {
+    let agent = ureq::Agent::new_with_defaults();
+    let resp = agent
+        .post(&format!("{base}/api/auth"))
+        .header("Content-Type", "application/json")
+        .send(format!(r#"{{"token":"{token}"}}"#))
+        .expect("exchange the dev bootstrap token");
+    assert_eq!(resp.status().as_u16(), 200, "auth exchange status");
+    resp.headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .expect("the session cookie")
+        .to_string()
+}
+
+/// GET one program's log tail from the dev console and parse the daemon-shape
+/// document (`{program, lines}`).
+fn dev_logs(base: &str, cookie: &str, program: &str, stream: &str) -> serde_json::Value {
+    let agent = ureq::Agent::new_with_defaults();
+    let mut resp = agent
+        .get(&format!(
+            "{base}/api/programs/{program}/logs?stream={stream}"
+        ))
+        .header("Cookie", cookie)
+        .call()
+        .expect("read the dev log endpoint");
+    assert_eq!(resp.status().as_u16(), 200, "dev logs status");
+    let body = resp.body_mut().read_to_string().expect("log body");
+    serde_json::from_str(&body).expect("the daemon-shape log document")
+}
+
+fn log_lines(doc: &serde_json::Value) -> Vec<String> {
+    doc["lines"]
+        .as_array()
+        .expect("lines array")
+        .iter()
+        .map(|line| line.as_str().expect("string line").to_string())
+        .collect()
+}
+
+/// Real binary, real console: the ring accumulated across program restarts
+/// (the pre-restart line stays in the tail) and a new `ak dev` instance sees
+/// none of the previous run's program logs.
+#[test]
+fn dev_console_ring_accumulates_across_restarts_and_clears_between_runs() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-ring-logs");
+    ws.decl(
+        "[program.api]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo spawn-$$$$; sleep 0.05; exit 0\"]\n\
+         startsecs = 0.0\n\
+         restart = \"always\"\n\
+         restart_backoff = 0.2\n",
+    );
+    let running = ws.start(&["--no-open"]);
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let lines = loop {
+        let doc = dev_logs(&base, &cookie, "api", "out");
+        let lines = log_lines(&doc);
+        let spawns: Vec<&String> = lines.iter().filter(|l| l.starts_with("spawn-")).collect();
+        // A snapshot holding two different spawns proves the old run's line
+        // was kept, not replaced when the program restarted.
+        if spawns.len() >= 2 && spawns[0] != spawns[spawns.len() - 1] {
+            break lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the ring did not accumulate across restarts: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        lines.iter().all(|l| l.starts_with("spawn-")),
+        "the lifecycle events never enter the program log: {lines:?}"
+    );
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+
+    // A fresh run gets fresh in-memory rings: none of the old spawn lines can
+    // be read from the new console.
+    ws.decl(
+        "[program.api]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo fresh-line; sleep 30\"]\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n",
+    );
+    let fresh_run = ws.start(&["--no-open"]);
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fresh_lines = loop {
+        let lines = log_lines(&dev_logs(&base, &cookie, "api", "out"));
+        if lines.iter().any(|l| l == "fresh-line") {
+            break lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fresh run's output did not reach its own ring: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !fresh_lines.iter().any(|l| l.starts_with("spawn-")),
+        "a new dev instance must not see the previous run's logs: {fresh_lines:?}"
+    );
+    signal(fresh_run.pid(), "TERM");
+    assert_eq!(fresh_run.wait(), 130, "{:?}", ws.read("ak.err"));
+}
+
+/// Multi-program real binary: each program's stdout/stderr lands in its own
+/// stream ring (no cross-program mixing, no lifecycle lines), while the
+/// terminal renders both streams with the `[<name>] ` prefix.
+#[test]
+fn multi_program_console_rings_are_per_program_and_stream() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-multi-logs");
+    ws.decl(
+        "[program.web]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo web-out; echo web-err >&2; sleep 30\"]\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n\
+         \n\
+         [program.api]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo api-out; echo api-err >&2; sleep 30\"]\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n",
+    );
+    let running = ws.start(&["--no-open"]);
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let expected = [
+        ("web", "out", "web-out"),
+        ("web", "err", "web-err"),
+        ("api", "out", "api-out"),
+        ("api", "err", "api-err"),
+    ];
+    loop {
+        let mut all_seen = true;
+        for (program, stream, line) in expected {
+            let lines = log_lines(&dev_logs(&base, &cookie, program, stream));
+            if lines != [line.to_string()] {
+                all_seen = false;
+                assert!(
+                    Instant::now() < deadline,
+                    "program {program} {stream} ring became {lines:?}, expected [{line:?}]"
+                );
+                break;
+            }
+        }
+        if all_seen {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let stdout = ws.read("ak.out");
+    assert!(stdout.contains("[web] web-out"), "{stdout}");
+    assert!(stdout.contains("[api] api-out"), "{stdout}");
+    let stderr = ws.wait_stream("ak.err", "[api] api-err", Duration::from_secs(5));
+    assert!(stderr.contains("[web] web-err"), "{stderr}");
+    assert!(stderr.contains("[api] api-err"), "{stderr}");
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+}
+
+/// The console tail comes from the live ring, not only from the terminal
+/// echo or an EOF/rotation flush: an idle program's complete lines (here a
+/// burst ending in `tail-marker` followed by a long sleep) must already be
+/// queryable. New output arrives while the program sits idle after the burst,
+/// so no later read can be relied on to flush the pending batch.
+#[test]
+fn dev_console_tail_shows_the_last_line_while_the_program_idles() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-idle-tail");
+    // ~4k complete lines (> FLUSH_BYTES), then a marker and an idle sleep:
+    // the marker is the last line the pump will read until shutdown.
+    ws.decl(
+        "[program.web]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"i=0; while [ $i -lt 4000 ]; do echo pad-$i-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding; i=$((i+1)); done; echo tail-marker; sleep 30\"]\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n",
+    );
+    let running = ws.start(&["--no-open"]);
+    // The terminal echo is immediate; wait for it to prove the child wrote
+    // the marker, then give the ring its chance to publish it.
+    ws.wait_stream("ak.out", "tail-marker", Duration::from_secs(10));
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let lines = loop {
+        let lines = log_lines(&dev_logs(&base, &cookie, "web", "out"));
+        if lines.iter().any(|l| l == "tail-marker") {
+            break lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the idle program's last line never entered the console ring: \
+             tail={:?}",
+            lines.iter().rev().take(5).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("tail-marker"),
+        "the marker is the newest ring line"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with("pad-") || l == "tail-marker"),
+        "no lifecycle event is mixed into the program log: {lines:?}"
+    );
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+}
+
+/// The stop path drains the pumps after the child is reaped: a final line
+/// emitted while handling SIGTERM is already in the ring when the console
+/// stop request returns, so a stop/restart cannot lose the program's tail.
+#[test]
+fn dev_console_stop_flushes_the_final_program_tail() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-stop-tail");
+    ws.decl(
+        "[program.web]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"trap 'echo tail-on-stop; exit 0' TERM; echo ready-line; while true; do sleep 0.05; done\"]\n\
+         startsecs = 0.0\n\
+         restart = \"no\"\n",
+    );
+    let running = ws.start(&["--no-open"]);
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines = log_lines(&dev_logs(&base, &cookie, "web", "out"));
+        if lines.iter().any(|l| l == "ready-line") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the ready line never entered the ring: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let agent = ureq::Agent::new_with_defaults();
+    let resp = agent
+        .post(&format!("{base}/api/programs/web/stop"))
+        .header("Cookie", &cookie)
+        .send("")
+        .expect("stop through the dev console");
+    assert_eq!(resp.status().as_u16(), 200, "the console stop status");
+    let lines = log_lines(&dev_logs(&base, &cookie, "web", "out"));
+    assert_eq!(
+        lines,
+        vec!["ready-line".to_string(), "tail-on-stop".to_string()],
+        "the final line is already flushed when stop returns: {lines:?}"
+    );
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
 }

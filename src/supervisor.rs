@@ -916,27 +916,6 @@ fn save_user_stopped(state_dir: &Path, set: &HashSet<String>) {
     }
 }
 
-/// Line sink installed on `SpawnMode::DevPrefixed` programs (add-dev-webui
-/// D2): one whole line with the `[<name>] ` prefix, serialized by the std
-/// stream lock. Presentation still belongs to the dev host; this is the
-/// engine-side wiring until the renderer takes over.
-#[cfg_attr(not(test), allow(dead_code))]
-fn prefixed_line_handler(name: String) -> crate::program::LineHandler {
-    Arc::new(move |stream, line| {
-        use std::io::Write;
-        match stream {
-            pump::Stream::Out => {
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "[{name}] {line}");
-            }
-            pump::Stream::Err => {
-                let mut err = std::io::stderr().lock();
-                let _ = writeln!(err, "[{name}] {line}");
-            }
-        }
-    })
-}
-
 /// Record a successful spawn in [`SupervisorState::start_order`], deduplicated
 /// (a restart of an already recorded program keeps its original position).
 /// Both hosts record; only `Host::Dev` stops in reverse of this order.
@@ -1603,9 +1582,13 @@ impl Supervisor {
     /// Install a resolved, in-memory declaration (add-dev-webui D2): one app
     /// record (its `path` is the declaration file) plus every program, with
     /// `program_storage` deciding the log sink and the host deciding the
-    /// spawn shape. Never scans `app_dir`, never writes `file_stamps`, never
-    /// produces pending. The caller (the dev entry point) renders the TOML.
-    pub fn bootstrap_resolved(&self, app: ResolvedApp) -> Result<()> {
+    /// spawn shape. `capture` is the dev console switch (`!no_webui`): a
+    /// single-program dev run captures its output through the pump (memory
+    /// ring + raw echo) when true and inherits the terminal stdio otherwise;
+    /// a multi-program run always pipes through the prefixed pump. Never
+    /// scans `app_dir`, never writes `file_stamps`, never produces pending.
+    /// The caller (the dev entry point) renders the TOML.
+    pub fn bootstrap_resolved(&self, app: ResolvedApp, capture: bool) -> Result<()> {
         let policy = self.host.policy();
         let (log_dir, ring_cap) = match policy.program_storage {
             ProgramStorage::Disk => {
@@ -1615,9 +1598,13 @@ impl Supervisor {
                     st.config.daemon.log_buffer_lines,
                 )
             }
-            // No logs, no pump: a one-line ring is enough for the empty
-            // projection.
-            ProgramStorage::None => (PathBuf::new(), 1),
+            // No file sink; the ring is the console's only log source and
+            // shares the daemon's capacity setting (dev-webui-program-logs
+            // D4): `log_dir` stays empty and is never resolved or created.
+            ProgramStorage::None => {
+                let st = self.state.lock().unwrap();
+                (PathBuf::new(), st.config.daemon.log_buffer_lines)
+            }
         };
         let ResolvedApp {
             name,
@@ -1627,14 +1614,19 @@ impl Supervisor {
             standalone,
             programs,
         } = app;
-        // Attachment shape: single program inherits the terminal stdio; a
-        // multi-program declaration pipes through the prefixed line handler
-        // (add-foreground-run). The daemon always uses its own shape.
+        // Attachment shape (design D2 of dev-webui-program-logs / add-control):
+        // daemon always uses its own shape; dev single program chooses
+        // captured vs direct from the console switch; dev multi program is
+        // always the prefixed pipe shape.
         let mode = match self.host {
             Host::Daemon => crate::program::SpawnMode::Daemon,
             Host::Dev => {
                 if programs.len() == 1 {
-                    crate::program::SpawnMode::DevDirect
+                    if capture {
+                        crate::program::SpawnMode::DevCaptured
+                    } else {
+                        crate::program::SpawnMode::DevDirect
+                    }
                 } else {
                     crate::program::SpawnMode::DevPrefixed
                 }
@@ -1644,12 +1636,8 @@ impl Supervisor {
             let mut st = self.state.lock().unwrap();
             for def in programs {
                 let program_name = def.name.clone();
-                let mut program =
+                let program =
                     ManagedProgram::new(def, log_dir.clone(), ring_cap).with_spawn_mode(mode);
-                if mode == crate::program::SpawnMode::DevPrefixed {
-                    program =
-                        program.with_line_handler(prefixed_line_handler(program_name.clone()));
-                }
                 st.programs.insert(program_name, program);
             }
             if !standalone {
@@ -9963,8 +9951,13 @@ mod tests {
     }
 
     /// Build a `Host::Dev` supervisor from an in-memory declaration and
-    /// bootstrap it. Returns `(supervisor, temp root, declaration path)`.
-    fn dev_sup(tag: &str, text: &str) -> (Arc<Supervisor>, PathBuf, PathBuf) {
+    /// bootstrap it with `capture` (the dev console switch). Returns
+    /// `(supervisor, temp root, declaration path)`.
+    fn dev_sup_capture(
+        tag: &str,
+        text: &str,
+        capture: bool,
+    ) -> (Arc<Supervisor>, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("ak-test-dev-{}-{tag}", unique_tag()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -9987,8 +9980,13 @@ mod tests {
         // `resolve_declaration_for_run` uses a synthetic path; the dev entry
         // point passes the real declaration file as the app path.
         app.path = decl.clone();
-        sup.bootstrap_resolved(app).unwrap();
+        sup.bootstrap_resolved(app, capture).unwrap();
         (sup, dir, decl)
+    }
+
+    /// Build a dev supervisor with the console on (the default `ak dev`).
+    fn dev_sup(tag: &str, text: &str) -> (Arc<Supervisor>, PathBuf, PathBuf) {
+        dev_sup_capture(tag, text, true)
     }
 
     fn finish_dev(sup: &Supervisor, dir: &Path) {
@@ -10052,7 +10050,7 @@ mod tests {
             None,
         )
         .unwrap();
-        sup.bootstrap_resolved(parsed.app).unwrap();
+        sup.bootstrap_resolved(parsed.app, true).unwrap();
         assert_eq!(sup.state.lock().unwrap().start_order, vec!["p"]);
 
         sup.cmd_stop("p").unwrap();
@@ -10127,20 +10125,195 @@ mod tests {
         finish_dev(&sup, &dir);
     }
 
-    /// 2.2: a single-program dev declaration inherits the terminal stdio.
+    /// 2.2: `bootstrap_resolved` takes the dev capture switch: a single
+    /// program captures when the console is on (default), stays direct when
+    /// it is off, and a multi-program run is always prefixed.
     #[cfg(unix)]
     #[test]
-    fn bootstrap_resolved_single_program_is_dev_direct() {
-        let text = "[program.solo]\ncommand='sleep 30'\nstartsecs=0.0\n";
-        let (sup, dir, _decl) = dev_sup("direct", text);
-        {
-            let st = sup.state.lock().unwrap();
-            assert_eq!(
-                st.programs["solo"].spawn_mode(),
-                crate::program::SpawnMode::DevDirect
-            );
-        }
+    fn bootstrap_resolved_spawn_shape_follows_the_capture_switch() {
+        let single = "[program.solo]\ncommand='sleep 30'\nstartsecs=0.0\n";
+        let (sup, dir, _decl) = dev_sup_capture("captured", single, true);
+        assert_eq!(
+            sup.state.lock().unwrap().programs["solo"].spawn_mode(),
+            crate::program::SpawnMode::DevCaptured,
+            "console on: single program is captured"
+        );
         finish_dev(&sup, &dir);
+        let (sup, dir, _decl) = dev_sup_capture("direct", single, false);
+        assert_eq!(
+            sup.state.lock().unwrap().programs["solo"].spawn_mode(),
+            crate::program::SpawnMode::DevDirect,
+            "console off: single program inherits the terminal"
+        );
+        finish_dev(&sup, &dir);
+
+        let multi = "[program.web]\ncommand='sleep 30'\nstartsecs=0.0\n\n                     [program.api]\ncommand='sleep 30'\nstartsecs=0.0\n";
+        for (tag, capture) in [("prefixed-on", true), ("prefixed-off", false)] {
+            let (sup, dir, _decl) = dev_sup_capture(tag, multi, capture);
+            {
+                let st = sup.state.lock().unwrap();
+                assert_eq!(
+                    st.programs["web"].spawn_mode(),
+                    crate::program::SpawnMode::DevPrefixed,
+                    "{tag}: multi is always prefixed"
+                );
+                assert_eq!(
+                    st.programs["api"].spawn_mode(),
+                    crate::program::SpawnMode::DevPrefixed,
+                    "{tag}: multi is always prefixed"
+                );
+            }
+            finish_dev(&sup, &dir);
+        }
+    }
+
+    /// 3.1: the dev host's rings use `daemon.log_buffer_lines` (default 1000;
+    /// here 5 to observe eviction) and its log_dir stays empty/uncreated.
+    #[cfg(unix)]
+    #[test]
+    fn dev_ring_capacity_matches_the_projected_buffer_lines() {
+        let dir = std::env::temp_dir().join(format!("ak-test-dev-cap-{}", unique_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = dev_config_in(&dir);
+        config.daemon.log_buffer_lines = 5;
+        let sup = Supervisor::new_for(Host::Dev, config, &dir).unwrap();
+        let text = "[program.p]\ncommand='sleep 30'\nrestart='no'\nstartsecs=0.0\n";
+        let parsed = config::resolve_declaration_for_run(
+            text,
+            &dir,
+            "demo",
+            std::env::var_os("PATH").as_deref(),
+            &config::declaration_builtin_vars(&dir),
+            None,
+        )
+        .unwrap();
+        sup.bootstrap_resolved(parsed.app, true).unwrap();
+        let ring = {
+            let st = sup.state.lock().unwrap();
+            assert!(
+                st.programs["p"].log_dir.as_os_str().is_empty(),
+                "dev log_dir stays empty"
+            );
+            st.programs["p"].ring(pump::Stream::Out)
+        };
+        assert!(!dir.join("logs").exists(), "log_dir must not be created");
+        let projected = crate::server::status_doc(&sup).daemon.log_buffer_lines;
+        assert_eq!(projected, 5, "the projection reads the same config field");
+        for i in 0..12 {
+            ring.push(format!("line-{i}"));
+        }
+        let tail = ring.tail(100);
+        assert_eq!(
+            tail.len(),
+            projected,
+            "the ring capacity equals the projected log_buffer_lines"
+        );
+        assert_eq!(
+            tail,
+            vec![
+                "line-7".to_string(),
+                "line-8".to_string(),
+                "line-9".to_string(),
+                "line-10".to_string(),
+                "line-11".to_string()
+            ],
+            "only the most recent capacity lines remain"
+        );
+        sup.stop_start_order_reverse();
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The default capacity is 1000 and the projection reports the same.
+        let (sup_default, dir_default, _decl_default) = dev_sup(
+            "cap-default",
+            "[program.p]\ncommand='sleep 30'\nstartsecs=0.0\n",
+        );
+        let (ring_default, projected_default) = {
+            let st = sup_default.state.lock().unwrap();
+            (
+                st.programs["p"].ring(pump::Stream::Out),
+                st.config.daemon.log_buffer_lines,
+            )
+        };
+        assert_eq!(projected_default, 1000, "the dev default ring capacity");
+        assert_eq!(
+            crate::server::status_doc(&sup_default)
+                .daemon
+                .log_buffer_lines,
+            projected_default,
+            "the overview projection matches the ring capacity"
+        );
+        for i in 0..1005 {
+            ring_default.push(format!("default-{i}"));
+        }
+        let tail_default = ring_default.tail(2000);
+        assert_eq!(tail_default.len(), projected_default);
+        assert_eq!(tail_default.first().map(String::as_str), Some("default-5"));
+        assert_eq!(
+            tail_default.last().map(String::as_str),
+            Some("default-1004")
+        );
+        finish_dev(&sup_default, &dir_default);
+    }
+
+    /// 3.2: a dev ring accumulates across program restarts, a fresh dev
+    /// instance starts empty, and lifecycle events never appear in it.
+    #[cfg(unix)]
+    #[test]
+    fn dev_ring_accumulates_across_restarts_and_clears_on_exit() {
+        let text = "[program.p]\ncommand='sh'\n                    args=['-c', 'echo loop-line; exit 0']\n                    startsecs=0.0\nrestart='always'\nrestart_backoff=0.05\n";
+        let (sup, dir, _decl) = dev_sup("accumulate", text);
+        let handle = {
+            let sup = sup.clone();
+            std::thread::spawn(move || sup.run())
+        };
+        let ring = {
+            let st = sup.state.lock().unwrap();
+            st.programs["p"].ring(pump::Stream::Out)
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let count = ring
+                .tail(100)
+                .iter()
+                .filter(|l| l.as_str() == "loop-line")
+                .count();
+            if count >= 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line accumulated across the restart: {:?}",
+                ring.tail(100)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let tail = ring.tail(100);
+        assert!(
+            tail.iter().all(|l| l == "loop-line"),
+            "lifecycle events must not enter the ring: {tail:?}"
+        );
+        assert!(
+            !tail.iter().any(|l| l.contains("starting")
+                || l.contains("exited")
+                || l.contains("restarting")),
+            "no lifecycle line in the program log: {tail:?}"
+        );
+        sup.request_shutdown();
+        assert_eq!(handle.join().unwrap(), RunOutcome::Shutdown);
+
+        // A new dev instance has its own (empty) rings: previous run cleared.
+        let (fresh, dir2, _decl2) =
+            dev_sup("fresh", "[program.p]\ncommand='sleep 30'\nstartsecs=0.0\n");
+        assert!(
+            fresh.state.lock().unwrap().programs["p"]
+                .ring(pump::Stream::Out)
+                .tail(10)
+                .is_empty(),
+            "a new dev instance never sees the previous run's logs"
+        );
+        finish_dev(&fresh, &dir2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 3.1: dev starts `restart = "no"` programs once, and a dependency with
@@ -10242,7 +10415,7 @@ mod tests {
             None,
         )
         .unwrap();
-        sup.bootstrap_resolved(parsed.app).unwrap();
+        sup.bootstrap_resolved(parsed.app, true).unwrap();
         let handle = {
             let sup = sup.clone();
             std::thread::spawn(move || sup.run())
@@ -10311,7 +10484,7 @@ mod tests {
             None,
         )
         .unwrap();
-        sup.bootstrap_resolved(parsed.app).unwrap();
+        sup.bootstrap_resolved(parsed.app, true).unwrap();
         for name in ["first", "second", "third"] {
             wait_state(&sup, name, ProgramState::Running);
         }

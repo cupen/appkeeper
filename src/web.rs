@@ -351,9 +351,10 @@ async fn program_custom_action(
 /// exercise non-auth surfaces.
 pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token: &str) -> Router {
     // The capability gate is purely a host property: the dev host does not
-    // implement registry mutation or log reading, so the same router gets one
-    // extra middleware. Handlers never learn which host serves them (design
-    // D6). The daemon host mounts nothing.
+    // implement registry mutation / apply / pending (it has no registry or
+    // staged changes), so the same router gets one extra middleware. Log
+    // reads flow to the shared handler on both hosts; handlers never learn
+    // which host serves them (design D5). The daemon host mounts nothing.
     let dev_host = sup.host() == crate::supervisor::Host::Dev;
     let auth = console_auth_for(&sup, auth_token);
     let guarded = Router::new()
@@ -399,10 +400,11 @@ pub fn build_router(sup: Arc<Supervisor>, stop: Arc<WebuiLifecycle>, auth_token:
     }
 }
 
-/// Endpoints the dev host deliberately does not implement (design D6). The
-/// table is explicit: a 403 means "this host cannot do that" (registry /
-/// staged changes do not exist in a dev run), a 404 means "there is no such
-/// resource" (program output is not collected).
+/// Endpoints the dev host deliberately does not implement (design D5 of
+/// `dev-webui-program-logs`): a 403 means "this host cannot do that"
+/// (registry / staged changes do not exist in a dev run). Log reads are not
+/// gated any more — they flow to the shared handler and read the dev pump's
+/// in-memory ring exactly like the daemon host.
 fn dev_capability_denial(method: &str, path: &str) -> Option<(StatusCode, String)> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segments.as_slice()) {
@@ -421,10 +423,6 @@ fn dev_capability_denial(method: &str, path: &str) -> Option<(StatusCode, String
         ("GET", ["api", "pending"]) => Some((
             StatusCode::FORBIDDEN,
             "dev 宿主不支持 pending：本次运行没有暂存变更".to_string(),
-        )),
-        ("GET", ["api", "programs", _, "logs"]) => Some((
-            StatusCode::NOT_FOUND,
-            "dev 宿主不采集程序输出，没有日志可读".to_string(),
         )),
         _ => None,
     }
@@ -1285,6 +1283,33 @@ mod tests {
         (sup, dir)
     }
 
+    /// A dev-host supervisor with one program inserted directly (no child is
+    /// spawned) and both ring handles: enough for the log endpoints and the
+    /// `/ws` log subscription.
+    fn dev_sup_with_program(
+        name: &str,
+    ) -> (
+        Arc<Supervisor>,
+        std::path::PathBuf,
+        Arc<pump::Ring>,
+        Arc<pump::Ring>,
+    ) {
+        let (sup, dir) = dev_sup();
+        let raw: AppRaw = toml::from_str(&format!("[program.{name}]\ncommand = 'true'\n"))
+            .expect("a valid test declaration");
+        let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
+        let def = app.programs.into_iter().next().unwrap();
+        let (out_ring, err_ring) = {
+            let mut st = sup.state.lock().unwrap();
+            let p = ManagedProgram::new(def, std::path::PathBuf::new(), 1000);
+            let out = p.ring(Stream::Out);
+            let err = p.ring(Stream::Err);
+            st.programs.insert(name.to_string(), p);
+            (out, err)
+        };
+        (sup, dir, out_ring, err_ring)
+    }
+
     /// `/api/mode` names the host in both directions and stays reachable
     /// without a session (foreground-run: 运行模式标注).
     #[tokio::test]
@@ -1305,11 +1330,14 @@ mod tests {
     }
 
     /// The dev capability gate answers before the auth guard and the
-    /// handlers: registry/staged endpoints are 403, log reading is 404, and
-    /// nothing changes. The daemon router carries no gate (design D6).
+    /// handlers: registry/staged endpoints are 403 and nothing changes; the
+    /// log endpoint is no longer gated, so it needs a session (401 without
+    /// one) and serves the memory tail (200) with one. The daemon router
+    /// carries no gate (design D5).
     #[tokio::test]
     async fn dev_capability_gate_denies_without_touching_state() {
-        let (dev, _dir) = dev_sup();
+        let (dev, _dir, out_ring, _err_ring) = dev_sup_with_program("web");
+        out_ring.push_batch(&["tail-line".to_string()]);
         // A configured token proves the gate is the outermost layer: no
         // session at all, yet the answer is the host refusal (403), not 401.
         let app = build_router(Arc::clone(&dev), test_stop(), "tok");
@@ -1326,15 +1354,45 @@ mod tests {
                 "{method} {uri}: {body:?}"
             );
         }
-        let (status, body, _) = call(app, "GET", "/api/programs/web/logs", None, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "no log source in dev");
+        // Logs are not a capability denial any more: without a session the
+        // auth guard answers 401 (never the old 404).
+        let (status, body, _) =
+            call(app.clone(), "GET", "/api/programs/web/logs", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
         assert!(
-            String::from_utf8_lossy(&body).contains("不采集程序输出"),
-            "{body:?}"
+            !String::from_utf8_lossy(&body).contains("tail-line"),
+            "no log content leaks without a session: {body:?}"
         );
+        // With the exchanged session the same request reaches the handler.
+        let (status, body, set_cookie) = call(
+            app.clone(),
+            "POST",
+            "/api/auth",
+            None,
+            Some(r#"{"token":"tok"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+        let (status, body, _) = call(
+            app.clone(),
+            "GET",
+            "/api/programs/web/logs?stream=out",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["program"], "web");
+        assert_eq!(v["lines"], serde_json::json!(["tail-line"]));
         {
             let st = dev.state.lock().unwrap();
-            assert!(st.programs.is_empty(), "no program was touched");
+            assert_eq!(st.programs.len(), 1, "the program was not altered");
+            assert!(
+                st.programs["web"].state() == crate::program::ProgramState::Stopped,
+                "the read did not touch the program"
+            );
             assert!(st.apps.is_empty(), "no record was made");
             assert!(st.pending.is_empty(), "no pending was produced");
         }
@@ -1346,8 +1404,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "the daemon serves pending");
     }
 
-    /// The gate table itself: exactly the five dev-unsupported endpoints, and
-    /// nothing else (ordinary program control must keep flowing through).
+    /// The gate table itself: exactly the four dev-unsupported endpoints, and
+    /// nothing else (ordinary program control and logs must keep flowing).
     #[test]
     fn capability_gate_table_is_explicit() {
         for (method, path) in [
@@ -1362,11 +1420,9 @@ mod tests {
                 "{method} {path}"
             );
         }
-        assert_eq!(
-            dev_capability_denial("GET", "/api/programs/web/logs").map(|(s, _)| s),
-            Some(StatusCode::NOT_FOUND)
-        );
         for (method, path) in [
+            ("GET", "/api/programs/web/logs"),
+            ("GET", "/api/programs/web/logs?stream=out"),
             ("GET", "/api/programs/web"),
             ("GET", "/api/programs"),
             ("GET", "/api/overview"),
@@ -1385,6 +1441,145 @@ mod tests {
         }
         // Method matters: a GET to a removal path is not the removal route.
         assert!(dev_capability_denial("GET", "/api/apps/web/remove").is_none());
+    }
+
+    /// 4.2: the dev host's log endpoint reads the pump's in-memory ring with
+    /// the daemon's exact shape and error codes (unknown program 404, bad
+    /// stream 400) and requires a session like every other `/api/*` read.
+    #[tokio::test]
+    async fn dev_host_logs_endpoint_serves_memory_tail_with_daemon_shape() {
+        let (dev, _dir, out_ring, err_ring) = dev_sup_with_program("web");
+        for i in 0..7 {
+            out_ring.push(format!("out-{i}"));
+        }
+        err_ring.push("err-0".to_string());
+        err_ring.push("err-1".to_string());
+        let app = build_router(dev.clone(), test_stop(), "");
+
+        let (status, body) = get(app.clone(), "/api/programs/web/logs?stream=out&tail=3").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["program"], "web");
+        assert_eq!(v["lines"], serde_json::json!(["out-4", "out-5", "out-6"]));
+        assert_eq!(
+            v.as_object().map(|o| o.len()),
+            Some(2),
+            "exactly program+lines"
+        );
+
+        let (status, body) = get(app.clone(), "/api/programs/web/logs?stream=err").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["program"], "web");
+        assert_eq!(v["lines"], serde_json::json!(["err-0", "err-1"]));
+
+        let (status, body) = get(app.clone(), "/api/programs/ghost/logs").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unknown program: {body:?}");
+        let (status, body) = get(app.clone(), "/api/programs/web/logs?stream=sideways").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad stream: {body:?}");
+
+        // Configured token: no session is 401, the exchanged session is 200.
+        let authed = build_router(dev.clone(), test_stop(), "tok");
+        let (status, _, _) =
+            call(authed.clone(), "GET", "/api/programs/web/logs", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, set_cookie) = call(
+            authed.clone(),
+            "POST",
+            "/api/auth",
+            None,
+            Some(r#"{"token":"tok"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+        let (status, body, _) = call(
+            authed,
+            "GET",
+            "/api/programs/web/logs?stream=out",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let lines = v["lines"].as_array().expect("lines array");
+        assert_eq!(
+            lines.last(),
+            Some(&serde_json::json!("out-6")),
+            "tail comes from the memory ring: {v}"
+        );
+    }
+
+    /// 4.2: the dev host's `/ws` log subscription has the daemon's semantics:
+    /// the ring tail is replayed first, then new lines are followed, in order.
+    #[tokio::test]
+    async fn dev_host_ws_log_subscription_replays_tail_then_follows() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let (dev, _dir, out_ring, _err_ring) = dev_sup_with_program("web");
+        out_ring.push_batch(&["hist-1".to_string(), "hist-2".to_string()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sup2 = dev.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(sup2, test_stop(), "")).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let msg = ws.next().await.unwrap().unwrap();
+        let (t, _) = api::decode_ws_message(&msg.into_data()).unwrap();
+        assert_eq!(t, msg_type::SNAPSHOT, "the first frame is the snapshot");
+
+        let action = serde_json::json!({
+            "action": "subscribe", "program": "web", "stream": "out"
+        });
+        ws.send(ClientMessage::Binary(
+            serde_json::to_vec(&action).unwrap().into(),
+        ))
+        .await
+        .expect("subscribe send");
+
+        let mut collected = String::new();
+        let mut saw_tail = false;
+        let mut followed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !followed {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("a frame arrives in time")
+                .expect("the stream stays open")
+                .unwrap();
+            let Ok((t, payload)) = api::decode_ws_message(&msg.into_data()) else {
+                continue;
+            };
+            if t != msg_type::LOG {
+                continue;
+            }
+            let mut full = vec![t];
+            full.extend_from_slice(&payload);
+            let (program, stream, data) = api::decode_log_frame(&full).unwrap();
+            assert_eq!(program, "web");
+            assert_eq!(stream, 0);
+            collected.push_str(&data);
+            if !saw_tail && collected.contains("hist-1") && collected.contains("hist-2") {
+                saw_tail = true;
+                // The subscriber is attached once the replay arrived.
+                out_ring.push_batch(&["live-1".to_string()]);
+            }
+            if collected.contains("live-1") {
+                followed = true;
+            }
+        }
+        assert!(saw_tail, "the ring tail was replayed: {collected:?}");
+        assert!(followed, "the new line was followed: {collected:?}");
+        let h1 = collected.find("hist-1").expect("hist-1");
+        let h2 = collected.find("hist-2").expect("hist-2");
+        let live = collected.find("live-1").expect("live-1");
+        assert!(h1 < h2 && h2 < live, "tail precedes follow: {collected:?}");
+        let _ = ws.close(None).await;
     }
 
     /// `127.0.0.1:0` binds a system-assigned port and the reported address is
@@ -3089,9 +3284,8 @@ mod high_speed_tests {
         pump::pump(
             std::io::Cursor::new(text.into_bytes()),
             ring.clone(),
-            path.clone(),
-            None,
-            2,
+            Some(pump::FileTarget::new(path.clone(), None, 2)),
+            pump::Echo::None,
         );
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), total);

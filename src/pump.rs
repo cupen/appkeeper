@@ -24,13 +24,9 @@ use log::{debug, warn};
 
 use crate::metrics::RateCounter;
 
-/// Pending bytes (or a drained pipe) trigger one flush: a single file write
-/// plus a single ring push per batch instead of per line.
+/// Upper bound for one pending batch (an oversized single line carried in
+/// the leftover still triggers a flush once it completes).
 const FLUSH_BYTES: usize = 256 * 1024;
-/// A pipe read that took at least this long had to block (nothing was
-/// available): the quiet-period burst just processed is flushed immediately
-/// so followers are not delayed until the next line.
-const BLOCK_THRESHOLD: Duration = Duration::from_millis(1);
 /// Subscriber queue depth in batches. Depth × batch ≈ 16 MiB in flight per
 /// subscriber — a normally-consuming client never triggers a Gap.
 pub(crate) const SUB_CHANNEL_BATCHES: usize = 64;
@@ -172,6 +168,102 @@ impl Ring {
     }
 }
 
+/// Optional on-disk sink for a pump. `None` means no log file exists at all:
+/// the log directory is never resolved, created or rotated — only the
+/// in-memory ring and its subscribers receive the output.
+#[derive(Debug, Clone)]
+pub enum FileSink {
+    None,
+    Disk {
+        log_dir: PathBuf,
+        max_size: Option<u64>,
+        keep: u32,
+    },
+}
+
+/// Optional terminal echo sink for a pump (the dev foreground shapes).
+#[derive(Debug, Clone)]
+pub enum EchoMode {
+    None,
+    /// Raw bytes, written and flushed as soon as they are read (half lines and
+    /// output without a newline are immediately visible).
+    Raw,
+    /// Each complete line (and the trailing partial line at EOF) prefixed with
+    /// `[<name>] `, written and flushed as soon as the line is parsed.
+    Prefixed(String),
+}
+
+/// Where an echo sink writes. Production uses the process stdout/stderr;
+/// tests inject a capture writer.
+pub enum Echo {
+    None,
+    Raw(Box<dyn Write + Send>),
+    Prefixed {
+        name: String,
+        writer: Box<dyn Write + Send>,
+    },
+}
+
+impl Echo {
+    /// Echo the raw bytes of one pipe read, immediately (dev single program).
+    fn raw_bytes(&mut self, bytes: &[u8]) {
+        if let Echo::Raw(writer) = self {
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+        }
+    }
+
+    /// Echo one complete line with its `[<name>] ` prefix, immediately. The
+    /// bytes are identical to `writeln!(out, "[{name}] {line}")`.
+    fn complete_line(&mut self, line: &str) {
+        if let Echo::Prefixed { name, writer } = self {
+            let mut out = String::with_capacity(name.len() + line.len() + 4);
+            out.push('[');
+            out.push_str(name);
+            out.push_str("] ");
+            out.push_str(line);
+            out.push('\n');
+            let _ = writer.write_all(out.as_bytes());
+            let _ = writer.flush();
+        }
+    }
+}
+
+/// One stream's resolved file destination.
+#[derive(Debug, Clone)]
+pub(crate) struct FileTarget {
+    path: PathBuf,
+    max_size: Option<u64>,
+    keep: u32,
+}
+
+impl FileTarget {
+    pub(crate) fn new(path: PathBuf, max_size: Option<u64>, keep: u32) -> Self {
+        Self {
+            path,
+            max_size,
+            keep,
+        }
+    }
+}
+
+impl FileSink {
+    fn target(&self, name: &str, stream: Stream) -> Option<FileTarget> {
+        match self {
+            FileSink::None => None,
+            FileSink::Disk {
+                log_dir,
+                max_size,
+                keep,
+            } => Some(FileTarget::new(
+                log_path(log_dir, name, stream),
+                *max_size,
+                *keep,
+            )),
+        }
+    }
+}
+
 pub struct PumpSet {
     handles: Vec<JoinHandle<()>>,
 }
@@ -184,6 +276,18 @@ impl PumpSet {
     pub fn join(&mut self) {
         for h in self.handles.drain(..) {
             let _ = h.join();
+        }
+    }
+
+    /// Wait up to `timeout` for both pump threads to observe EOF and finish.
+    /// Foreground dev shapes wait briefly so the last output reaches the
+    /// terminal before `ak dev` exits; the wait is bounded and still never
+    /// joins, so an escaped grandchild holding the pipe cannot hang the run
+    /// (the handles stay detached by `Drop`).
+    pub fn drain_for(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.handles.iter().all(|h| h.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -216,19 +320,34 @@ pub fn start(
     name: &str,
     out_ring: Arc<Ring>,
     err_ring: Arc<Ring>,
-    log_dir: &Path,
-    max_size: Option<u64>,
-    rotate_keep: u32,
+    file_sink: FileSink,
+    echo: EchoMode,
 ) -> PumpSet {
-    let out_path = log_path(log_dir, name, Stream::Out);
-    let err_path = log_path(log_dir, name, Stream::Err);
+    let out_target = file_sink.target(name, Stream::Out);
+    let err_target = file_sink.target(name, Stream::Err);
+    let out_echo = match &echo {
+        EchoMode::None => Echo::None,
+        EchoMode::Raw => Echo::Raw(Box::new(std::io::stdout())),
+        EchoMode::Prefixed(n) => Echo::Prefixed {
+            name: n.clone(),
+            writer: Box::new(std::io::stdout()),
+        },
+    };
+    let err_echo = match &echo {
+        EchoMode::None => Echo::None,
+        EchoMode::Raw => Echo::Raw(Box::new(std::io::stderr())),
+        EchoMode::Prefixed(n) => Echo::Prefixed {
+            name: n.clone(),
+            writer: Box::new(std::io::stderr()),
+        },
+    };
     let h_out = std::thread::Builder::new()
         .name(format!("pump-{name}-out"))
-        .spawn(move || pump(out, out_ring, out_path, max_size, rotate_keep))
+        .spawn(move || pump(out, out_ring, out_target, out_echo))
         .expect("failed to spawn pump thread");
     let h_err = std::thread::Builder::new()
         .name(format!("pump-{name}-err"))
-        .spawn(move || pump(err, err_ring, err_path, max_size, rotate_keep))
+        .spawn(move || pump(err, err_ring, err_target, err_echo))
         .expect("failed to spawn pump thread");
     PumpSet {
         handles: vec![h_out, h_err],
@@ -237,8 +356,15 @@ pub fn start(
 
 /// Split a raw pipe chunk into complete lines, carrying an incomplete tail
 /// over to the next chunk. Appends to `batch`; `bytes` counts line bytes
-/// (+ newline) for flush thresholds.
-fn collect_lines(chunk: &[u8], leftover: &mut Vec<u8>, batch: &mut Vec<String>, bytes: &mut usize) {
+/// (+ newline) for flush thresholds. Each complete line is echoed immediately
+/// (the echo sink never waits for the batch flush).
+fn collect_lines(
+    chunk: &[u8],
+    leftover: &mut Vec<u8>,
+    batch: &mut Vec<String>,
+    bytes: &mut usize,
+    echo: &mut Echo,
+) {
     let mut start = 0usize;
     for (i, b) in chunk.iter().enumerate() {
         if *b == b'\n' {
@@ -249,6 +375,7 @@ fn collect_lines(chunk: &[u8], leftover: &mut Vec<u8>, batch: &mut Vec<String>, 
                 s.pop();
             }
             *bytes += s.len() + 1;
+            echo.complete_line(&s);
             batch.push(s);
             leftover.clear();
         }
@@ -256,47 +383,67 @@ fn collect_lines(chunk: &[u8], leftover: &mut Vec<u8>, batch: &mut Vec<String>, 
     leftover.extend_from_slice(&chunk[start..]);
 }
 
-/// Commit one batch: rotate if needed, append to the ring (memory is the
-/// source of truth for tails/followers), then one file write. Write failure
-/// degrades to memory-only and never blocks the pipe drain.
-fn flush_batch(
-    ring: &Ring,
-    batch: &mut Vec<String>,
-    file: &mut File,
-    size: &mut u64,
-    path: &Path,
+/// One stream's open log file plus its rotation state.
+struct FileOut {
+    file: File,
+    size: u64,
+    path: PathBuf,
     limit: Option<u64>,
     keep: u32,
-    warned: &mut bool,
-) {
+    warned: bool,
+}
+
+impl FileOut {
+    fn open(target: FileTarget) -> std::io::Result<Self> {
+        let mut file = open_append(&target.path)?;
+        let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
+        Ok(Self {
+            file,
+            size,
+            path: target.path,
+            limit: target.max_size,
+            keep: target.keep,
+            warned: false,
+        })
+    }
+}
+
+/// Commit one batch: rotate if needed, append to the ring (memory is the
+/// source of truth for tails/followers), then one file write. A missing file
+/// sink skips opening, rotation and writing entirely. Write failure degrades
+/// to memory-only and never blocks the pipe drain.
+fn flush_batch(ring: &Ring, batch: &mut Vec<String>, mut file: Option<&mut FileOut>) {
     if batch.is_empty() {
         return;
     }
-    if let Some(l) = limit
-        && *size >= l
+    if let Some(f) = file.as_deref_mut()
+        && let Some(l) = f.limit
+        && f.size >= l
     {
-        match rotate_now(path, keep) {
-            Ok(f) => {
-                *file = f;
-                *size = 0;
+        match rotate_now(&f.path, f.keep) {
+            Ok(new_file) => {
+                f.file = new_file;
+                f.size = 0;
             }
             Err(e) => {
-                if !*warned {
-                    warn!("log rotation failed for {}: {e}", path.display());
-                    *warned = true;
+                if !f.warned {
+                    warn!("log rotation failed for {}: {e}", f.path.display());
+                    f.warned = true;
                 }
             }
         }
     }
     ring.push_batch(batch);
-    let mut data = batch.join("\n");
-    data.push('\n');
-    match file.write_all(data.as_bytes()) {
-        Ok(()) => *size += data.len() as u64,
-        Err(e) => {
-            if !*warned {
-                warn!("cannot write log file {}: {e}", path.display());
-                *warned = true;
+    if let Some(f) = file.as_deref_mut() {
+        let mut data = batch.join("\n");
+        data.push('\n');
+        match f.file.write_all(data.as_bytes()) {
+            Ok(()) => f.size += data.len() as u64,
+            Err(e) => {
+                if !f.warned {
+                    warn!("cannot write log file {}: {e}", f.path.display());
+                    f.warned = true;
+                }
             }
         }
     }
@@ -305,49 +452,29 @@ fn flush_batch(
 
 /// `pub(crate)` for integration tests that push synthetic bursts through the
 /// real flush path.
-pub(crate) fn pump(
-    reader: impl Read,
-    ring: Arc<Ring>,
-    path: PathBuf,
-    max_size: Option<u64>,
-    keep: u32,
-) {
-    let mut file = match open_append(&path) {
-        Ok(f) => f,
-        Err(e) => {
-            warn!(
-                "cannot open log file {}: {e}; output goes to memory only",
-                path.display()
-            );
-            drain_only(reader, ring);
-            return;
+pub(crate) fn pump(reader: impl Read, ring: Arc<Ring>, target: Option<FileTarget>, mut echo: Echo) {
+    let mut file = match target {
+        None => None,
+        Some(target) => {
+            let log_path = target.path.clone();
+            match FileOut::open(target) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    warn!(
+                        "cannot open log file {}: {e}; output goes to memory only",
+                        log_path.display()
+                    );
+                    None
+                }
+            }
         }
     };
-    let mut size = file.seek(SeekFrom::End(0)).unwrap_or(0);
     let mut reader = reader;
     let mut buf = vec![0u8; 64 * 1024];
     let mut leftover: Vec<u8> = Vec::new();
     let mut batch: Vec<String> = Vec::new();
     let mut batch_bytes = 0usize;
-    let mut warned = false;
-    // First iteration behaves as if the previous read blocked, so a batch
-    // carried over from anywhere is flushed before the first blocking read.
-    let mut prev_read_blocked = true;
     loop {
-        if prev_read_blocked {
-            flush_batch(
-                &ring,
-                &mut batch,
-                &mut file,
-                &mut size,
-                &path,
-                max_size,
-                keep,
-                &mut warned,
-            );
-            batch_bytes = 0;
-        }
-        let t0 = Instant::now();
         let n = match reader.read(&mut buf) {
             Ok(0) => break, // EOF
             Ok(n) => n,
@@ -356,23 +483,29 @@ pub(crate) fn pump(
                 break;
             }
         };
-        // A slow read means the pipe ran dry: the child paused. Flush right
-        // away so live viewers see the burst now, not at the next burst.
-        prev_read_blocked = t0.elapsed() >= BLOCK_THRESHOLD;
-        collect_lines(&buf[..n], &mut leftover, &mut batch, &mut batch_bytes);
-        // During sustained output the read keeps returning instantly; cap
-        // the batch so file writes and ring locks stay bounded.
+        // Terminal echo happens on the parsed bytes/lines themselves, before
+        // any batch flush (a high-speed producer must stay visible live).
+        echo.raw_bytes(&buf[..n]);
+        collect_lines(
+            &buf[..n],
+            &mut leftover,
+            &mut batch,
+            &mut batch_bytes,
+            &mut echo,
+        );
+        // Complete lines from THIS read are committed right away: when the
+        // program goes idle after a fast final read, waiting for another
+        // read/EOF would strand them in the batch (the terminal echo is
+        // already visible, but the ring, subscribers and log file would not
+        // see them). One read carries at most 64 KiB, so the batch stays
+        // bounded (the FLUSH_BYTES guard still caps an oversized line that
+        // accumulated in `leftover`).
         if batch_bytes >= FLUSH_BYTES {
-            flush_batch(
-                &ring,
-                &mut batch,
-                &mut file,
-                &mut size,
-                &path,
-                max_size,
-                keep,
-                &mut warned,
-            );
+            flush_batch(&ring, &mut batch, file.as_mut());
+            batch_bytes = 0;
+        }
+        if !batch.is_empty() {
+            flush_batch(&ring, &mut batch, file.as_mut());
             batch_bytes = 0;
         }
     }
@@ -380,43 +513,10 @@ pub(crate) fn pump(
     // flush whatever is pending.
     if !leftover.is_empty() {
         let s = String::from_utf8_lossy(&leftover).into_owned();
+        echo.complete_line(&s);
         batch.push(s);
     }
-    flush_batch(
-        &ring,
-        &mut batch,
-        &mut file,
-        &mut size,
-        &path,
-        max_size,
-        keep,
-        &mut warned,
-    );
-}
-
-/// Best-effort drain when the file cannot be opened at all.
-fn drain_only(reader: impl Read, ring: Arc<Ring>) {
-    let mut reader = reader;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut leftover: Vec<u8> = Vec::new();
-    let mut batch: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                collect_lines(&buf[..n], &mut leftover, &mut batch, &mut bytes);
-                if batch.len() >= 4096 {
-                    ring.push_batch(&batch);
-                    batch.clear();
-                }
-            }
-        }
-    }
-    if !leftover.is_empty() {
-        batch.push(String::from_utf8_lossy(&leftover).into_owned());
-    }
-    ring.push_batch(&batch);
+    flush_batch(&ring, &mut batch, file.as_mut());
 }
 
 fn open_append(path: &Path) -> std::io::Result<File> {
@@ -745,26 +845,14 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
         let ring = Ring::new(1000);
         let path = tmp.join("g.log");
-        let file = open_append(&path).unwrap();
+        let mut file = FileOut::open(FileTarget::new(path.clone(), None, 2)).unwrap();
 
         let rx = ring.subscribe();
         // Fill the subscriber's bounded queue, then overflow it.
-        let mut file = file;
-        let mut size = 0u64;
-        let mut warned = false;
         let total_batches = SUB_CHANNEL_BATCHES + 8;
         for b in 0..total_batches {
             let lines: Vec<String> = (0..10).map(|i| format!("b{b}l{i}")).collect();
-            flush_batch(
-                &ring,
-                &mut lines.clone(),
-                &mut file,
-                &mut size,
-                &path,
-                None,
-                2,
-                &mut warned,
-            );
+            flush_batch(&ring, &mut lines.clone(), Some(&mut file));
         } // Ring has every line even though the subscriber queue overflowed.
         assert_eq!(ring.tail(10000).len(), total_batches * 10);
         // Drain the queue: batches only — no Gap ever made it in while the
@@ -781,16 +869,7 @@ mod tests {
         assert_eq!(seen_gaps, 0);
         // One more batch: the pending loss is delivered as a Gap BEFORE it.
         let fresh = vec!["fresh".to_string()];
-        flush_batch(
-            &ring,
-            &mut fresh.clone(),
-            &mut file,
-            &mut size,
-            &path,
-            None,
-            2,
-            &mut warned,
-        );
+        flush_batch(&ring, &mut fresh.clone(), Some(&mut file));
         match rx
             .recv_timeout(std::time::Duration::from_millis(100))
             .unwrap()
@@ -859,11 +938,18 @@ mod tests {
         let mut leftover: Vec<u8> = Vec::new();
         let mut batch: Vec<String> = Vec::new();
         let mut bytes = 0usize;
-        collect_lines(b"hel", &mut leftover, &mut batch, &mut bytes);
+        let mut echo = Echo::None;
+        collect_lines(b"hel", &mut leftover, &mut batch, &mut bytes, &mut echo);
         assert!(batch.is_empty());
-        collect_lines(b"lo\r\nwor", &mut leftover, &mut batch, &mut bytes);
+        collect_lines(
+            b"lo\r\nwor",
+            &mut leftover,
+            &mut batch,
+            &mut bytes,
+            &mut echo,
+        );
         assert_eq!(batch, vec!["hello"]);
-        collect_lines(b"ld\n", &mut leftover, &mut batch, &mut bytes);
+        collect_lines(b"ld\n", &mut leftover, &mut batch, &mut bytes, &mut echo);
         assert_eq!(batch, vec!["hello", "world"]);
         assert_eq!(bytes, "hello\n".len() + "world\n".len());
     }
@@ -876,7 +962,12 @@ mod tests {
         let reader = std::io::Cursor::new(data.as_bytes().to_vec());
         let ring = Ring::new(10);
         let path = tmp.join("p.log");
-        pump(reader, ring.clone(), path.clone(), Some(4), 2);
+        pump(
+            reader,
+            ring.clone(),
+            Some(FileTarget::new(path.clone(), Some(4), 2)),
+            Echo::None,
+        );
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("l"));
         assert_eq!(ring.tail(10), vec!["l1", "l2", "l3"]);
@@ -890,7 +981,12 @@ mod tests {
         let reader = std::io::Cursor::new(b"complete\npartial-no-newline".to_vec());
         let ring = Ring::new(10);
         let path = tmp.join("p.log");
-        pump(reader, ring.clone(), path.clone(), None, 2);
+        pump(
+            reader,
+            ring.clone(),
+            Some(FileTarget::new(path.clone(), None, 2)),
+            Echo::None,
+        );
         assert_eq!(ring.tail(10), vec!["complete", "partial-no-newline"]);
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -916,13 +1012,12 @@ mod tests {
         let path = dir.join("p.log");
         let ring = Ring::new(100);
         let data = "line-1\nline-2\n";
-        // open_append fails (read-only dir) → drain_only path.
+        // open_append fails (read-only dir): output degrades to memory-only.
         pump(
             std::io::Cursor::new(data.as_bytes().to_vec()),
             ring.clone(),
-            path.clone(),
-            None,
-            2,
+            Some(FileTarget::new(path.clone(), None, 2)),
+            Echo::None,
         );
         assert_eq!(
             ring.tail(10),
@@ -1097,5 +1192,269 @@ mod tests {
         assert!(!numbered(&p, 1).exists(), "no legacy .1 archive");
         assert!(p.exists(), "the live file is recreated after rotation");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // -- optional file sink and terminal echo (dev-webui-program-logs 1.x) ----
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CaptureWriter {
+        data: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        flushes: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("echo sink is broken"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("echo sink is broken"))
+        }
+    }
+
+    /// A reader that hands out one chunk per gate signal and then EOF, so a
+    /// test can observe what the pump did before it asked for more input.
+    struct StepReader {
+        chunks: Vec<Vec<u8>>,
+        gate: std::sync::mpsc::Receiver<()>,
+        idx: usize,
+    }
+
+    impl Read for StepReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.idx >= self.chunks.len() {
+                return Ok(0);
+            }
+            if self.gate.recv().is_err() {
+                return Ok(0);
+            }
+            let chunk = &self.chunks[self.idx];
+            self.idx += 1;
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "condition not reached in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 1.1: with no file sink the pump never opens/creates a log file: the
+    /// child's output still reaches the ring and nothing appears on disk.
+    #[cfg(unix)]
+    #[test]
+    fn sinkless_start_fills_ring_and_creates_no_files() {
+        use std::process::{Command, Stdio};
+        let tmp = std::env::temp_dir().join(format!("ak-test-sinkless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "echo out-line; echo err-line >&2"])
+            .current_dir(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the child");
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        let out_ring = Ring::new(10);
+        let err_ring = Ring::new(10);
+        let mut pumps = start(
+            out,
+            err,
+            "p",
+            out_ring.clone(),
+            err_ring.clone(),
+            FileSink::None,
+            EchoMode::None,
+        );
+        child.wait().unwrap();
+        pumps.join();
+        assert_eq!(out_ring.tail(10), vec!["out-line"]);
+        assert_eq!(err_ring.tail(10), vec!["err-line"]);
+        let entries: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.is_empty(), "no file may be created: {entries:?}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// Complete lines become visible to the ring, subscribers and the log
+    /// file as soon as the read that produced them is parsed — even when the
+    /// program then goes idle and no further read/EOF arrives for a long time.
+    #[test]
+    fn complete_lines_flush_before_the_next_read_returns() {
+        let tmp = std::env::temp_dir().join(format!("ak-test-idleflush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("idle.log");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = StepReader {
+            chunks: vec![b"idle-line\n".to_vec(), b"never-read".to_vec()],
+            gate: rx,
+            idx: 0,
+        };
+        let ring = Ring::new(10);
+        let ring2 = ring.clone();
+        let path2 = path.clone();
+        let handle = std::thread::spawn(move || {
+            pump(
+                reader,
+                ring2,
+                Some(FileTarget::new(path2, None, 2)),
+                Echo::None,
+            );
+        });
+        let sub = ring.subscribe();
+        tx.send(()).unwrap();
+        // The pump is now blocked on its second read (no gate signal yet).
+        let item = sub
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the subscriber receives the line without another read");
+        assert_eq!(
+            item,
+            SubItem::Lines(vec!["idle-line".to_string()]),
+            "complete lines are pushed to subscribers immediately"
+        );
+        assert_eq!(ring.tail(10), vec!["idle-line"]);
+        wait_until(|| {
+            std::fs::read_to_string(&path)
+                .map(|t| t == "idle-line\n")
+                .unwrap_or(false)
+        });
+        drop(tx);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// 1.2: Raw echoes the bytes as soon as they are read (before the next
+    /// pipe read and before any batch flush), and flushes the writer.
+    #[test]
+    fn raw_echo_is_immediate_and_flushed() {
+        let data = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = std::sync::Arc::new(AtomicUsize::new(0));
+        let writer = CaptureWriter {
+            data: data.clone(),
+            flushes: flushes.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = StepReader {
+            // A second chunk keeps the pump blocked on its next read until
+            // the test has observed the first echo (dropping the gate then
+            // ends the stream at EOF).
+            chunks: vec![b"half".to_vec(), b"-more".to_vec()],
+            gate: rx,
+            idx: 0,
+        };
+        let ring = Ring::new(10);
+        let ring2 = ring.clone();
+        let handle = std::thread::spawn(move || {
+            pump(reader, ring2, None, Echo::Raw(Box::new(writer)));
+        });
+        tx.send(()).unwrap();
+        wait_until(|| data.lock().unwrap().as_slice() == b"half");
+        assert!(
+            flushes.load(Ordering::SeqCst) >= 1,
+            "the raw echo is flushed immediately"
+        );
+        assert!(
+            ring.tail(10).is_empty(),
+            "no complete line exists yet; the echo did not wait for a batch"
+        );
+        drop(tx);
+        handle.join().unwrap();
+        assert_eq!(
+            ring.tail(10),
+            vec!["half"],
+            "the trailing partial line still enters the ring at EOF"
+        );
+    }
+
+    /// 1.2: Prefixed echoes each complete line with `[<name>] ` at parse
+    /// time, and flushes the trailing partial line at EOF.
+    #[test]
+    fn prefixed_echo_is_immediate_and_flushes_partial_line_at_eof() {
+        let data = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = std::sync::Arc::new(AtomicUsize::new(0));
+        let writer = CaptureWriter {
+            data: data.clone(),
+            flushes: flushes.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = StepReader {
+            chunks: vec![b"line1\n".to_vec(), b"partial".to_vec()],
+            gate: rx,
+            idx: 0,
+        };
+        let ring = Ring::new(10);
+        let ring2 = ring.clone();
+        let handle = std::thread::spawn(move || {
+            pump(
+                reader,
+                ring2,
+                None,
+                Echo::Prefixed {
+                    name: "web".to_string(),
+                    writer: Box::new(writer),
+                },
+            );
+        });
+        tx.send(()).unwrap();
+        wait_until(|| data.lock().unwrap().as_slice() == b"[web] line1\n");
+        tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            String::from_utf8(data.lock().unwrap().clone()).unwrap(),
+            "[web] line1\n[web] partial\n",
+            "the prefix matches the historical renderer byte for byte"
+        );
+        assert_eq!(ring.tail(10), vec!["line1", "partial"]);
+        assert!(flushes.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// 1.2: a failing echo writer never stops the ring (or the pump).
+    #[test]
+    fn echo_failure_does_not_block_the_ring() {
+        let ring = Ring::new(10);
+        pump(
+            std::io::Cursor::new(b"a\nb\n".to_vec()),
+            ring.clone(),
+            None,
+            Echo::Raw(Box::new(FailingWriter)),
+        );
+        assert_eq!(ring.tail(10), vec!["a", "b"]);
+        let ring = Ring::new(10);
+        pump(
+            std::io::Cursor::new(b"c\nd\n".to_vec()),
+            ring.clone(),
+            None,
+            Echo::Prefixed {
+                name: "web".to_string(),
+                writer: Box::new(FailingWriter),
+            },
+        );
+        assert_eq!(ring.tail(10), vec!["c", "d"]);
     }
 }

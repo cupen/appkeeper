@@ -2,7 +2,6 @@
 //! restart policies, graceful stop and health marking.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -15,6 +14,10 @@ use crate::config::ResolvedProgram;
 use crate::config::{GroupSpec, UserSpec};
 use crate::platform;
 use crate::pump::{self, PumpSet, Stream};
+
+/// How long a foreground program's pump threads get to flush after the child
+/// exits (or its pipes close) before `ak dev` moves on.
+const DEV_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramState {
@@ -72,42 +75,45 @@ impl ProgramState {
 }
 
 /// How a managed child is attached to its surroundings (design D5 of
-/// `add-foreground-run`). The daemon keeps the historical shape; `ak dev`
-/// picks the two foreground shapes.
+/// `add-foreground-run`; `DevCaptured` added by `dev-webui-program-logs` D2).
+/// The daemon keeps the historical shape; `ak dev` picks the foreground
+/// shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpawnMode {
     /// Daemon (default): own process group, stdin from `/dev/null`, stdout and
-    /// stderr piped into the log pump; `stop` signals the whole group.
+    /// stderr piped into the log pump (ring + file sink); `stop` signals the
+    /// whole group.
     #[default]
     Daemon,
-    /// Foreground single program: inherit `ak dev`'s stdio (so the child stays
-    /// in the terminal's foreground process group and keeps TTY semantics),
-    /// and stop by signalling the child's pid — its pid is NOT a process
-    /// group id in this mode.
+    /// Foreground single program without the console: inherit `ak dev`'s
+    /// stdio (so the child stays in the terminal's foreground process group
+    /// and keeps TTY semantics), and stop by signalling the child's pid — its
+    /// pid is NOT a process group id in this mode.
     DevDirect,
-    /// Foreground multi program: own process group, stdout/stderr piped and
-    /// line-forwarded through the [`LineHandler`]; `stop` signals the group.
+    /// Foreground single program with the console on: stdout/stderr piped
+    /// into the pump (memory ring + raw terminal echo), stdin still inherited;
+    /// stays in `ak dev`'s process group and stops by pid.
+    DevCaptured,
+    /// Foreground multi program: own process group, stdout/stderr piped into
+    /// the pump (memory ring + prefixed terminal echo); `stop` signals the
+    /// group.
     DevPrefixed,
 }
 
 impl SpawnMode {
     /// Does the child live in its own process group? True for the daemon and
-    /// the prefixed foreground shape; false for the direct one, which must
-    /// stay in the terminal's foreground group to keep TTY detection.
+    /// the prefixed foreground shape; false for the direct/captured ones,
+    /// which must stay in the terminal's foreground group so Ctrl+C reaches
+    /// them and TTY detection keeps its semantics.
     pub fn own_process_group(self) -> bool {
-        !matches!(self, SpawnMode::DevDirect)
+        matches!(self, SpawnMode::Daemon | SpawnMode::DevPrefixed)
     }
 
     /// Must `stop` signal the pid alone instead of its process group?
     pub fn stops_by_pid(self) -> bool {
-        matches!(self, SpawnMode::DevDirect)
+        matches!(self, SpawnMode::DevDirect | SpawnMode::DevCaptured)
     }
 }
-
-/// One complete output line from a foreground child. Called from the reader
-/// threads `spawn` starts for [`SpawnMode::DevPrefixed`]; a trailing partial
-/// line is delivered once at EOF.
-pub type LineHandler = Arc<dyn Fn(Stream, &str) + Send + Sync>;
 
 /// The last observed child outcome, for exit-code summarization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +131,6 @@ pub struct ManagedProgram {
     pub log_dir: PathBuf,
     /// Attachment shape; `Daemon` unless a foreground runner sets it.
     mode: SpawnMode,
-    /// Foreground multi-program line sink; `None` for the other modes.
-    line_handler: Option<LineHandler>,
     out_ring: Arc<pump::Ring>,
     err_ring: Arc<pump::Ring>,
     state: ProgramState,
@@ -254,41 +258,12 @@ fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
     }
 }
 
-/// Forward complete lines from a foreground child pipe to the renderer. A
-/// trailing partial line is delivered at EOF, so output is never lost when a
-/// program exits without a final newline. The thread ends on its own at EOF;
-/// nothing joins it (the pipe closes when the child dies).
-fn spawn_line_reader<R>(reader: R, stream: Stream, handler: LineHandler, name: &str)
-where
-    R: Read + Send + 'static,
-{
-    let thread_name = format!("dev-{}-{}", name, stream.suffix());
-    let _ = std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            let mut reader = BufReader::new(reader);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&buf);
-                        handler(stream, text.trim_end_matches(['\n', '\r']));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-}
-
 impl ManagedProgram {
     pub fn new(def: ResolvedProgram, log_dir: PathBuf, ring_cap: usize) -> Self {
         Self {
             def,
             log_dir,
             mode: SpawnMode::Daemon,
-            line_handler: None,
             out_ring: pump::Ring::new(ring_cap),
             err_ring: pump::Ring::new(ring_cap),
             state: ProgramState::Stopped,
@@ -326,12 +301,6 @@ impl ManagedProgram {
     /// daemon never calls this, so its behavior is unchanged.
     pub fn with_spawn_mode(mut self, mode: SpawnMode) -> Self {
         self.mode = mode;
-        self
-    }
-
-    /// Install the line sink used by [`SpawnMode::DevPrefixed`].
-    pub fn with_line_handler(mut self, handler: LineHandler) -> Self {
-        self.line_handler = Some(handler);
         self
     }
 
@@ -486,16 +455,28 @@ impl ManagedProgram {
         let name = self.def.name.clone();
         let mut cmd = Command::new(&self.def.command);
         cmd.args(&self.def.args).envs(&self.def.env);
-        if self.mode == SpawnMode::DevDirect {
-            // Foreground single program: the child shares ak dev's terminal
-            // (stdin/stdout/stderr and its foreground process group).
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-        } else {
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+        match self.mode {
+            SpawnMode::DevDirect => {
+                // Foreground single program without the console: the child
+                // shares ak dev's terminal (stdin/stdout/stderr and its
+                // foreground process group), keeping TTY semantics.
+                cmd.stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+            }
+            SpawnMode::DevCaptured => {
+                // Foreground single program with the console: stdout/stderr
+                // are captured for the console and echoed raw; stdin still
+                // inherits the terminal.
+                cmd.stdin(Stdio::inherit())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
+            SpawnMode::Daemon | SpawnMode::DevPrefixed => {
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
         }
         if !self.def.work_dir.as_os_str().is_empty() {
             cmd.current_dir(&self.def.work_dir);
@@ -641,21 +622,43 @@ impl ManagedProgram {
                             &name,
                             self.out_ring.clone(),
                             self.err_ring.clone(),
-                            &self.log_dir,
-                            self.def.log_max_size,
-                            self.def.log_rotate_keep,
+                            pump::FileSink::Disk {
+                                log_dir: self.log_dir.clone(),
+                                max_size: self.def.log_max_size,
+                                keep: self.def.log_rotate_keep,
+                            },
+                            pump::EchoMode::None,
+                        ));
+                    }
+                    SpawnMode::DevCaptured => {
+                        // Dev single program with the console on: pipe into the
+                        // pump (memory ring + raw terminal echo), never a file.
+                        let out = child.stdout.take().expect("stdout was piped");
+                        let err = child.stderr.take().expect("stderr was piped");
+                        self.pumps = Some(pump::start(
+                            out,
+                            err,
+                            &name,
+                            self.out_ring.clone(),
+                            self.err_ring.clone(),
+                            pump::FileSink::None,
+                            pump::EchoMode::Raw,
                         ));
                     }
                     SpawnMode::DevPrefixed => {
-                        // No pump and no log files: forward each complete line
-                        // to the foreground renderer. The loops end at EOF
-                        // (the child's death or a restart's new pipes).
+                        // Dev multi program: pipe into the pump (memory ring +
+                        // `[<name>] ` prefixed terminal echo), never a file.
                         let out = child.stdout.take().expect("stdout was piped");
                         let err = child.stderr.take().expect("stderr was piped");
-                        if let Some(handler) = self.line_handler.clone() {
-                            spawn_line_reader(out, Stream::Out, handler.clone(), &name);
-                            spawn_line_reader(err, Stream::Err, handler, &name);
-                        }
+                        self.pumps = Some(pump::start(
+                            out,
+                            err,
+                            &name,
+                            self.out_ring.clone(),
+                            self.err_ring.clone(),
+                            pump::FileSink::None,
+                            pump::EchoMode::Prefixed(name.clone()),
+                        ));
                     }
                     SpawnMode::DevDirect => {
                         // Inherited stdio: nothing to drain or forward.
@@ -806,7 +809,12 @@ impl ManagedProgram {
         // Dropping the job handle lets the kernel clean up leftovers (Windows);
         // pumps finish on EOF.
         self.job = None;
-        self.pumps = None;
+        // Foreground dev shapes wait briefly for the pump threads to reach
+        // EOF so the child's last output is echoed/ringed before `ak dev`
+        // exits (or before a restart's new pipes start). Bounded: a leaked
+        // grandchild holding the pipe cannot hang the run; the daemon keeps
+        // detaching immediately as before.
+        self.drain_pumps();
         self.unhealthy = false;
         self.health_fails = 0;
         // The dead process's confirmation is stale; the next spawn re-derives
@@ -929,12 +937,23 @@ impl ManagedProgram {
         let _ = child.kill();
         let _ = child.wait();
         self.job = None;
-        self.pumps = None;
+        self.drain_pumps();
         self.unhealthy = false;
         self.health_confirmed = false;
         self.cleanup_sandbox();
         self.state = ProgramState::Stopped;
         info!("program[{}] stopped", self.def.name);
+    }
+
+    /// Drop the pump set, giving foreground dev shapes a bounded chance to
+    /// flush the last output into the ring/terminal first (the same rule as
+    /// `finish_child`; the daemon keeps detaching immediately).
+    fn drain_pumps(&mut self) {
+        if let Some(mut pumps) = self.pumps.take()
+            && self.mode != SpawnMode::Daemon
+        {
+            pumps.drain_for(DEV_PUMP_DRAIN_TIMEOUT);
+        }
     }
 
     /// Drop the sandbox handle of the finished run. The `Drop` impl of
@@ -1916,8 +1935,10 @@ mod tests {
         }
     }
 
-    /// The spawn-mode predicates the stop path relies on (design D5): only the
-    /// direct foreground shape stops by pid and skips the process group.
+    /// The spawn-mode predicates the stop path relies on (design D5 / D2 of
+    /// `dev-webui-program-logs`): the daemon and the prefixed foreground
+    /// shape own a process group; the direct and captured foreground shapes
+    /// stay in `ak dev`'s group and stop by pid.
     #[test]
     fn spawn_mode_predicates_match_the_contract() {
         assert_eq!(SpawnMode::default(), SpawnMode::Daemon);
@@ -1925,13 +1946,15 @@ mod tests {
         assert!(!SpawnMode::Daemon.stops_by_pid());
         assert!(!SpawnMode::DevDirect.own_process_group());
         assert!(SpawnMode::DevDirect.stops_by_pid());
+        assert!(!SpawnMode::DevCaptured.own_process_group());
+        assert!(SpawnMode::DevCaptured.stops_by_pid());
         assert!(SpawnMode::DevPrefixed.own_process_group());
         assert!(!SpawnMode::DevPrefixed.stops_by_pid());
         // The builder selects the shape without changing anything else.
         let def = resolved("[program.t]\ncommand = 'sh'");
         let p =
-            ManagedProgram::new(def, tmp_dir("mode"), 100).with_spawn_mode(SpawnMode::DevDirect);
-        assert_eq!(p.spawn_mode(), SpawnMode::DevDirect);
+            ManagedProgram::new(def, tmp_dir("mode"), 100).with_spawn_mode(SpawnMode::DevCaptured);
+        assert_eq!(p.spawn_mode(), SpawnMode::DevCaptured);
     }
 
     /// `last_outcome`: none before an exit, the numeric code on a normal exit,

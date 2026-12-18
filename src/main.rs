@@ -321,7 +321,8 @@ enum Cmd {
         #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
         verbose: u8,
         /// Do not serve the embedded web console at all: no listener, no URL,
-        /// no browser (the historical `ak dev` behavior)
+        /// no browser; a single-program run keeps inheriting the terminal
+        /// stdio (TTY) instead of capturing it (the historical `ak dev` behavior)
         #[arg(long = "no-webui")]
         no_webui: bool,
         /// Serve the console and print its URL, but never open a browser
@@ -906,6 +907,12 @@ on a system-assigned 127.0.0.1 port with a fresh per-run token; the bootstrap UR
 (`http://127.0.0.1:<port>/?token=...`) is printed before the browser open attempt \
 (which only warns on failure). `--no-open` keeps the URL but never opens a browser; \
 `--no-webui` disables the console entirely (no listener, no URL, no browser).\n\n\
+Program output: with the console on (the default) stdout/stderr are captured through \
+a pipe and echoed live to this terminal (single program: raw bytes, no prefix; multiple \
+programs: `[<name>] ` per line), and live in bounded in-memory ring buffers for the \
+console (never written to disk). A single program's stdout/stderr is therefore NOT a \
+TTY (stdin still inherits the terminal). `--no-webui` keeps the single-program stdio \
+inheritance, so the child still detects a TTY.\n\n\
 `-v` / `-vv` enable internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
         config::DECLARATION_FILE
     )
@@ -2897,9 +2904,13 @@ fn dev_cmd(
     // `[app-default]` during resolution, never the daemon-only keys.
     let sup = Supervisor::new_for(Host::Dev, DaemonConfig::default(), &base_dir)
         .context("failed to create the dev supervisor")?;
+    // The console switch fixes the capture shape before the first spawn
+    // (dev-webui-program-logs D3): with the console on, a single program is
+    // piped into the pump and echoed raw; `--no-webui` keeps the inherited
+    // terminal stdio. A console start failure later never rolls this back.
     // Load the in-memory declaration and start everything eligible: no
     // app_dir scan, no pending, no file writes.
-    sup.bootstrap_resolved(run.app)?;
+    sup.bootstrap_resolved(run.app, !no_webui)?;
     // Health probes feed the same `record_health` + `Command::HealthRestart`
     // path as the daemon (no separate dev health loop).
     supervisor::spawn_health_checker(Arc::clone(&sup))?;
@@ -6502,6 +6513,19 @@ mod dev_cli_tests {
         assert!(help.contains("--no-webui"), "{help}");
         assert!(help.contains("--no-open"), "{help}");
         assert!(help.contains("token="), "{help}");
+        // Default capture and the --no-webui TTY escape are documented.
+        assert!(
+            help.contains("echoed live") && help.contains("NOT a TTY"),
+            "the help states the default capture/TTY behavior: {help}"
+        );
+        assert!(
+            help.contains("still detects a TTY"),
+            "the help states --no-webui keeps TTY: {help}"
+        );
+        assert!(
+            help.contains("in-memory ring buffers") && help.contains("never written to disk"),
+            "the help states logs are memory-only: {help}"
+        );
         let top = Cli::command().render_help().to_string();
         assert!(top.contains("ak dev"), "the example list names `ak dev`");
     }
