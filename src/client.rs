@@ -719,8 +719,15 @@ fn connection_error(headline: &str, details: &[(&str, String)]) -> anyhow::Error
     anyhow::anyhow!("{msg}")
 }
 
-/// A failed `connect()`: the two causes the spec separates — "no daemon
-/// there" and "not your endpoint" — get different words.
+/// What a refused `tcp://` connection means, in one line: an address with
+/// no daemon bound to it. Shared by the missing and the refused paths.
+const NOTHING_LISTENING_TCP: &str = "no daemon is listening on this address — check `[daemon] socket` and that `ak daemon` is running";
+
+/// A failed `connect()`: the causes the spec separates get different words —
+/// "not your endpoint" (permission), "nothing at this endpoint" (missing) and
+/// "the endpoint is there but nobody answers" (stale). Every branch keeps its
+/// marker, so `exit_code_of` (3) and `is_unreachable` (only the two
+/// no-daemon branches) read exactly as before.
 fn connect_error(ep: &transport::Endpoint, e: std::io::Error) -> anyhow::Error {
     use std::io::ErrorKind;
     match e.kind() {
@@ -740,21 +747,21 @@ fn connect_error(ep: &transport::Endpoint, e: std::io::Error) -> anyhow::Error {
                     ("current user", me),
                     (
                         "hint",
-                        "run as the daemon's account, or elevate".to_string(),
+                        "run as the daemon's account, or elevate with sudo — e.g. `sudo ak webui`, which still opens the browser on your own desktop".to_string(),
                     ),
                 ],
             )
         }
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => {
-            connection_error(
-                UNREACHABLE,
-                &[
-                    ("endpoint", ep.display().to_string()),
-                    ("cause", e.to_string()),
-                    ("hint", "is `ak daemon` running?".to_string()),
-                ],
-            )
-        }
+        ErrorKind::NotFound => missing_endpoint_error(ep, &e, &transport::foreign_endpoints()),
+        ErrorKind::ConnectionRefused => refused_endpoint_error(ep, &e),
+        ErrorKind::ConnectionReset => connection_error(
+            UNREACHABLE,
+            &[
+                ("endpoint", ep.display().to_string()),
+                ("cause", e.to_string()),
+                ("hint", "is `ak daemon` running?".to_string()),
+            ],
+        ),
         _ => connection_error(
             UNREACHABLE,
             &[
@@ -763,6 +770,91 @@ fn connect_error(ep: &transport::Endpoint, e: std::io::Error) -> anyhow::Error {
             ],
         ),
     }
+}
+
+/// "Nothing is at this endpoint". Says whether it is the uid-derived default,
+/// and — when another account's endpoint directory is visible — names it, so
+/// the operator learns why the default is empty instead of reading "the
+/// daemon is not running". Facts only: a directory owned by another uid says
+/// nothing about whether a daemon is listening there.
+fn missing_endpoint_error(
+    ep: &transport::Endpoint,
+    e: &std::io::Error,
+    foreign: &[transport::ForeignEndpoint],
+) -> anyhow::Error {
+    if ep.is_tcp() {
+        return connection_error(
+            UNREACHABLE,
+            &[
+                ("endpoint", ep.display().to_string()),
+                ("cause", e.to_string()),
+                ("hint", NOTHING_LISTENING_TCP.to_string()),
+            ],
+        );
+    }
+    let mut rows: Vec<(&str, String)> =
+        vec![("endpoint", endpoint_row(ep)), ("cause", e.to_string())];
+    if foreign.is_empty() {
+        rows.push(("hint", "is `ak daemon` running?".to_string()));
+    } else {
+        rows.push(("other endpoints", foreign_row(foreign)));
+        rows.push((
+            "hint",
+            "this account has no daemon at its own endpoint; the directories above belong to other accounts and cannot be reached from here — run the command as that account or with sudo (e.g. `sudo ak webui`), start your own daemon (`ak daemon start`), or point `[daemon] socket` at an endpoint you can reach".to_string(),
+        ));
+    }
+    connection_error(UNREACHABLE, &rows)
+}
+
+/// The endpoint row: the default endpoint carries the account it belongs to,
+/// so a missing one reads as "the path this account gets", not as a mystery.
+fn endpoint_row(ep: &transport::Endpoint) -> String {
+    let shown = ep.display();
+    if !ep.is_default() {
+        return shown;
+    }
+    match transport::current_uid() {
+        Some(uid) => format!("{shown} (the default endpoint for uid {uid})"),
+        None => format!("{shown} (the default endpoint for this account)"),
+    }
+}
+
+/// One row naming the other accounts' endpoint directories. No run-state
+/// words: what is observable here is the directory, its owner and whether the
+/// endpoint file can be stat'ed — never whether a daemon listens there.
+fn foreign_row(foreign: &[transport::ForeignEndpoint]) -> String {
+    foreign
+        .iter()
+        .map(|f| {
+            let seen = match f.endpoint {
+                transport::EndpointFile::Present => "endpoint file present",
+                transport::EndpointFile::Absent => "no endpoint file",
+                transport::EndpointFile::Unreadable => "directory not readable from here",
+                transport::EndpointFile::Unknown => "endpoint file not visible from here",
+            };
+            format!("uid {}: {} ({seen})", f.uid, f.dir)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// "The endpoint is there but nobody answers": on IPC that is a stale
+/// endpoint file left behind by a daemon that exited; on TCP it is simply an
+/// address with no daemon bound.
+fn refused_endpoint_error(ep: &transport::Endpoint, e: &std::io::Error) -> anyhow::Error {
+    let hint = if ep.is_tcp() {
+        NOTHING_LISTENING_TCP
+    } else {
+        "the endpoint file exists but nothing is listening — a stale endpoint left behind by a daemon that exited; starting the daemon again clears it and binds afresh"
+    };
+    connection_error(
+        UNREACHABLE,
+        &[
+            ("endpoint", ep.display().to_string()),
+            ("cause", e.to_string()),
+            ("hint", hint.to_string()),
+        ],
+    )
 }
 
 /// A failed write/read on an established connection: the peer went away.
@@ -1069,6 +1161,114 @@ mod tests {
             !is_unreachable(&denied),
             "a permission refusal is not an offline daemon: {text}"
         );
+    }
+
+    /// 2.1 / 2.3: a missing endpoint says it is the uid-derived default and
+    /// names another account's endpoint directory — and the row about that
+    /// directory claims nothing about a daemon listening there.
+    #[test]
+    fn missing_endpoint_explains_the_default_and_other_accounts() {
+        let ep = transport::Endpoint::default_endpoint();
+        let err = missing_endpoint_error(
+            &ep,
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+            &[transport::ForeignEndpoint {
+                uid: 0,
+                dir: "/run/appkeeper/0".to_string(),
+                endpoint: transport::EndpointFile::Unreadable,
+            }],
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains(UNREACHABLE), "{text}");
+        assert!(text.contains("the default endpoint for uid"), "{text}");
+        assert!(text.contains("other endpoints"), "{text}");
+        assert!(text.contains("uid 0: /run/appkeeper/0"), "{text}");
+        assert!(text.contains("directory not readable from here"), "{text}");
+        assert!(text.contains("sudo ak webui"), "{text}");
+        assert!(text.contains("ak daemon start"), "{text}");
+        assert!(text.contains("[daemon] socket"), "{text}");
+        assert_eq!(exit_code_of(&err), 3);
+        assert!(is_unreachable(&err), "no daemon at this endpoint: {text}");
+        let row = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("other endpoints:"))
+            .expect("the other-endpoints row");
+        assert!(
+            !row.contains("running") && !row.contains("listening"),
+            "the row states facts only: {row}"
+        );
+        assert!(!text.contains("is running there"), "{text}");
+    }
+
+    /// 2.1: with no other account's endpoint directory in sight the message
+    /// stays the plain one — nothing is invented.
+    #[test]
+    fn missing_endpoint_without_other_accounts_keeps_the_plain_hint() {
+        let dir = tmp_dir("missing-plain");
+        let sock = dir.join("ak.sock");
+        let ep = transport::Endpoint::parse(&sock.display().to_string()).unwrap();
+        let err = missing_endpoint_error(
+            &ep,
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+            &[],
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("is `ak daemon` running?"), "{text}");
+        assert!(!text.contains("other endpoints"), "{text}");
+        assert!(!text.contains("the default endpoint for uid"), "{text}");
+        assert_eq!(exit_code_of(&err), 3);
+        assert!(is_unreachable(&err));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.1: an endpoint file nobody listens on is a stale endpoint, not a
+    /// missing one — and it says so.
+    #[cfg(unix)]
+    #[test]
+    fn stale_endpoint_says_nothing_is_listening() {
+        let dir = tmp_dir("stale-endpoint");
+        let sock = dir.join("ak.sock");
+        let (_, listener) = bound(&sock);
+        drop(listener); // the endpoint file stays; nothing answers any more
+        let c = Client::from_config(&config_with_socket(&sock));
+        let err = c.status().expect_err("nothing is listening");
+        let text = format!("{err:#}");
+        assert!(text.contains(UNREACHABLE), "{text}");
+        assert!(text.contains("stale endpoint"), "{text}");
+        assert_eq!(exit_code_of(&err), 3);
+        assert!(is_unreachable(&err));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.1: a refused tcp:// endpoint names the address and the config key.
+    #[test]
+    fn tcp_refused_names_the_address_and_the_config_key() {
+        let port = free_tcp_port(); // bound briefly, then dropped: closed
+        let c = Client::from_config(&config_with_tcp(port, Some("t")));
+        let err = c.status().expect_err("nothing is listening");
+        let text = format!("{err:#}");
+        assert!(text.contains(UNREACHABLE), "{text}");
+        assert!(
+            text.contains("no daemon is listening on this address"),
+            "{text}"
+        );
+        assert!(text.contains("[daemon] socket"), "{text}");
+        assert_eq!(exit_code_of(&err), 3);
+    }
+
+    /// 2.2: the permission refusal gains a working escalation example and
+    /// keeps its own class — exit 3, but never "offline".
+    #[test]
+    fn permission_denied_names_a_working_escalation() {
+        let denied = connect_error(
+            &transport::Endpoint::default_endpoint(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        let text = format!("{denied:#}");
+        assert!(text.contains(DENIED), "{text}");
+        assert!(text.contains("sudo ak webui"), "{text}");
+        assert_eq!(exit_code_of(&denied), 3);
+        assert!(!is_unreachable(&denied), "{text}");
     }
 
     /// Task 3.2: chunked frames are reassembled into whole lines (a line

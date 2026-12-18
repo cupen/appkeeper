@@ -1016,6 +1016,119 @@ fn offline_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         &format!("`system webui` must stay an unknown subcommand: {combined:?}"),
     )?;
 
+    step(
+        "G0c2b. a missing default endpoint names another account's endpoint directory (explain-unreachable-daemon)",
+    );
+    // control-plane spec（连不上守护时的原因诊断）: the diagnostic reads the
+    // real `/run/appkeeper` root, so exercising it needs a directory owned by
+    // another account there — root only. Every other environment skips
+    // explicitly; the classification itself is covered by the transport unit
+    // tests.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        use std::os::unix::net::UnixListener;
+
+        /// What this host allows: a probe endpoint owned by another account,
+        /// or the reason one cannot be built.
+        enum Prepared {
+            Skipped(String),
+            Ready(UnixListener),
+        }
+
+        let root = Path::new("/run/appkeeper");
+        // A socket-less config: the client then uses the uid-derived default
+        // endpoint — the shape the diagnostic explains.
+        let cfg = ws.root.join("daemon-no-socket.toml");
+        std::fs::write(&cfg, "[daemon]\n")?;
+        let me = std::fs::metadata(&cfg)?.uid();
+        let default_endpoint = root.join(me.to_string()).join("ak.sock");
+        let other: u32 = 424_242;
+        let foreign_dir = root.join(other.to_string());
+        let foreign_endpoint = foreign_dir.join("ak.sock");
+
+        let prepared = if !root.is_dir() {
+            Prepared::Skipped(format!("{} does not exist on this host", root.display()))
+        } else if default_endpoint.exists() {
+            Prepared::Skipped(format!(
+                "{} already exists — a live daemon owns the default endpoint",
+                default_endpoint.display()
+            ))
+        } else if foreign_dir.exists() {
+            Prepared::Skipped(format!("{} already exists", foreign_dir.display()))
+        } else if let Err(e) = std::fs::create_dir(&foreign_dir) {
+            Prepared::Skipped(format!(
+                "cannot create {} ({e}) — this step needs root",
+                foreign_dir.display()
+            ))
+        } else if let Err(e) = chown(&foreign_dir, Some(other), Some(other)) {
+            let _ = std::fs::remove_dir(&foreign_dir);
+            Prepared::Skipped(format!(
+                "cannot give {} to uid {other} ({e}) — this step needs root",
+                foreign_dir.display()
+            ))
+        } else {
+            let _ = std::fs::set_permissions(&foreign_dir, std::fs::Permissions::from_mode(0o700));
+            match UnixListener::bind(&foreign_endpoint) {
+                Ok(listener) => Prepared::Ready(listener),
+                Err(e) => {
+                    let _ = std::fs::remove_dir(&foreign_dir);
+                    Prepared::Skipped(format!(
+                        "cannot bind a probe endpoint at {} ({e})",
+                        foreign_endpoint.display()
+                    ))
+                }
+            }
+        };
+
+        match prepared {
+            Prepared::Skipped(reason) => println!("    skip: {reason}"),
+            Prepared::Ready(listener) => {
+                let (ok, code, combined) = cli_try_cfg(bin, &cfg, &["webui"])?;
+                // Clean up before asserting: a failed expectation must not
+                // leave a foreign directory behind under /run/appkeeper.
+                let connected = {
+                    listener.set_nonblocking(true).ok();
+                    matches!(listener.accept(), Ok(_))
+                };
+                drop(listener);
+                let _ = std::fs::remove_file(&foreign_endpoint);
+                let _ = std::fs::remove_dir(&foreign_dir);
+
+                expect(
+                    !ok && code == 3,
+                    &format!("a missing default endpoint still exits 3, got {code}: {combined:?}"),
+                )?;
+                expect(
+                    combined.contains("other endpoints")
+                        && combined.contains(&format!("uid {other}"))
+                        && combined.contains(&foreign_dir.display().to_string()),
+                    &format!(
+                        "the error names the other account's endpoint directory: {combined:?}"
+                    ),
+                )?;
+                expect(
+                    !combined.contains("http://"),
+                    &format!(
+                        "no console URL is printed while the daemon is unreachable: {combined:?}"
+                    ),
+                )?;
+                expect(
+                    !default_endpoint.exists(),
+                    "no daemon was pulled up: the default endpoint is still absent",
+                )?;
+                expect(
+                    !connected,
+                    "the diagnostic never connected to the other account's endpoint",
+                )?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        println!("    skip: non-unix — there is no uid-layered endpoint root to probe");
+    }
+
     step("G0c3. `shell -e ps` with no daemon exits 3 (shell 纳入退出码约定)");
     let (ok, code, combined) = cli_try(bin, ws, &["shell", "-e", "ps"])?;
     expect(

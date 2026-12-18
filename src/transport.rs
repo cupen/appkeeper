@@ -216,6 +216,15 @@ impl Endpoint {
         matches!(self.inner, Inner::Tcp(_))
     }
 
+    /// Is this the platform default endpoint for the current account
+    /// (`<root>/<uid>/ak.sock` on unix, `\\.\pipe\ak-<user>.sock` on
+    /// Windows)? Read-only introspection like [`Endpoint::is_tcp`]: the client
+    /// uses it to say that a missing endpoint is the *default* one — the path
+    /// every account gets without configuring `[daemon] socket`.
+    pub fn is_default(&self) -> bool {
+        *self == Endpoint::default_endpoint()
+    }
+
     /// Open a connection. Errors keep their `io::ErrorKind` so callers can
     /// tell "not there" from "not allowed" — the two get different operator
     /// messages (spec: 控制面连接失败的错误区分).
@@ -383,6 +392,47 @@ pub fn current_user() -> String {
 /// The current uid, where the platform has one (always `Some` on unix).
 pub fn current_uid() -> Option<u32> {
     platform::current_uid()
+}
+
+/// Another account's control-endpoint directory, as far as this process can
+/// observe it without touching the endpoint itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignEndpoint {
+    /// Owner uid of the directory, from its metadata — what the OS says, not
+    /// what the directory is named.
+    pub uid: u32,
+    /// The directory path (`<root>/<uid>` in the default layout).
+    pub dir: String,
+    /// What `stat` could tell about the endpoint file inside. None of these
+    /// says whether a daemon is listening there.
+    pub endpoint: EndpointFile,
+}
+
+/// What this process could learn about the endpoint file inside another
+/// account's directory — never more than `stat` can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointFile {
+    /// The endpoint file could be stat'ed: it exists.
+    Present,
+    /// The directory is readable from here and holds no endpoint file.
+    Absent,
+    /// The directory could not be read from here — the normal case for a
+    /// `0700` per-uid directory.
+    Unreadable,
+    /// `stat` failed for some other reason; nothing is claimed.
+    Unknown,
+}
+
+/// Endpoint directories under [`DEFAULT_ROOT`] that belong to another
+/// account. Strictly read-only — `read_dir` and `metadata` only: it never
+/// connects to an endpoint and never reads anyone's config or logs, so it can
+/// neither leak a program's state nor disturb another daemon.
+///
+/// Empty on platforms without uid-layered endpoint directories (Windows
+/// named pipes) and whenever the root is missing or unreadable — the caller
+/// then has nothing to add to its message.
+pub fn foreign_endpoints() -> Vec<ForeignEndpoint> {
+    platform::foreign_endpoints()
 }
 
 /// The DACL the Windows daemon installs on its control pipe, as SDDL
@@ -621,6 +671,54 @@ mod platform {
     pub fn current_uid() -> Option<u32> {
         Some(unsafe { libc::geteuid() })
     }
+
+    pub fn foreign_endpoints() -> Vec<ForeignEndpoint> {
+        foreign_endpoints_in(Path::new(DEFAULT_ROOT), current_uid())
+    }
+
+    /// `me` is a parameter so the classification is testable without another
+    /// account's directory: a test passes a uid that owns nothing under
+    /// `root`. Only uid-named directories (the default layout) whose owner is
+    /// not `me` are reported; anything else under the root is not an
+    /// endpoint directory and is ignored.
+    pub fn foreign_endpoints_in(root: &Path, me: Option<u32>) -> Vec<ForeignEndpoint> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.parse::<u32>().is_err() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let uid = meta.uid();
+            if Some(uid) == me {
+                continue;
+            }
+            let endpoint = match std::fs::symlink_metadata(path.join(DEFAULT_NAME)) {
+                Ok(_) => EndpointFile::Present,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => EndpointFile::Absent,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => EndpointFile::Unreadable,
+                Err(_) => EndpointFile::Unknown,
+            };
+            found.push(ForeignEndpoint {
+                uid,
+                dir: path.display().to_string(),
+                endpoint,
+            });
+        }
+        found.sort_by(|a, b| a.uid.cmp(&b.uid).then_with(|| a.dir.cmp(&b.dir)));
+        found
+    }
 }
 
 #[cfg(windows)]
@@ -826,6 +924,13 @@ mod platform {
 
     pub fn current_uid() -> Option<u32> {
         None
+    }
+
+    /// Named pipes have no uid-layered directory to enumerate, and a pipe's
+    /// DACL is the identity — there is nothing to list read-only, so the
+    /// caller gets no foreign endpoints to explain.
+    pub fn foreign_endpoints() -> Vec<ForeignEndpoint> {
+        Vec::new()
     }
 
     /// Wait for one overlapped operation, bounded by `timeout`.
@@ -1120,6 +1225,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// 1.2: only uid-named directories owned by an account other than `me`
+    /// are reported, and nothing is opened — the endpoint file is stat'ed at
+    /// most. `me` is a parameter, so both sides of the classification are
+    /// exercised without needing a second account on the machine.
+    #[cfg(unix)]
+    #[test]
+    fn foreign_endpoints_reports_other_accounts_only() {
+        let root = tmp_dir("foreign-accounts");
+        let me = current_uid().expect("unix has a uid");
+        std::fs::create_dir_all(root.join(me.to_string())).unwrap();
+        let other = root.join("4242");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(DEFAULT_NAME), b"").unwrap();
+        // Not part of the uid-layered layout, and not a directory.
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("777"), b"").unwrap();
+
+        // From this account every directory here is ours — nothing is foreign.
+        assert!(platform::foreign_endpoints_in(&root, Some(me)).is_empty());
+
+        // From an account that owns nothing under the root, the two uid-named
+        // directories are foreign; the plain file and the non-uid directory
+        // are not part of the layout and stay out.
+        let found = platform::foreign_endpoints_in(&root, Some(4242));
+        assert_eq!(found.len(), 2, "{found:?}");
+        let with_endpoint = found
+            .iter()
+            .find(|f| f.dir.ends_with("4242"))
+            .expect("the 4242 directory");
+        assert_eq!(with_endpoint.uid, me, "the owner is what the OS says");
+        assert_eq!(
+            with_endpoint.endpoint,
+            EndpointFile::Present,
+            "the endpoint file is stat'ed"
+        );
+        let without = found
+            .iter()
+            .find(|f| f.dir.ends_with(&me.to_string()))
+            .expect("the other uid directory");
+        assert_eq!(
+            without.endpoint,
+            EndpointFile::Absent,
+            "readable, but no endpoint file inside"
+        );
+        let mut sorted = found.clone();
+        sorted.sort_by(|a, b| a.uid.cmp(&b.uid).then_with(|| a.dir.cmp(&b.dir)));
+        assert_eq!(found, sorted, "sorted by owner uid, then path");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 1.2: no root, nothing to explain.
+    #[cfg(unix)]
+    #[test]
+    fn foreign_endpoints_is_empty_without_a_root() {
+        let root = tmp_dir("foreign-missing").join("absent");
+        assert!(platform::foreign_endpoints_in(&root, current_uid()).is_empty());
+    }
+
+    /// 1.2: an unreadable root is not an error — the caller simply has no
+    /// foreign endpoints to name.
+    #[cfg(unix)]
+    #[test]
+    fn foreign_endpoints_is_empty_when_the_root_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        if current_uid() == Some(0) {
+            return; // root reads everything; the refusal cannot be provoked
+        }
+        let root = tmp_dir("foreign-unreadable");
+        std::fs::create_dir_all(root.join("4242")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = platform::foreign_endpoints_in(&root, current_uid());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Task 1.5: the default endpoint carries the current uid so two users
