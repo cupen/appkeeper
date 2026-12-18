@@ -698,16 +698,19 @@ impl ManagedProgram {
     pub fn tick(&mut self, now: Instant) {
         match self.state {
             ProgramState::Starting => {
-                // `ak dev` supervises arbitrary commands, including one-shot
-                // ones, and `startsecs = 0.0` means "spawned is started". A
-                // child can exit before the first tick; promoting first keeps
-                // that a normal exit instead of a start failure. The daemon
-                // keeps its historical exit-first ordering.
+                // `startsecs = 0.0` means "spawned is started": promote before
+                // observing an exit so a one-shot that is already gone is a
+                // normal exit, not a start failure. This holds for every host —
+                // a daemon-supervised one-shot has the same meaning. Positive
+                // `startsecs` keeps the daemon's historical exit-first ordering
+                // (dying inside the window is a failed start), while `ak dev`
+                // promotes as soon as the window elapses.
                 let stable = self
                     .start_time
                     .map(|t| t.elapsed() >= Duration::from_secs_f64(self.def.startsecs))
                     .unwrap_or(false);
-                if stable && self.mode != SpawnMode::Daemon {
+                let promote_first = self.mode != SpawnMode::Daemon || self.def.startsecs <= 0.0;
+                if stable && promote_first {
                     self.state = ProgramState::Running;
                     self.start_failures = 0;
                     self.unhealthy = false;
@@ -1566,6 +1569,28 @@ mod tests {
         assert_eq!(p.last_exit_code(), None);
         assert_eq!(p.last_exit_signal(), None);
         assert_eq!(p.last_exit_duration_secs(), None);
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// process-management: `startsecs = 0.0` means "spawned is started" for the
+    /// daemon host too. A one-shot that already exited before the first tick is
+    /// a normal exit — the historical exit-first ordering turned it into a
+    /// failed start (and into FATAL after the retry budget).
+    #[test]
+    fn zero_startsecs_promotes_before_observing_an_exit() {
+        let config = if cfg!(windows) {
+            "[program.t]\ncommand = \"cmd\"\nargs = [\"/c\", \"exit\", \"0\"]\nstartsecs = 0.0\nrestart = \"no\"\nstartretries = 0\n"
+        } else {
+            "[program.t]\ncommand = \"sh\"\nargs = [\"-c\", \"exit 0\"]\nstartsecs = 0.0\nrestart = \"no\"\nstartretries = 0\n"
+        };
+        let mut p = make(config, "zero-startsecs");
+        p.spawn();
+        // Let the child exit before the first tick: that ordering is exactly
+        // what the daemon host used to misclassify.
+        thread::sleep(Duration::from_millis(50));
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert_eq!(p.start_failures, 0, "{:?}", p.last_exit());
         let _ = std::fs::remove_dir_all(p.log_dir.clone());
     }
 
