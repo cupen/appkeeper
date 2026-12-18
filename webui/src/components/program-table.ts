@@ -2,39 +2,49 @@
  * Shared program table (webui-ui: 全局程序总览 / App 概况 / 列表行快捷操作).
  *
  * Presentational and dependency-light: the caller supplies the rows (already
- * scoped/sorted), the optional `groups` view for the dashboard's single
- * grouped table, and which programs carry a pending change; the component
- * owns the column grid, number alignment, fatal styling, the log-rate window
- * switch in its title bar and the row-tail trigger that opens the shared
- * `ak-action-menu` (row right-click opens the same menu — webui-ui: 列表行
- * 快捷操作).
+ * scoped/sorted), the retained metrics window for the inline trends, and
+ * which programs carry a pending change; the component owns the column grid,
+ * number alignment, fatal styling, the inline CPU / memory trends and the
+ * row-tail trigger that opens the shared `ak-action-menu` (row right-click
+ * opens the same menu — webui-ui: 列表行快捷操作).
  *
- * One component for both places is the point (design D6/D1): column widths,
- * placeholders and status rendering cannot drift between the dashboard and
- * an app's overview. The column grid is shared (`program-columns.ts`), so
- * both routes resolve the same boundaries.
+ * Two modes share one body (design D7):
+ * - `card`: body only — no panel chrome, no title bar, no rate switch. An
+ *   `ak-app-card` supplies the head and the page (总览 / App 概况) owns the
+ *   rate window, so every card keeps the same column grid and only one
+ *   surface carries the switch.
+ * - plain: the historical panel + title bar (heading, caption and the
+ *   `ak-rate-window` switch), for a standalone table.
+ *
+ * One component for every surface is the point (design D6/D7): column widths,
+ * placeholders, status rendering and the inline trends cannot drift between
+ * the overview and an app's cards. The column grid is shared
+ * (`program-columns.ts`), so both routes resolve the same boundaries.
  *
  * Hooks kept deliberately stable for e2e: rows carry `data-app`,
- * `data-program`, `data-status` and `data-fatal`; group title rows carry
- * `.group-row` + `data-group`; the pending marker keeps the `.changed-mark`
- * class; the menu trigger keeps `.op-trigger` + `data-program`.
+ * `data-program`, `data-status` and `data-fatal`; the pending marker keeps
+ * the `.changed-mark` class; the menu trigger keeps `.op-trigger` +
+ * `data-program`.
  */
 
 import { LitElement, css, html, nothing } from 'lit'
 import { customElement, property, query, state } from 'lit/decorators.js'
-import { isStandalone, type ProgramInfo } from '../lib/types.js'
+import {
+  isStandalone,
+  type MetricsHistoryDoc,
+  type ProgramInfo,
+  type ProgramSeries,
+} from '../lib/types.js'
 import {
   formatBytes,
   formatPercent,
   formatRate,
   formatUptime,
-  formatWindow,
   stateLabel,
 } from '../lib/format.js'
 import {
   RATE_WINDOW_CHOICES_S,
   loadRateWindowS,
-  saveRateWindowS,
   type RateWindowS,
 } from '../lib/prefs.js'
 import { consoleStore, type ConsoleStore } from '../lib/store.js'
@@ -49,28 +59,12 @@ import './status-badge.js'
 import { PROGRAM_COLUMNS } from './program-columns.js'
 import { scrollbarStyles } from '../styles/shared.js'
 import { icon } from './icons.js'
-import type { AkSelect, ControlOption } from './controls.js'
-import './controls.js'
-
-/** Log-rate window options, in the order the table title bar renders them. */
-const RATE_OPTIONS: ControlOption[] = RATE_WINDOW_CHOICES_S.map((s) => ({
-  value: String(s),
-  label: formatWindow(s),
-}))
+import './sparkline.js'
+import './rate-window.js'
 
 export interface ProgramSelectDetail {
   app: string
   program: string
-}
-
-/**
- * One dashboard group: the app's name (empty for the standalone section),
- * its declared description (hover only) and its rows in display order.
- */
-export interface ProgramGroup {
-  app: string
-  desc?: string | null
-  programs: ProgramInfo[]
 }
 
 @customElement('ak-program-table')
@@ -78,10 +72,17 @@ export class AkProgramTable extends LitElement {
   /** Rows to render, in the order the caller wants them shown. */
   @property({ type: Array }) programs: ProgramInfo[] = []
   /**
-   * Grouped mode: one table, one `<tbody>` per group, a title row first
-   * (webui-ui: 全局程序总览). When present, `programs` is ignored.
+   * Card mode (design D7): body only. The `ak-app-card` around it owns the
+   * head and the surface owns the rate switch, so no title bar is rendered
+   * here — the body still reads the same column grid.
    */
-  @property({ type: Array }) groups: ProgramGroup[] = []
+  @property({ type: Boolean, reflect: true }) card = false
+  /**
+   * The retained metrics window (store.metrics). Feeds the inline CPU /
+   * memory trends; `null` before the first history frame, so rows show their
+   * value placeholder and no fabricated curve (webui-ui: 无历史显示占位).
+   */
+  @property({ attribute: false }) metrics: MetricsHistoryDoc | null = null
   /** Programs carrying a pending (not-yet-applied) config change. */
   @property({ type: Array }) pending: string[] = []
   /** Row-tail quick actions; views may turn them off for a read-only table. */
@@ -98,7 +99,7 @@ export class AkProgramTable extends LitElement {
   /** Injectable for tests; defaults to the shared singleton. */
   @property({ attribute: false }) store: ConsoleStore = consoleStore
 
-  /** Rate window lives in this table's title bar (design D5). */
+  /** Rate window: the shared choice every rate column reads (prefs). */
   @state() private rateWindow: RateWindowS = loadRateWindowS()
 
   /** The shared floating action menu rendered at the end of the template. */
@@ -170,24 +171,6 @@ export class AkProgramTable extends LitElement {
       gap: var(--ak-space-3);
       margin-left: auto;
       flex-wrap: wrap;
-    }
-    .rate {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--ak-space-2);
-      font-size: var(--ak-fs-sm);
-      color: var(--ak-text-dim);
-      white-space: nowrap;
-    }
-    .rate select {
-      height: var(--ak-control-h);
-      padding: 0 var(--ak-space-2);
-      box-sizing: border-box;
-      background: var(--ak-surface-2);
-      color: var(--ak-text);
-      border: 1px solid var(--ak-border);
-      border-radius: var(--ak-radius-sm);
-      font: inherit;
     }
     .table-feedback {
       display: flex;
@@ -271,6 +254,28 @@ export class AkProgramTable extends LitElement {
       text-align: right;
       font-variant-numeric: tabular-nums;
     }
+    /* Inline metric cell (design D8): the current value above a slim 5-minute
+       trend. The trend box is a fixed 56px wide, so its height (the 96×20
+       aspect ratio ≈ 11.7px) is the same in every column: value line + trend
+       stay inside the 28px band instead of growing the row with the column
+       width (webui-visual-system: 正文行高取固定档位). */
+    td.metric .metric-value {
+      display: block;
+      line-height: 1.05;
+    }
+    td.metric ak-sparkline.row-spark {
+      display: block;
+      width: 56px;
+      max-width: 100%;
+      margin-top: 1px;
+    }
+    /* Card mode: the card owns the surface and the head, and its body is
+       full-bleed — every card therefore starts and ends its row grid at the
+       same edge (webui-visual-system: 卡片与内容列对齐). The last row needs no
+       divider because the card's own border closes the body. */
+    :host([card]) tbody tr:last-child td {
+      border-bottom: none;
+    }
     .name-cell {
       display: inline-flex;
       align-items: center;
@@ -288,32 +293,6 @@ export class AkProgramTable extends LitElement {
     }
     .name-cell a:hover {
       color: var(--ak-accent-hover);
-    }
-    /* Group title row: the app identity lives here, so no row carries a
-       redundant app column (webui-ui: 不渲染冗余应用列). A title row is not
-       a row target — no pointer cursor, no hover fill. */
-    tbody tr.group-row {
-      cursor: default;
-    }
-    tbody tr.group-row:hover {
-      background: transparent;
-    }
-    .group-row th {
-      padding: var(--ak-space-3) var(--ak-space-3);
-      font-size: var(--ak-fs-md);
-      font-weight: 600;
-      color: var(--ak-text-bright);
-      background: var(--ak-surface-2);
-      border-bottom: 1px solid var(--ak-border);
-    }
-    .group-title {
-      margin-right: var(--ak-space-2);
-    }
-    .group-count {
-      color: var(--ak-text-dim);
-      font-size: var(--ak-fs-sm);
-      font-weight: 500;
-      font-variant-numeric: tabular-nums;
     }
     /* Status column: a hard cap, so a long reason wraps inside the column
        instead of pushing every other boundary (design D2 /
@@ -522,14 +501,6 @@ export class AkProgramTable extends LitElement {
     this.feedback = { ok, text }
   }
 
-  private onRateChange(e: Event): void {
-    const value = Number((e.target as AkSelect).value) as RateWindowS
-    if (!RATE_WINDOW_CHOICES_S.includes(value)) return
-    this.rateWindow = value
-    saveRateWindowS(value)
-    window.dispatchEvent(new CustomEvent<RateWindowS>('ak-rate-window', { detail: value }))
-  }
-
   connectedCallback(): void {
     super.connectedCallback()
     window.addEventListener('ak-rate-window', this.onExternalRate)
@@ -560,15 +531,31 @@ export class AkProgramTable extends LitElement {
     </span>`
   }
 
-  /** Total rows, so the caption is right in both modes. */
-  private get rowCount(): number {
-    if (this.groups.length > 0) {
-      return this.groups.reduce((n, g) => n + g.programs.length, 0)
-    }
-    return this.programs.length
+  /** One program's retained series, or `null` when no history covers it. */
+  private seriesOf(name: string): ProgramSeries | null {
+    return this.metrics?.programs.find((s) => s.name === name) ?? null
+  }
+
+  /**
+   * Inline 5-minute trend for a metric cell. No history means no curve at all:
+   * the cell keeps its own value placeholder and never gains a fabricated zero
+   * line (webui-ui: 无历史显示占位).
+   */
+  private renderSpark(
+    values: readonly (number | null)[] | undefined,
+    ts: readonly number[] | undefined,
+  ) {
+    const hasPoint = (values ?? []).some((v) => typeof v === 'number' && Number.isFinite(v))
+    if (!hasPoint) return nothing
+    return html`<ak-sparkline
+      class="row-spark"
+      .values=${[...(values ?? [])]}
+      .ts=${[...(ts ?? [])]}
+    ></ak-sparkline>`
   }
 
   private renderRow(p: ProgramInfo, pending: Set<string>) {
+    const series = this.seriesOf(p.name)
     return html`<tr
       data-app=${p.app}
       data-program=${p.name}
@@ -606,8 +593,14 @@ export class AkProgramTable extends LitElement {
       </td>
       <td class="num">${p.total_exits}</td>
       <td class="num">${this.uptimeOf(p)}</td>
-      <td class="num">${formatPercent(p.cpu_percent)}</td>
-      <td class="num">${formatBytes(p.mem_bytes)}</td>
+      <td class="num metric">
+        <span class="metric-value">${formatPercent(p.cpu_percent)}</span>
+        ${this.renderSpark(series?.cpu, series?.ts)}
+      </td>
+      <td class="num metric">
+        <span class="metric-value">${formatBytes(p.mem_bytes)}</span>
+        ${this.renderSpark(series?.mem, series?.ts)}
+      </td>
       <td class="num">${formatRate(this.rateOf(p, 'out'))}</td>
       <td class="num">${formatRate(this.rateOf(p, 'err'))}</td>
       <td class="ops">${this.renderActions(p)}</td>
@@ -620,32 +613,70 @@ export class AkProgramTable extends LitElement {
     </tr>`
   }
 
+  /** The table body: the caller's rows in the order they handed them over. */
+  private renderBody(pending: Set<string>) {
+    return html`<tbody>
+      ${this.programs.length === 0
+        ? this.renderEmpty()
+        : this.programs.map((p) => this.renderRow(p, pending))}
+    </tbody>`
+  }
+
   /**
-   * Grouped body: one `<tbody>` per app with a title row first; the standalone
-   * section is the group whose `app` is empty (title 「散装程序」, never a
-   * forged app name).
+   * The one table body both modes share — including the shared `<colgroup>`,
+   * which is what keeps every card's column boundaries identical
+   * (webui-visual-system: 卡片与内容列对齐).
    */
-  private renderGroups(pending: Set<string>) {
-    if (this.groups.length === 0) return html`<tbody>${this.renderEmpty()}</tbody>`
-    return this.groups.map((g) => {
-      const title = g.app || '散装程序'
-      return html`<tbody data-group=${g.app || 'standalone'}>
-        <tr
-          class="group-row"
-          title=${g.desc ? `${title} — ${g.desc}` : title}
-        >
-          <th colspan=${PROGRAM_COLUMNS.length}>
-            <span class="group-title">${title}</span>
-            <span class="group-count">${g.programs.length} 个程序</span>
-          </th>
-        </tr>
-        ${g.programs.map((p) => this.renderRow(p, pending))}
-      </tbody>`
-    })
+  private renderTable(pending: Set<string>) {
+    return html`<div class="table-scroll">
+      <table>
+        <colgroup>
+          ${PROGRAM_COLUMNS.map((c) =>
+            c.width
+              ? html`<col data-col=${c.key} style=${`width: ${c.width}`} />`
+              : html`<col data-col=${c.key} />`,
+          )}
+        </colgroup>
+        <thead>
+          <tr>
+            ${PROGRAM_COLUMNS.map(
+              (c) =>
+                html`<th
+                  class=${c.ops ? 'ops' : c.num ? 'num' : ''}
+                  aria-label=${c.ops ? '快捷操作' : nothing}
+                  data-col=${c.key}
+                >
+                  ${c.label}
+                </th>`,
+            )}
+          </tr>
+        </thead>
+        ${this.renderBody(pending)}
+      </table>
+    </div>`
   }
 
   render() {
     const pending = new Set(this.pending)
+    const feedback = this.feedback
+      ? html`<div
+          class="table-feedback"
+          data-error=${!this.feedback.ok}
+          role=${this.feedback.ok ? 'status' : 'alert'}
+        >
+          ${this.feedback.text}
+        </div>`
+      : nothing
+    const menu = html`<ak-action-menu
+      .store=${this.store}
+      @menu-toggle=${this.onMenuToggle}
+      @program-action-result=${this.onActionResult}
+    ></ak-action-menu>`
+    // Card mode: the surrounding ak-app-card owns the head and the page owns
+    // the rate switch, so this surface is the body alone (design D7).
+    if (this.card) {
+      return html`${feedback}${this.renderTable(pending)}${menu}`
+    }
     return html`<section class="panel">
       <div class="table-head">
         <div class="titles">
@@ -656,65 +687,15 @@ export class AkProgramTable extends LitElement {
                   : nothing}
               </h2>`
             : nothing}
-          <span class="caption">${this.caption || `${this.rowCount} 个程序`}</span>
+          <span class="caption">${this.caption || `${this.programs.length} 个程序`}</span>
         </div>
         <div class="tools">
-          <ak-select
-            class="rate-select"
-            caption="速率窗口"
-            label="日志速率窗口"
-            .options=${RATE_OPTIONS}
-            .value=${String(this.rateWindow)}
-            @change=${this.onRateChange}
-          ></ak-select>
+          <ak-rate-window></ak-rate-window>
         </div>
       </div>
-      ${this.feedback
-        ? html`<div
-            class="table-feedback"
-            data-error=${!this.feedback.ok}
-            role=${this.feedback.ok ? 'status' : 'alert'}
-          >
-            ${this.feedback.text}
-          </div>`
-        : nothing}
-      <div class="table-scroll">
-        <table>
-          <colgroup>
-            ${PROGRAM_COLUMNS.map((c) =>
-              c.width
-                ? html`<col data-col=${c.key} style=${`width: ${c.width}`} />`
-                : html`<col data-col=${c.key} />`,
-            )}
-          </colgroup>
-          <thead>
-            <tr>
-              ${PROGRAM_COLUMNS.map(
-                (c) =>
-                  html`<th
-                    class=${c.ops ? 'ops' : c.num ? 'num' : ''}
-                    aria-label=${c.ops ? '快捷操作' : nothing}
-                    data-col=${c.key}
-                  >
-                    ${c.label}
-                  </th>`,
-              )}
-            </tr>
-          </thead>
-          ${this.groups.length > 0
-            ? this.renderGroups(pending)
-            : html`<tbody>
-                ${this.programs.length === 0
-                  ? this.renderEmpty()
-                  : this.programs.map((p) => this.renderRow(p, pending))}
-              </tbody>`}
-        </table>
-      </div>
-      <ak-action-menu
-        .store=${this.store}
-        @menu-toggle=${this.onMenuToggle}
-        @program-action-result=${this.onActionResult}
-      ></ak-action-menu>
+      ${feedback}
+      ${this.renderTable(pending)}
+      ${menu}
     </section>`
   }
 }

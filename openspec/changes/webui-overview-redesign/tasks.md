@@ -31,11 +31,11 @@
 
 ## 5. 总览重做：摘要条与应用卡片
 
-- [ ] 5.1 新增 `ak-app-card`（卡片头：应用名、说明、程序数、状态分布、可选工具槽；表体复用 `ak-program-table` 的卡片模式，不渲染表头工具条），行钩子保持 `tr[data-program]` / `td.status ak-status-badge` / `td.ops .op-trigger`；新增卡片单测并调整 `components/program-table.test.ts`（去掉 `tbody[data-group]` 依赖），验证 `pnpm test` 通过
-- [ ] 5.2 把第 4 组建好的健康摘要条组件接入总览顶部（状态计数、待应用数、系统 CPU / 内存及走势）；补单测覆盖散装程序计数、异常计数与无历史占位，验证 `pnpm test` 通过
-- [ ] 5.3 总览改为「摘要条 + 每应用一张卡片 + 散装卡片」，页面级单一速率窗口控件，卡片与行排序规则不变；更新 `views/dashboard.test.ts`，验证卡片数、卡片顺序、行顺序与单一速率控件符合规范
-- [ ] 5.4 App 概况复用同一张卡片（卡片头承载速率窗口，页面标题区保留 apply 与移除应用）；更新 `views/app-overview-remove.test.ts`，验证两路由同名列的列边界一致且移除流程不受影响
-- [ ] 5.5 更新 e2e 浏览器段：把「一张表 / `tbody[data-group]` ≥ 2 / 9 列 / 状态列 ≤ 22rem」改为「卡片数与顺序 / 跨卡片列对齐 / 新列数 / 状态列 ≤ 9rem / 1280px 侧栏展开时全部列可见」，验证 `cargo run -p xtask -- e2e` 通过
+- [x] 5.1 新增 `ak-app-card`（卡片头：应用名、说明、程序数、状态分布、可选工具槽；表体复用 `ak-program-table` 的卡片模式，不渲染表头工具条），行钩子保持 `tr[data-program]` / `td.status ak-status-badge` / `td.ops .op-trigger`；新增卡片单测并调整 `components/program-table.test.ts`（去掉 `tbody[data-group]` 依赖），验证 `pnpm test` 通过
+- [x] 5.2 把第 4 组建好的健康摘要条组件接入总览顶部（状态计数、待应用数、系统 CPU / 内存及走势）；补单测覆盖散装程序计数、异常计数与无历史占位，验证 `pnpm test` 通过
+- [x] 5.3 总览改为「摘要条 + 每应用一张卡片 + 散装卡片」，页面级单一速率窗口控件，卡片与行排序规则不变；更新 `views/dashboard.test.ts`，验证卡片数、卡片顺序、行顺序与单一速率控件符合规范
+- [x] 5.4 App 概况复用同一张卡片（卡片头承载速率窗口，页面标题区保留 apply 与移除应用）；更新 `views/app-overview-remove.test.ts`，验证两路由同名列的列边界一致且移除流程不受影响
+- [x] 5.5 更新 e2e 浏览器段：把「一张表 / `tbody[data-group]` ≥ 2 / 9 列 / 状态列 ≤ 22rem」改为「卡片数与顺序 / 跨卡片列对齐 / 新列数 / 状态列 ≤ 9rem / 1280px 侧栏展开时全部列可见」，验证 `cargo run -p xtask -- e2e` 通过
 
 ## 6. 集成验收
 

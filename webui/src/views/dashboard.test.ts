@@ -1,15 +1,19 @@
 // @vitest-environment happy-dom
 //
-// webui-ui: 全局程序总览 — the dashboard is now a grouped global program
-// table (problem programs first), not a stack of app cards. Banner and empty
-// states stay; row clicks still land on the program detail.
+// webui-ui: 全局程序总览 (webui-overview-redesign 5.2 / 5.3) — the overview is
+// a health summary bar plus one `ak-app-card` per app and one for the
+// standalone programs. Cards lead with the worst state, then by app name; the
+// single rate-window switch sits at page level and covers every card.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import './dashboard.js'
 import type { AkDashboard } from './dashboard.js'
+import type { AkAppCard } from '../components/app-card.js'
+import type { AkHealthSummary } from '../components/health-summary.js'
 import type { AkProgramTable } from '../components/program-table.js'
+import type { AkRateWindow } from '../components/rate-window.js'
 import { ConsoleStore } from '../lib/store.js'
-import { MSG, type ProgramInfo, type StatusDoc } from '../lib/types.js'
+import { MSG, type MetricsHistoryDoc, type ProgramInfo, type StatusDoc } from '../lib/types.js'
 import { encode } from '@msgpack/msgpack'
 
 class FakeWebSocket {
@@ -46,10 +50,10 @@ class FakeWebSocket {
   }
 }
 
-function snapshotFrame(doc: StatusDoc): Uint8Array {
+function frame(type: number, doc: unknown): Uint8Array {
   const payload = encode(doc)
   const out = new Uint8Array(payload.length + 1)
-  out[0] = MSG.SNAPSHOT
+  out[0] = type
   out.set(payload, 1)
   return out
 }
@@ -74,14 +78,21 @@ function program(
     wait_reason: null,
     cpu_percent: null,
     mem_bytes: null,
-    log_rate: { out: { w1: 0, w10: 0, w60: 0, w300: 0 }, err: { w1: 0, w10: 0, w60: 0, w300: 0 } },
+    log_rate: {
+      out: { w1: 1, w10: 2, w60: 3, w300: 4 },
+      err: { w1: 0, w10: 0, w60: 0, w300: 0 },
+    },
     command: 'x',
     args: [],
     work_dir: '',
   }
 }
 
-function doc(programs: ProgramInfo[]): StatusDoc {
+function standalone(name: string, state: string, fatal = null): ProgramInfo {
+  return { ...program('', name, state, fatal), standalone: true }
+}
+
+function doc(programs: ProgramInfo[], pending?: Partial<StatusDoc['pending']>): StatusDoc {
   return {
     daemon: {
       version: '0.1.0',
@@ -100,7 +111,14 @@ function doc(programs: ProgramInfo[]): StatusDoc {
       config_source: '/t',
       log_buffer_lines: 1000,
     },
-    pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
+    pending: {
+      programs: [],
+      apps_added: [],
+      apps_removed: [],
+      daemon_hints: [],
+      errors: [],
+      ...pending,
+    },
     programs,
   }
 }
@@ -111,10 +129,30 @@ function healthyDoc(): StatusDoc {
     program('demo', 'healthy', 'running'),
     program('demo', 'waiting', 'backoff'),
     program('demo', 'sick', 'fatal', 'start failed 5 times'),
+    standalone('npx', 'stopped'),
   ])
 }
 
-describe('dashboard (global program table)', () => {
+function metricsDoc(): MetricsHistoryDoc {
+  return {
+    seq: 3,
+    step_ms: 1000,
+    system: { ts: [1000, 2000, 3000], cpu: [1, 2, 3], mem_used: [1, 2, 3], mem_total: [9, 9, 9] },
+    programs: [
+      {
+        name: 'web',
+        ts: [1000, 2000, 3000],
+        cpu: [1, 2, 3],
+        mem: [3, 4, 5],
+        log_ts: [1000, 2000, 3000],
+        out: [0, 1, 2],
+        err: [0, 0, 0],
+      },
+    ],
+  }
+}
+
+describe('dashboard (health summary + app cards)', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
@@ -147,144 +185,176 @@ describe('dashboard (global program table)', () => {
   ): Promise<{ store: ConsoleStore; ws: FakeWebSocket; el: AkDashboard }> {
     const { store, ws } = freshStore(payload)
     const el = await mount(store)
-    ws.serverFrame(snapshotFrame(payload))
+    ws.serverFrame(frame(MSG.SNAPSHOT, payload))
     await new Promise((r) => setTimeout(r, 0))
     await el.updateComplete
     return { store, ws, el }
   }
 
-  function table(el: AkDashboard): AkProgramTable {
-    const tables = el.shadowRoot!.querySelectorAll('ak-program-table') as NodeListOf<AkProgramTable>
-    expect(tables).toHaveLength(1)
-    return tables[0]!
+  function cards(el: AkDashboard): AkAppCard[] {
+    return [...el.shadowRoot!.querySelectorAll('ak-app-card')] as AkAppCard[]
   }
 
-  function groupRows(t: AkProgramTable): HTMLElement[] {
-    return [...t.shadowRoot!.querySelectorAll<HTMLElement>('tbody tr.group-row')]
-  }
-
-  function rows(table: AkProgramTable): HTMLElement[] {
-    return [
-      ...table.shadowRoot!.querySelectorAll<HTMLElement>('tbody tr[data-program]'),
-    ]
-  }
-
-  function statusWords(table: AkProgramTable): string[] {
-    return [...table.shadowRoot!.querySelectorAll('td.status ak-status-badge')].map(
-      (b) => b.shadowRoot!.querySelector('.label')!.textContent ?? '',
+  function headings(el: AkDashboard): string[] {
+    return cards(el).map(
+      (c) => c.shadowRoot!.querySelector('.card-title')!.textContent?.trim() ?? '',
     )
   }
 
-  it('renders one global table grouped by app, with problem apps and rows first', async () => {
+  function tableOf(card: AkAppCard): AkProgramTable {
+    return card.querySelector('ak-program-table') as AkProgramTable
+  }
+
+  function rows(card: AkAppCard): HTMLElement[] {
+    return [
+      ...tableOf(card).shadowRoot!.querySelectorAll<HTMLElement>('tbody tr[data-program]'),
+    ]
+  }
+
+  function summary(el: AkDashboard): AkHealthSummary {
+    return el.shadowRoot!.querySelector('ak-health-summary') as AkHealthSummary
+  }
+
+  function counts(el: AkDashboard): string[] {
+    return [...summary(el).shadowRoot!.querySelectorAll('.count .n')].map(
+      (n) => n.textContent ?? '',
+    )
+  }
+
+  it('puts the health summary bar above the cards, counting standalone programs too', async () => {
     const { store, el } = await withSnapshot()
-    const t = table(el)
-    const groups = groupRows(t)
-    expect(groups).toHaveLength(2)
-    // demo holds the fatal program → its group leads; alpha is healthy.
-    expect(groups.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
+    const s = summary(el)
+    expect(s).not.toBeNull()
+    // running web + healthy, backoff waiting, fatal sick, exited/stopped npx.
+    expect(counts(el)).toEqual(['2', '1', '1', '1'])
+    // The summary sits before the first card.
+    const first = cards(el)[0]!
+    expect(s.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // No history yet → placeholders, never a flat zero line
+    // (webui-ui: 无历史时不伪造).
+    for (const spark of s.shadowRoot!.querySelectorAll('ak-sparkline')) {
+      expect(spark.getAttribute('data-empty')).toBe('true')
+    }
+    store.stop()
+    el.remove()
+  })
+
+  it('renders one card per app, worst state first, then the standalone card last', async () => {
+    const { store, el } = await withSnapshot()
+    // demo holds the fatal program → its card leads; alpha is healthy; the
+    // standalone card closes the list (no forged app name).
+    expect(headings(el)).toEqual(['demo', 'alpha', '散装程序'])
+    expect(cards(el).map((c) => c.shadowRoot!.querySelector('.card')!.getAttribute('data-app'))).toEqual([
       'demo',
       'alpha',
+      'standalone',
     ])
-    expect(groups.map((r) => r.querySelector('.group-count')!.textContent?.trim())).toEqual([
-      '3 个程序',
-      '1 个程序',
-    ])
-    // No redundant app column in the global table.
+    // Card heads carry the count and the distribution.
     expect(
-      [...t.shadowRoot!.querySelectorAll('thead th')].map((th) => th.textContent?.trim()),
-    ).not.toContain('应用')
-
-    // Inside the group: fatal, then backoff, then running.
-    expect(rows(t).map((r) => r.getAttribute('data-program'))).toEqual([
+      cards(el).map((c) => c.shadowRoot!.querySelector('.count')!.textContent?.trim()),
+    ).toEqual(['3 个程序', '1 个程序', '1 个程序'])
+    expect(
+      [...cards(el)[0]!.shadowRoot!.querySelectorAll('.dist-item')].map(
+        (i) => i.getAttribute('data-state'),
+      ),
+    ).toEqual(['fatal', 'backoff', 'running'])
+    // Rows inside a card: fatal, then backoff, then running.
+    expect(rows(cards(el)[0]!).map((r) => r.getAttribute('data-program'))).toEqual([
       'sick',
       'waiting',
       'healthy',
-      'web',
     ])
-    expect(statusWords(t)).toEqual(['故障', '退避中', '运行中', '运行中'])
-    expect(t.shadowRoot!.textContent).toContain('start failed 5 times')
+    expect(tableOf(cards(el)[0]!).shadowRoot!.textContent).toContain('start failed 5 times')
     store.stop()
     el.remove()
   })
 
-  it('titles each group with the app name and carries the desc as its hover hint', async () => {
-    const withDesc = (app: string, name: string, desc: string | null) => ({
-      ...program(app, name, 'running'),
-      description: desc,
+  it('keeps one page-level rate switch and no switch inside the card bodies', async () => {
+    const { store, el } = await withSnapshot()
+    expect(el.shadowRoot!.querySelectorAll('ak-rate-window')).toHaveLength(1)
+    // The single switch is page-level, not card-owned
+    // (webui-ui: 单一速率窗口控件 / 卡片自身不带速率控件).
+    expect(el.shadowRoot!.querySelectorAll('ak-app-card ak-rate-window')).toHaveLength(0)
+    for (const card of cards(el)) {
+      expect(tableOf(card).shadowRoot!.querySelector('.table-head')).toBeNull()
+      expect(tableOf(card).shadowRoot!.querySelector('ak-rate-window')).toBeNull()
+    }
+    // Switching it re-reads every card's rate column at once.
+    const rateOf = (card: AkAppCard, index: number): string =>
+      rows(card)[index]!.querySelectorAll('td')[6]!.textContent?.trim() ?? ''
+    expect(rateOf(cards(el)[0]!, 2)).toBe('2.0/s')
+    const host = el.shadowRoot!.querySelector('ak-rate-window') as AkRateWindow
+    const select = host.shadowRoot!.querySelector('ak-select.rate-select') as unknown as {
+      value: string
+      dispatchEvent(e: Event): boolean
+    }
+    select.value = '60'
+    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+    expect(rateOf(cards(el)[0]!, 2)).toBe('3.0/s')
+    store.stop()
+    el.remove()
+  })
+
+  it('feeds the summary system trend and the row trends from the retained history', async () => {
+    const { store, ws, el } = await withSnapshot()
+    ws.serverFrame(frame(MSG.METRICS_HISTORY, metricsDoc()))
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+    const systemSparks = [...summary(el).shadowRoot!.querySelectorAll('ak-sparkline')]
+    expect(systemSparks).toHaveLength(2)
+    expect(systemSparks.map((s) => s.getAttribute('data-empty'))).toEqual(['false', 'false'])
+    // alpha's web has CPU + memory trends; programs without history keep none.
+    const webCard = cards(el).find(
+      (c) => c.shadowRoot!.querySelector('.card')!.getAttribute('data-app') === 'alpha',
+    )!
+    expect(rows(webCard)[0]!.querySelectorAll('ak-sparkline')).toHaveLength(2)
+    expect(rows(webCard)[0]!.querySelector('ak-sparkline')!.getAttribute('data-empty')).toBe('false')
+    store.stop()
+    el.remove()
+  })
+
+  it('counts pending changes in the summary', async () => {
+    const payload = doc(healthyDoc().programs, {
+      programs: [{ app: 'demo', program: 'sick', running: false }],
+      daemon_hints: ['hint'],
     })
-    const { store, el } = await withSnapshot(
-      doc([withDesc('alpha', 'web', '面向顾客的前端'), withDesc('beta', 'job', null)]),
-    )
-    const groups = groupRows(table(el))
-    expect(groups.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
-      'alpha',
-      'beta',
-    ])
-    expect(groups[0]!.getAttribute('title')).toBe('alpha — 面向顾客的前端')
-    expect(groups[1]!.getAttribute('title')).toBe('beta')
+    const { store, el } = await withSnapshot(payload)
+    expect(summary(el).shadowRoot!.querySelector('.pending .n')!.textContent).toBe('2')
     store.stop()
     el.remove()
   })
 
-  it('has no app-card list and keeps the rate switch in the single table title bar', async () => {
+  it('renders no app column in any card', async () => {
     const { store, el } = await withSnapshot()
-    expect(el.shadowRoot!.querySelector('section.app')).toBeNull()
-    expect(el.shadowRoot!.querySelector('li[data-state]')).toBeNull()
-    const t = table(el)
-    expect(t.shadowRoot!.querySelector('.table-head .rate-select')).not.toBeNull()
-    expect(t.shadowRoot!.querySelectorAll('ak-select.rate-select')).toHaveLength(1)
+    for (const card of cards(el)) {
+      const labels = [...tableOf(card).shadowRoot!.querySelectorAll('thead th')].map((th) =>
+        (th.textContent ?? '').trim(),
+      )
+      expect(labels).not.toContain('应用')
+      expect(tableOf(card).shadowRoot!.querySelectorAll('td.app-cell')).toHaveLength(0)
+    }
     store.stop()
     el.remove()
   })
 
-  it('navigates to the program detail when a row is clicked', async () => {
+  it('navigates to the program detail from a card row (standalone included)', async () => {
     const { store, el } = await withSnapshot()
-    const first = rows(table(el))[0]!
-    first.querySelector<HTMLElement>('td.status')!.click()
+    rows(cards(el)[0]!)[0]!.querySelector<HTMLElement>('td.status')!.click()
     await new Promise((r) => setTimeout(r, 0))
     expect(location.pathname).toBe('/app/demo/program/sick')
-    store.stop()
-    el.remove()
-  })
 
-  it('puts standalone programs in their own last group titled 散装程序', async () => {
-    const standalone = (
-      name: string,
-      state: string,
-      fatal: string | null = null,
-    ): ProgramInfo => ({ ...program('', name, state, fatal), standalone: true })
-    const { store, el } = await withSnapshot(
-      doc([
-        program('alpha', 'web', 'running'),
-        standalone('npx', 'stopped'),
-        standalone('serve', 'fatal', 'boom'),
-      ]),
-    )
-    const t = table(el)
-    const groups = groupRows(t)
-    // App group first, then the standalone group — no empty-name app group.
-    expect(groups.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
-      'alpha',
-      '散装程序',
-    ])
-    // Fault/backoff-first ordering applies inside the standalone group too.
-    const bodies = [...t.shadowRoot!.querySelectorAll<HTMLElement>('tbody')]
-    const standaloneRows = [
-      ...bodies.at(-1)!.querySelectorAll<HTMLElement>('tr[data-program]'),
-    ]
-    const names = standaloneRows.map((r) => r.getAttribute('data-program'))
-    expect(names).toEqual(['serve', 'npx'])
-    // Selecting a standalone row uses the app-less detail route.
-    standaloneRows[0]!.querySelector<HTMLElement>('td.status')!.click()
+    rows(cards(el)[2]!)[0]!.querySelector<HTMLElement>('td.status')!.click()
     await new Promise((r) => setTimeout(r, 0))
-    expect(location.pathname).toBe('/program/serve')
+    expect(location.pathname).toBe('/program/npx')
     store.stop()
     el.remove()
   })
 
   it('shows the empty state when no app is registered', async () => {
     const { store, el } = await withSnapshot(doc([]))
-    expect(el.shadowRoot!.querySelectorAll('ak-program-table')).toHaveLength(0)
+    expect(el.shadowRoot!.querySelectorAll('ak-app-card')).toHaveLength(0)
     expect(el.shadowRoot!.querySelector('.empty')!.textContent).toContain('还没有应用')
     store.stop()
     el.remove()
@@ -297,9 +367,9 @@ describe('dashboard (global program table)', () => {
     await el.updateComplete
 
     // The degraded-transport prompt is shell-level (webui-resilience D1);
-    // the dashboard keeps rendering the last known rows.
+    // the dashboard keeps rendering the last known cards.
     expect(el.shadowRoot!.querySelector('.banner')).toBeNull()
-    expect(rows(table(el))).toHaveLength(4)
+    expect(cards(el)).toHaveLength(3)
     store.stop()
     el.remove()
   })

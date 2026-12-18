@@ -17,7 +17,9 @@ import { ConsoleController, consoleStore, type ConsoleStore } from '../lib/store
 import type { ProgramInfo } from '../lib/types.js'
 import { navigate } from '../router.js'
 import { viewStyles } from '../styles/shared.js'
+import '../components/app-card.js'
 import '../components/program-table.js'
+import '../components/rate-window.js'
 import '../components/confirm.js'
 import type { ProgramSelectDetail } from '../components/program-table.js'
 import type { AkConfirm, ConfirmOutcomeDetail } from '../components/confirm.js'
@@ -187,6 +189,7 @@ export class AkAppOverview extends LitElement {
       .apply-strip .feedback[data-error='true'] {
         color: var(--ak-status-failed, #ef4444);
       }
+      ak-app-card,
       ak-program-table {
         display: block;
         min-width: 0;
@@ -404,15 +407,18 @@ export class AkAppOverview extends LitElement {
               : nothing}
           </div>`
         : nothing}
-      <ak-program-table
-        .programs=${programs}
-        .pending=${[...pendingSet]}
-        .store=${this.store}
-        heading="程序"
-        caption=${`${programs.length} 个程序`}
-        emptyText="该应用没有声明任何程序"
-        @program-select=${this.onProgramSelect}
-      ></ak-program-table>
+      <ak-app-card app=${this.app} heading="程序" .programs=${programs}>
+        <ak-rate-window slot="tools"></ak-rate-window>
+        <ak-program-table
+          card
+          .programs=${programs}
+          .pending=${[...pendingSet]}
+          .metrics=${this.store.metrics}
+          .store=${this.store}
+          emptyText="该应用没有声明任何程序"
+          @program-select=${this.onProgramSelect}
+        ></ak-program-table>
+      </ak-app-card>
       <ak-confirm @ak-confirm=${this.onConfirm}></ak-confirm>
     `
   }

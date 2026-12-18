@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '../views/app-overview.js'
 import { AkAppOverview } from './app-overview.js'
 import type { AkProgramTable } from '../components/program-table.js'
+import type { AkAppCard } from '../components/app-card.js'
 import { PROGRAM_COLUMNS } from '../components/program-columns.js'
 import { ConsoleStore } from '../lib/store.js'
 import { MSG, type ProgramInfo, type StatusDoc } from '../lib/types.js'
@@ -368,7 +369,17 @@ describe('app overview program table (redesign)', () => {
     // The legacy duplicated table/layout is gone.
     expect(view.shadowRoot!.querySelector('table')).toBeNull()
     expect(view.shadowRoot!.querySelector('.window-switch')).toBeNull()
-    expect(table.shadowRoot!.querySelector('.table-head .rate-select')).not.toBeNull()
+    // The card head — not the table's title bar — carries the rate switch
+    // (webui-ui: 速率窗口跟随表格 / 与总览卡片同构).
+    const card = view.shadowRoot!.querySelector('ak-app-card') as AkAppCard
+    expect(card).not.toBeNull()
+    expect(card.shadowRoot!.querySelector('.card-title')!.textContent?.trim()).toBe('程序')
+    expect(card.shadowRoot!.querySelector('.card-head slot[name="tools"]')).not.toBeNull()
+    // The switch is slotted into the card head (a light-DOM child of the card).
+    expect(card.querySelector('ak-rate-window[slot="tools"]')).not.toBeNull()
+    expect(table.hasAttribute('card')).toBe(true)
+    expect(table.shadowRoot!.querySelector('.table-head')).toBeNull()
+    expect(table.shadowRoot!.querySelector('ak-rate-window')).toBeNull()
     // App ownership is the page title here: no redundant app column
     // (webui-ui: 不渲染冗余应用列).
     expect(

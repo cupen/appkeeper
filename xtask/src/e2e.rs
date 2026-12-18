@@ -10923,7 +10923,8 @@ try {
   // -- 3.3: GET /api/metrics/history ---------------------------------------
   const api = await page.evaluate(async () => {
     const get = async (url) => {
-      const res = await fetch(url);
+      // Polled below, so never let the HTTP cache answer a stale window.
+      const res = await fetch(url, { cache: 'no-store' });
       let body = null;
       try {
         body = await res.json();
@@ -10932,8 +10933,23 @@ try {
       }
       return { status: res.status, body };
     };
+    // The program was composed ~1s ago, so its first sampler point may land
+    // after this page connected. Wait for the retained series to reach two
+    // points (the contract under test) instead of assuming a tick already did
+    // — the sampler cadence is the daemon's, not the browser's.
+    const history = async () => {
+      const deadline = Date.now() + 10_000;
+      let last = await get('/api/metrics/history');
+      while (Date.now() < deadline) {
+        const series = (last.body?.programs ?? []).find((p) => p.name === 'metrics-log');
+        if (series && series.ts.length >= 2) return last;
+        await new Promise((r) => setTimeout(r, 250));
+        last = await get('/api/metrics/history');
+      }
+      return last;
+    };
     return {
-      all: await get('/api/metrics/history'),
+      all: await history(),
       one: await get('/api/metrics/history?program=metrics-log'),
       ghost: await get('/api/metrics/history?program=ghost-program'),
     };
@@ -11455,11 +11471,11 @@ try {{
     }};
     const app = document.querySelector('ak-app');
     const dash = app?.shadowRoot?.querySelector('ak-dashboard');
-    const table = dash?.shadowRoot?.querySelector('ak-program-table');
+    const card = dash?.shadowRoot?.querySelector('ak-app-card');
     return {{
       bar: b(app?.shadowRoot?.querySelector('ak-overview-bar')?.shadowRoot?.querySelector('.bar')),
       title: b(dash?.shadowRoot?.querySelector('.page-title')),
-      panel: b(table?.shadowRoot?.querySelector('.panel')),
+      panel: b(card?.shadowRoot?.querySelector('.card')),
       view: b(dash),
       contentRight: dash ? dash.getBoundingClientRect().left + dash.clientWidth : null,
       outlet: b(app?.shadowRoot?.querySelector('.outlet')),
@@ -12061,7 +12077,9 @@ try {{
       }};
       const app = document.querySelector('ak-app');
       const dash = app?.shadowRoot?.querySelector('ak-dashboard');
-      const table = dash?.shadowRoot?.querySelector('ak-program-table');
+      const table = dash?.shadowRoot
+        ?.querySelector('ak-app-card')
+        ?.querySelector('ak-program-table');
       const scroller = table?.shadowRoot?.querySelector('.table-scroll');
       return {{
         docScroll: document.documentElement.scrollWidth,
@@ -12550,15 +12568,20 @@ try {{
     }};
     const app = document.querySelector('ak-app');
     const view = app?.shadowRoot?.querySelector('ak-app-overview');
+    const card = view?.shadowRoot?.querySelector('ak-app-card');
     const table = view?.shadowRoot?.querySelector('ak-program-table');
     const rows = [...(table?.shadowRoot?.querySelectorAll('tbody tr[data-program]') ?? [])];
     return {{
       bar: b(app?.shadowRoot?.querySelector('ak-overview-bar')?.shadowRoot?.querySelector('.bar')),
       title: b(view?.shadowRoot?.querySelector('.page-title')),
-      panel: b(table?.shadowRoot?.querySelector('.panel')),
+      panel: b(card?.shadowRoot?.querySelector('.card')),
       view: b(view),
       contentRight: view ? view.getBoundingClientRect().left + view.clientWidth : null,
-      rateInTableHead: !!table?.shadowRoot?.querySelector('.table-head ak-select.rate-select'),
+      // The rate switch rides the card head, not a table title bar
+      // (webui-ui: 速率窗口跟随表格).
+      rateInCardHead: !!card?.shadowRoot?.querySelector('.card-head slot[name="tools"]') &&
+        !!view?.shadowRoot?.querySelector('ak-rate-window[slot="tools"]'),
+      tableHasTitleBar: !!table?.shadowRoot?.querySelector('.table-head'),
       rows: rows.map((tr) => ({{
         program: tr.getAttribute('data-program'),
         word: tr.querySelector('td.status ak-status-badge')?.shadowRoot?.querySelector('.label')?.textContent?.trim() ?? '',
@@ -12574,8 +12597,8 @@ try {{
   near(overview.bar.left, overview.view.left, 'app overview bar/view left edge');
   near(overview.bar.right, overview.contentRight, 'app overview bar/content right edge');
   near(overview.panel.right, overview.contentRight, 'app overview table/content right edge');
-  if (!overview.rateInTableHead) {{
-    throw new Error('the log-rate window switch must live in the table title bar');
+  if (!overview.rateInCardHead || overview.tableHasTitleBar) {{
+    throw new Error('the log-rate window switch must live in the card head, not the table title bar');
   }}
   if (overview.rows.length === 0) throw new Error('app overview table rendered no rows');
   let marked = 0;
@@ -12951,9 +12974,8 @@ try {{
   }}
   ok('F3 remove succeeds immediately, beta leaves the sidebar, alpha stays');
 
-  // -- webui-navigation-density-and-theme: one table, shared columns --------
-  // Back to the dashboard at 1440: a single table for every app group, and
-  // every group shares one column grid (tasks 1.2 / 2.1).
+  // 5.5: the overview is the health summary bar plus one card per app and one
+  // for the standalone programs; every card shares one column grid.
   await page.setViewportSize({{ width: 1440, height: 900 }});
   await page.evaluate(() => {{
     history.pushState({{}}, '', '/');
@@ -12961,106 +12983,260 @@ try {{
   }});
   await page.waitForFunction(() => {{
     const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
-    const tables = [...(dash?.shadowRoot?.querySelectorAll('ak-program-table') ?? [])];
-    return tables.length > 0 &&
-      (tables[0].shadowRoot?.querySelectorAll('tbody[data-group]')?.length ?? 0) >= 2;
+    const cards = [...(dash?.shadowRoot?.querySelectorAll('ak-app-card') ?? [])];
+    return !!dash?.shadowRoot?.querySelector('ak-health-summary') &&
+      cards.length > 0 &&
+      cards.every((c) =>
+        (c.querySelector('ak-program-table')?.shadowRoot?.querySelectorAll('tbody tr[data-program]')
+          ?.length ?? 0) > 0,
+      );
   }});
-  const grid = await page.evaluate(() => {{
-    const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
-    const tables = [...dash.shadowRoot.querySelectorAll('ak-program-table')];
-    const root = tables[0].shadowRoot;
-    const groups = [...root.querySelectorAll('tbody[data-group]')];
-    const groupColumns = groups.map((body) => {{
-      const tr = body.querySelector('tr[data-program]');
-      return tr
-        ? [...tr.querySelectorAll('td')].map((td) => Math.round(td.getBoundingClientRect().left))
-        : null;
+  const readCardGrid = () =>
+    page.evaluate(() => {{
+      const dash = document.querySelector('ak-app').shadowRoot.querySelector('ak-dashboard');
+      const cards = [...dash.shadowRoot.querySelectorAll('ak-app-card')];
+      const cs = getComputedStyle(document.documentElement);
+      // Resolve the token the component actually reads, not a hard-coded rem.
+      const raw = cs.getPropertyValue('--ak-col-status').trim();
+      const rootFont = parseFloat(cs.fontSize);
+      const num = parseFloat(raw);
+      const read = (c) => {{
+        const root = c.querySelector('ak-program-table').shadowRoot;
+        const scroller = root.querySelector('.table-scroll');
+        const cols = [...root.querySelectorAll('thead th')];
+        const card = c.shadowRoot.querySelector('.card');
+        return {{
+          app: card.getAttribute('data-app'),
+          heading: c.shadowRoot.querySelector('.card-title').textContent.trim(),
+          count: c.shadowRoot.querySelector('.count').textContent.trim(),
+          dist: [...c.shadowRoot.querySelectorAll('.dist-item')].map((i) =>
+            i.getAttribute('data-state'),
+          ),
+          lefts: cols.map((th) => Math.round(th.getBoundingClientRect().left)),
+          widths: cols.map((th) => Math.round(th.getBoundingClientRect().width)),
+          rowLefts: [
+            ...(root.querySelector('tbody tr[data-program]')?.querySelectorAll('td') ?? []),
+          ].map((td) => Math.round(td.getBoundingClientRect().left)),
+          labels: cols.map((th) => (th.textContent ?? '').trim()),
+          cols: cols.map((th) => th.getAttribute('data-col')),
+          colCount: root.querySelectorAll('colgroup col').length,
+          statusWidth: root
+            .querySelector('thead th[data-col="status"]')
+            .getBoundingClientRect().width,
+          tableLayout: getComputedStyle(root.querySelector('table')).tableLayout,
+          cardRates: root.querySelectorAll('ak-rate-window').length,
+          scrolls: scroller.scrollWidth > scroller.clientWidth + 1,
+          cardRight: Math.round(card.getBoundingClientRect().right),
+          lastColRight: Math.round(cols[cols.length - 1].getBoundingClientRect().right),
+          opsRight: (() => {{
+            const trigger = root.querySelector('tbody tr[data-program] td.ops .op-trigger');
+            return trigger ? Math.round(trigger.getBoundingClientRect().right) : null;
+          }})(),
+        }};
+      }};
+      return {{
+        cards: cards.map(read),
+        pageRates: dash.shadowRoot.querySelectorAll('ak-rate-window').length,
+        cardRates: dash.shadowRoot.querySelectorAll('ak-app-card ak-rate-window').length,
+        capRaw: raw,
+        cap: raw.endsWith('rem') ? num * rootFont : num,
+        designCap: 9 * rootFont,
+      }};
     }});
-    const headers = [...root.querySelectorAll('thead th')].map((th) =>
-      Math.round(th.getBoundingClientRect().left),
+  const grid = await readCardGrid();
+  if (grid.cards.length < 1) throw new Error('the overview rendered no app card');
+  // Exactly one rate switch, and it is page-level
+  // (webui-ui: 单一速率窗口控件 / 卡片自身不带速率控件).
+  if (grid.pageRates !== 1 || grid.cardRates !== 0) {{
+    throw new Error(
+      'the overview must carry one page-level rate control and no card-level one: ' +
+        JSON.stringify({{ pageRates: grid.pageRates, cardRates: grid.cardRates }}),
     );
-    const statusHeader = root.querySelector('thead th[data-col="status"]');
-    const cs = getComputedStyle(document.documentElement);
-    const rootFont = parseFloat(cs.fontSize);
-    // Resolve the token the column actually reads (design D2 caps it at
-    // 22rem). A hard-coded 22rem would track any token edit, so cap and column
-    // would move together and `statusWidth <= cap` could never fail.
-    const statusCapRaw = cs.getPropertyValue('--ak-col-status').trim();
-    const statusCapNum = parseFloat(statusCapRaw);
-    const statusCap = statusCapRaw.endsWith('rem') ? statusCapNum * rootFont : statusCapNum;
-    return {{
-      tableCount: tables.length,
-      groupCount: groups.length,
-      groupColumns,
-      headers,
-      statusWidth: statusHeader ? statusHeader.getBoundingClientRect().width : null,
-      statusCap,
-      statusCapRaw,
-      designCap: 22 * rootFont,
-      tableLayout: getComputedStyle(root.querySelector('table')).tableLayout,
-      colCount: root.querySelectorAll('colgroup col').length,
-    }};
-  }});
-  if (grid.tableCount !== 1) {{
-    throw new Error('the dashboard must render one table, got ' + grid.tableCount);
   }}
-  if (grid.tableLayout !== 'fixed') {{
-    throw new Error('the table must use table-layout: fixed, got ' + grid.tableLayout);
+  if (!(grid.cap > 0)) {{
+    throw new Error('could not resolve --ak-col-status: ' + JSON.stringify(grid.capRaw));
   }}
-  if (grid.colCount !== 9) {{
-    throw new Error('the shared column grid must define 9 columns, got ' + grid.colCount);
-  }}
-  // Every group's cells for one column share one left edge (the shared
-  // <colgroup>), and that edge matches the header. 1px tolerance for
-  // sub-pixel rounding.
-  const base = grid.groupColumns.find((cols) => !!cols);
-  if (!base) throw new Error('no group rendered a program row');
-  for (const cols of grid.groupColumns) {{
-    if (!cols) continue;
-    if (cols.length !== base.length) {{
-      throw new Error('a group rows a different cell count: ' + JSON.stringify(grid.groupColumns));
-    }}
-    for (let i = 0; i < cols.length; i++) {{
-      if (Math.abs(cols[i] - base[i]) > 1) {{
-        throw new Error('column ' + i + ' boundaries differ across groups: ' + cols[i] + ' vs ' + base[i]);
-      }}
-      if (Math.abs(cols[i] - grid.headers[i]) > 1) {{
-        throw new Error('column ' + i + ' row/header misalign: ' + cols[i] + ' vs ' + grid.headers[i]);
-      }}
-    }}
-  }}
-  if (grid.statusWidth === null) throw new Error('the status header is missing');
-  if (!(grid.statusCap > 0)) {{
-    throw new Error('could not resolve --ak-col-status: ' + JSON.stringify(grid.statusCapRaw));
-  }}
-  // Positive constraint: the token itself must stay within the 22rem design
+  // Positive constraint: the token itself must stay within the 9rem design
   // cap, so widening it is a failure rather than a self-consistent new normal.
-  if (grid.statusCap > grid.designCap + 1) {{
+  if (grid.cap > grid.designCap + 1) {{
     throw new Error(
-      '--ak-col-status (' + grid.statusCapRaw + ' = ' + grid.statusCap.toFixed(1) +
-        'px) must not exceed the 22rem design cap (' + grid.designCap.toFixed(1) + 'px)',
+      '--ak-col-status (' + grid.capRaw + ' = ' + grid.cap.toFixed(1) +
+        'px) must not exceed the 9rem design cap (' + grid.designCap.toFixed(1) + 'px)',
     );
   }}
-  if (grid.statusWidth > grid.statusCap + 1) {{
+  const base = grid.cards[0];
+  for (const c of grid.cards) {{
+    if (c.tableLayout !== 'fixed') {{
+      throw new Error('card ' + c.heading + ' must use table-layout: fixed, got ' + c.tableLayout);
+    }}
+    if (c.colCount !== 9) {{
+      throw new Error('the shared column grid must define 9 columns, got ' + c.colCount);
+    }}
+    if (c.labels.includes('应用')) {{
+      throw new Error('a card must not render an 应用 column: ' + JSON.stringify(c.labels));
+    }}
+    if (JSON.stringify(c.cols) !== JSON.stringify(base.cols)) {{
+      throw new Error(
+        'every card must render the same columns in the same order: ' +
+          JSON.stringify(c.cols) + ' vs ' + JSON.stringify(base.cols),
+      );
+    }}
+    if (c.lefts.length !== base.lefts.length || c.rowLefts.length !== base.rowLefts.length) {{
+      throw new Error('cards render a different column count: ' + c.heading);
+    }}
+    // Row cells and headers line up inside the card, and every card resolves
+    // the same boundaries (the shared <colgroup>). 1px for sub-pixel rounding.
+    for (let i = 0; i < c.lefts.length; i++) {{
+      if (Math.abs(c.rowLefts[i] - c.lefts[i]) > 1) {{
+        throw new Error(
+          'card ' + c.heading + ' column ' + i + ' row/header misalign: ' +
+            c.rowLefts[i] + ' vs ' + c.lefts[i],
+        );
+      }}
+      if (Math.abs(c.lefts[i] - base.lefts[i]) > 1 || Math.abs(c.widths[i] - base.widths[i]) > 1) {{
+        throw new Error(
+          'column ' + i + ' boundaries differ across cards (' + c.heading + '): ' +
+            c.lefts[i] + '/' + c.widths[i] + ' vs ' + base.lefts[i] + '/' + base.widths[i],
+        );
+      }}
+    }}
+    if (c.statusWidth > grid.cap + 1) {{
+      throw new Error(
+        'the status column must stay within --ak-col-status (' + grid.cap.toFixed(1) +
+          'px), got ' + c.statusWidth.toFixed(1) + 'px',
+      );
+    }}
+    if (c.cardRates !== 0) {{
+      throw new Error('a card body must not carry its own rate control');
+    }}
+    if (c.scrolls) {{
+      throw new Error('card ' + c.heading + ' scrolls horizontally at 1440');
+    }}
+    // The head carries identity, count and the status distribution.
+    if (!c.heading || !/\d+ 个程序/.test(c.count)) {{
+      throw new Error('card head must show the program count: ' + JSON.stringify(c));
+    }}
+    if (c.dist.length === 0) {{
+      throw new Error('card head must show the status distribution: ' + c.heading);
+    }}
+    if (c.app !== 'standalone' && c.app !== c.heading) {{
+      throw new Error(
+        'an app card must not forge its identity: ' + JSON.stringify({{ app: c.app, heading: c.heading }}),
+      );
+    }}
+  }}
+  // Card order: worst state first, then app name, standalone card last.
+  const expectedCards = await page.evaluate(async () => {{
+    const res = await fetch('/api/overview');
+    const doc = await res.json();
+    const rank = (s) => (s === 'fatal' ? 0 : s === 'backoff' ? 1 : 2);
+    const apps = new Map();
+    let standalone = false;
+    for (const p of doc.programs ?? []) {{
+      if (p.standalone || !p.app) {{
+        standalone = true;
+        continue;
+      }}
+      const seen = apps.get(p.app);
+      const r = rank(p.state);
+      apps.set(p.app, seen === undefined ? r : Math.min(seen, r));
+    }}
+    const order = [...apps]
+      .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+      .map(([a]) => a);
+    if (standalone) order.push('散装程序');
+    return order;
+  }});
+  const cardOrder = grid.cards.map((c) => c.heading);
+  if (JSON.stringify(cardOrder) !== JSON.stringify(expectedCards)) {{
     throw new Error(
-      'the status column must stay within --ak-col-status (' +
-        grid.statusCap.toFixed(1) + 'px), got ' + grid.statusWidth.toFixed(1) + 'px',
+      'cards must be ordered by worst state then app name, standalone last: ' +
+        JSON.stringify(cardOrder) + ' vs ' + JSON.stringify(expectedCards),
     );
   }}
   ok(
-    '2.1: --ak-col-status resolves to ' + grid.statusCapRaw + ' (' + grid.statusCap.toFixed(1) +
+    '2.1/1440: --ak-col-status resolves to ' + grid.capRaw + ' (' + grid.cap.toFixed(1) +
       'px), within the ' + grid.designCap.toFixed(1) + 'px design cap',
   );
   ok(
-    '1440: one table, ' + grid.groupCount + ' groups share the column grid, status column ' +
-      grid.statusWidth.toFixed(1) + 'px ≤ ' + grid.statusCap.toFixed(1) + 'px',
+    '1440: ' + grid.cards.length + ' cards (' + cardOrder.join(' / ') +
+      ') share one column grid, one page-level rate control, status column ' +
+      base.statusWidth.toFixed(1) + 'px',
   );
+
+  // 1280 with the sidebar expanded: every column of a card row stays visible,
+  // the row-tail ⋯ is not clipped and the card body does not scroll
+  // (webui-visual-system: 1280px 程序行完整).
+  await page.setViewportSize({{ width: 1280, height: 900 }});
+  const wasCollapsed = await page.evaluate(
+    () =>
+      document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-collapsed'),
+  );
+  if (wasCollapsed === 'true') {{
+    await page.evaluate(() =>
+      document.querySelector('ak-app').shadowRoot.querySelector('.nav-collapse').click(),
+    );
+    await page.waitForFunction(
+      () =>
+        document.querySelector('ak-app').shadowRoot.querySelector('nav').getAttribute('data-collapsed') ===
+        'false',
+    );
+  }}
+  await new Promise((r) => setTimeout(r, 150));
+  const tight = await page.evaluate(() => {{
+    const app = document.querySelector('ak-app');
+    const dash = app.shadowRoot.querySelector('ak-dashboard');
+    const cards = [...dash.shadowRoot.querySelectorAll('ak-app-card')].map((c) => {{
+      const root = c.querySelector('ak-program-table').shadowRoot;
+      const scroller = root.querySelector('.table-scroll');
+      const card = c.shadowRoot.querySelector('.card');
+      const cols = [...root.querySelectorAll('thead th')];
+      const trigger = root.querySelector('tbody tr[data-program] td.ops .op-trigger');
+      return {{
+        heading: c.shadowRoot.querySelector('.card-title').textContent.trim(),
+        cardRight: Math.round(card.getBoundingClientRect().right),
+        lastColRight: Math.round(cols[cols.length - 1].getBoundingClientRect().right),
+        opsRight: trigger ? Math.round(trigger.getBoundingClientRect().right) : null,
+        scrolls: scroller.scrollWidth > scroller.clientWidth + 1,
+      }};
+    }});
+    return {{
+      cards,
+      navCollapsed: app.shadowRoot.querySelector('nav').getAttribute('data-collapsed'),
+      docScroll: document.documentElement.scrollWidth,
+      docClient: document.documentElement.clientWidth,
+    }};
+  }});
+  if (tight.navCollapsed !== 'false') {{
+    throw new Error('the 1280 check needs the sidebar expanded, got data-collapsed=' + tight.navCollapsed);
+  }}
+  if (tight.docScroll > tight.docClient + 1) {{
+    throw new Error(
+      '1280: the page must not scroll horizontally: ' + tight.docScroll + ' > ' + tight.docClient,
+    );
+  }}
+  for (const c of tight.cards) {{
+    if (c.scrolls) throw new Error('1280: card ' + c.heading + ' scrolls inside its container');
+    if (c.lastColRight > c.cardRight + 1) {{
+      throw new Error(
+        '1280: card ' + c.heading + ' clips its last column: ' +
+          c.lastColRight + ' > ' + c.cardRight,
+      );
+    }}
+    if (c.opsRight === null || c.opsRight > c.cardRight + 1) {{
+      throw new Error('1280: card ' + c.heading + ' hides or clips the row-tail ⋯');
+    }}
+  }}
+  ok('1280 (sidebar expanded): every card shows all 9 columns including the row-tail ⋯, no inner scroll');
+  await page.setViewportSize({{ width: 1440, height: 900 }});
 
   // A long status reason must wrap inside the capped column instead of
   // widening it and squeezing the rest (task 2.1).
   const stability = await page.evaluate(() => {{
     const dash = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard');
-    const root = dash.shadowRoot.querySelector('ak-program-table').shadowRoot;
+    const root = dash.shadowRoot
+      .querySelector('ak-app-card')
+      .querySelector('ak-program-table').shadowRoot;
     const widths = () =>
       [...root.querySelectorAll('thead th')].map((th) => Math.round(th.getBoundingClientRect().width));
     const before = widths();
@@ -13571,18 +13747,25 @@ try {{
     history.pushState({{}}, '', '/');
     window.dispatchEvent(new PopStateEvent('popstate'));
   }});
-  await page.waitForFunction(() => {{
-    const t = document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard')
-      ?.shadowRoot?.querySelector('ak-program-table');
-    return (t?.shadowRoot?.querySelectorAll('tbody[data-group]')?.length ?? 0) >= 2;
-  }});
+  await page.waitForFunction(() =>
+    [
+      ...(document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-dashboard')
+        ?.shadowRoot?.querySelectorAll('ak-app-card') ?? []),
+    ].some(
+      (c) =>
+        (c.querySelector('ak-program-table')?.shadowRoot?.querySelectorAll('tbody tr[data-program]')
+          ?.length ?? 0) > 0,
+    ),
+  );
   const readGrid = () =>
     page.evaluate(() => {{
       const app = document.querySelector('ak-app');
       const view =
         app.shadowRoot.querySelector('ak-dashboard') ||
         app.shadowRoot.querySelector('ak-app-overview');
-      const root = view.shadowRoot.querySelector('ak-program-table').shadowRoot;
+      const cards = [...view.shadowRoot.querySelectorAll('ak-app-card')];
+      const card = cards[0];
+      const root = card.querySelector('ak-program-table').shadowRoot;
       const cs = getComputedStyle(document.documentElement);
       // Resolve the token the component actually reads, not a hard-coded rem.
       const raw = cs.getPropertyValue('--ak-col-status').trim();
@@ -13590,6 +13773,7 @@ try {{
       const num = parseFloat(raw);
       const cap = raw.endsWith('rem') ? num * rootFont : num;
       return {{
+        cardApp: card.shadowRoot.querySelector('.card').getAttribute('data-app'),
         lefts: [...root.querySelectorAll('thead th')].map((th) =>
           Math.round(th.getBoundingClientRect().left),
         ),
@@ -13609,20 +13793,29 @@ try {{
           .getBoundingClientRect().width,
         capRaw: raw,
         cap: cap,
-        rateSelects: root.querySelectorAll('.table-head ak-select.rate-select').length,
-        groups: root.querySelectorAll('tbody[data-group]').length,
+        cardRates: root.querySelectorAll('ak-rate-window').length,
+        cardCount: cards.length,
         tableCount: view.shadowRoot.querySelectorAll('ak-program-table').length,
+        pageRates: view.shadowRoot.querySelectorAll('ak-rate-window').length,
       }};
     }});
   const dashGrid = await readGrid();
-  if (dashGrid.tableCount !== 1) {{
-    throw new Error('the dashboard must render exactly one program table: ' + dashGrid.tableCount);
-  }}
-  if (dashGrid.rateSelects !== 1) {{
+  // Every card is one table, and the one rate control is page-level
+  // (webui-ui: 单一速率窗口控件).
+  if (dashGrid.cardCount < 1 || dashGrid.tableCount !== dashGrid.cardCount) {{
     throw new Error(
-      'the single table must carry exactly one title-bar rate control covering every group, saw ' +
-        dashGrid.rateSelects,
+      'the overview must render one table per card: ' +
+        JSON.stringify({{ cards: dashGrid.cardCount, tables: dashGrid.tableCount }}),
     );
+  }}
+  if (dashGrid.pageRates !== 1) {{
+    throw new Error(
+      'the overview must carry exactly one page-level rate control covering every card, saw ' +
+        dashGrid.pageRates,
+    );
+  }}
+  if (dashGrid.cardRates !== 0) {{
+    throw new Error('a card body must not carry its own rate control');
   }}
   if (!(dashGrid.cap > 0)) {{
     throw new Error('could not resolve --ak-col-status: ' + JSON.stringify(dashGrid.capRaw));
@@ -13638,29 +13831,38 @@ try {{
     throw new Error('the dashboard must not render an 应用 column: ' + JSON.stringify(dashGrid.labels));
   }}
   ok(
-    'review: one table, one title-bar rate control for all ' + dashGrid.groups +
-      ' groups, status column ' + dashGrid.statusWidth.toFixed(1) + 'px ≤ resolved ' +
-      dashGrid.capRaw + ' (' + dashGrid.cap.toFixed(1) + 'px), no 应用 column',
+    'review: ' + dashGrid.cardCount + ' cards, one page-level rate control, status column ' +
+      dashGrid.statusWidth.toFixed(1) + 'px ≤ resolved ' + dashGrid.capRaw + ' (' +
+      dashGrid.cap.toFixed(1) + 'px), no 应用 column',
   );
 
   // The same-named columns must not move between the dashboard and an app
   // overview (webui-visual-system: 程序表列宽跨路由一致).
   const compareApp = await page.evaluate(() => {{
-    const root = document.querySelector('ak-app').shadowRoot.querySelector('ak-dashboard')
-      .shadowRoot.querySelector('ak-program-table').shadowRoot;
-    const body = root.querySelector('tbody[data-group]:not([data-group="standalone"])');
-    return body ? body.getAttribute('data-group') : null;
+    const cards = [
+      ...document.querySelector('ak-app').shadowRoot.querySelector('ak-dashboard')
+        .shadowRoot.querySelectorAll('ak-app-card'),
+    ];
+    for (const c of cards) {{
+      const app = c.shadowRoot.querySelector('.card').getAttribute('data-app');
+      if (app && app !== 'standalone') return app;
+    }}
+    return null;
   }});
-  if (!compareApp) throw new Error('the dashboard rendered no app group to compare against');
+  if (!compareApp) throw new Error('the dashboard rendered no app card to compare against');
   await page.evaluate((app) => {{
     history.pushState({{}}, '', '/app/' + encodeURIComponent(app));
     window.dispatchEvent(new PopStateEvent('popstate'));
   }}, compareApp);
   await page.waitForFunction(() =>
     !!document.querySelector('ak-app')?.shadowRoot?.querySelector('ak-app-overview')
-      ?.shadowRoot?.querySelector('ak-program-table'),
+      ?.shadowRoot?.querySelector('ak-app-card')
+      ?.querySelector('ak-program-table'),
   );
   const appGrid = await readGrid();
+  if (appGrid.cardApp !== compareApp) {{
+    throw new Error('the app overview must render the selected app card, got ' + appGrid.cardApp);
+  }}
   if (JSON.stringify(dashGrid.cols) !== JSON.stringify(appGrid.cols)) {{
     throw new Error(
       'the two routes must render the same columns in the same order: ' +

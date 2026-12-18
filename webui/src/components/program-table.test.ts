@@ -10,7 +10,8 @@ import './program-table.js'
 import { AkProgramTable, type ProgramSelectDetail } from './program-table.js'
 import type { AkActionMenu } from './action-menu.js'
 import type { ConsoleStore } from '../lib/store.js'
-import type { ProgramInfo } from '../lib/types.js'
+import type { MetricsHistoryDoc, ProgramInfo } from '../lib/types.js'
+import type { AkRateWindow } from './rate-window.js'
 
 function program(name: string, overrides: Partial<ProgramInfo> = {}): ProgramInfo {
   return {
@@ -77,6 +78,20 @@ async function openMenuByRowClick(
   return { prevented }
 }
 
+/** The shared switch inside a plain-mode table's title bar. */
+function rateControl(el: AkProgramTable): HTMLInputElementLike {
+  const host = el.shadowRoot!.querySelector('ak-rate-window') as AkRateWindow | null
+  expect(host).not.toBeNull()
+  const select = host!.shadowRoot!.querySelector('ak-select.rate-select')
+  expect(select).not.toBeNull()
+  return select as unknown as HTMLInputElementLike
+}
+
+interface HTMLInputElementLike {
+  value: string
+  dispatchEvent(e: Event): boolean
+}
+
 function menuEl(el: AkProgramTable): AkActionMenu {
   return el.shadowRoot!.querySelector('ak-action-menu')!
 }
@@ -133,57 +148,63 @@ describe('program-table', () => {
     expect(headers(plain)).toEqual(expected)
     plain.remove()
 
-    // Grouped (dashboard) mode reuses the same header row.
-    const grouped = await mount({
-      programs: [],
-      groups: [{ app: 'demo', programs: [program('web')] }],
-    })
-    expect(headers(grouped)).toEqual(expected)
-    expect(grouped.shadowRoot!.querySelectorAll('thead th')).toHaveLength(9)
-    grouped.remove()
+    // Card mode (an app card's body) reuses the same header row.
+    const card = await mount({ card: true })
+    expect(headers(card)).toEqual(expected)
+    expect(card.shadowRoot!.querySelectorAll('thead th')).toHaveLength(9)
+    card.remove()
   })
 
-  it('groups rows into one table with a title row per app (no forged app name)', async () => {
-    const el = await mount({
-      programs: [],
-      groups: [
-        {
-          app: 'demo',
-          desc: '面向顾客的前端',
-          programs: [program('web'), program('api')],
-        },
-        { app: '', desc: null, programs: [program('agent', { app: '', standalone: true })] },
-      ],
-    })
-    // One table for every group (webui-ui: 单张程序总表).
+  it('renders the body alone in card mode (no panel chrome, no title bar)', async () => {
+    const el = await mount({ card: true })
+    // The app card supplies the surface and the head; the body adds neither
+    // (design D7: 不渲染表头工具条).
+    expect(el.shadowRoot!.querySelector('.panel')).toBeNull()
+    expect(el.shadowRoot!.querySelector('.table-head')).toBeNull()
+    expect(el.shadowRoot!.querySelector('ak-select')).toBeNull()
     expect(el.shadowRoot!.querySelectorAll('table')).toHaveLength(1)
-    const groupRows = [...el.shadowRoot!.querySelectorAll('tbody tr.group-row')]
-    expect(groupRows).toHaveLength(2)
-    // Title rows carry the app name + program count; the standalone group is
-    // titled 散装程序 and never invents an app name.
-    expect(groupRows.map((r) => r.querySelector('.group-title')!.textContent)).toEqual([
-      'demo',
-      '散装程序',
-    ])
-    expect(groupRows.map((r) => r.querySelector('.group-count')!.textContent?.trim())).toEqual([
-      '2 个程序',
-      '1 个程序',
-    ])
-    // The declared desc rides the hover hint of the title row only.
-    expect(groupRows[0]!.getAttribute('title')).toBe('demo — 面向顾客的前端')
-    expect(groupRows[1]!.getAttribute('title')).toBe('散装程序')
-    // No app column anywhere.
-    const labels = headers(el)
-    expect(labels).not.toContain('应用')
-    expect(el.shadowRoot!.querySelectorAll('td.app-cell')).toHaveLength(0)
-    // Rows keep their hooks and stay inside their group's tbody.
-    const bodies = [...el.shadowRoot!.querySelectorAll('tbody')]
-    expect(
-      bodies.map((b) =>
-        [...b.querySelectorAll('tr[data-program]')].map((r) => r.getAttribute('data-program')),
-      ),
-    ).toEqual([['web', 'api'], ['agent']])
+    // The row hooks the cards rely on are untouched, and no app column is
+    // rendered (webui-ui: 不渲染冗余应用列).
+    const row = el.shadowRoot!.querySelector('tbody tr[data-program]')!
+    expect(row.getAttribute('data-app')).toBe('demo')
+    expect(row.getAttribute('data-program')).toBe('web')
+    expect(row.querySelector('td.status ak-status-badge')).not.toBeNull()
+    expect(row.querySelector('td.ops .op-trigger')).not.toBeNull()
+    expect(headers(el)).not.toContain('应用')
     el.remove()
+  })
+
+  it('draws inline CPU and memory trends from history, and none without it', async () => {
+    const metrics: MetricsHistoryDoc = {
+      seq: 3,
+      step_ms: 1000,
+      system: { ts: [1, 2, 3], cpu: [1, 1, 1], mem_used: [1, 1, 1], mem_total: [2, 2, 2] },
+      programs: [
+        {
+          name: 'web',
+          ts: [1000, 2000, 3000],
+          cpu: [1, 2, 3],
+          mem: [4, 5, 6],
+          log_ts: [1000, 2000, 3000],
+          out: [0, 1, 2],
+          err: [0, 0, 0],
+        },
+      ],
+    }
+    const el = await mount({ card: true, metrics })
+    const sparks = [...el.shadowRoot!.querySelectorAll('tbody tr[data-program] ak-sparkline')]
+    // CPU + memory only: the log-rate columns stay values
+    // (webui-ui: 资源利用率与日志速率展示).
+    expect(sparks).toHaveLength(2)
+    expect(sparks.map((s) => s.getAttribute('data-empty'))).toEqual(['false', 'false'])
+    expect(sparks[0]!.getAttribute('data-points')).toBe('3')
+    el.remove()
+
+    // No history: no fabricated curve — the value cell keeps its placeholder.
+    const bare = await mount({ card: true, metrics: null })
+    expect(bare.shadowRoot!.querySelectorAll('ak-sparkline')).toHaveLength(0)
+    expect(cells(bare)[4]!.textContent?.trim()).toBe('12.3%')
+    bare.remove()
   })
 
   it('shows placeholders for absent metrics and keeps the restart count real', async () => {
@@ -274,7 +295,7 @@ describe('program-table', () => {
     const el = await mount()
     const stdout = () => cells(el)[6]!.textContent?.trim()
     expect(stdout()).toBe('2.0/s')
-    const select = el.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
+    const select = rateControl(el)
     expect(select.value).toBe('10')
     select.value = '60'
     select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
@@ -284,38 +305,30 @@ describe('program-table', () => {
     el.remove()
   })
 
-  it('drives every group from the one title-bar window in the single table', async () => {
-    const el = await mount({
-      programs: [],
-      groups: [
-        { app: 'alpha', programs: [program('web', { app: 'alpha' })] },
-        { app: 'beta', programs: [program('job', { app: 'beta' })] },
-      ],
-    })
+  it('follows the page-level window in card mode (a card carries no switch)', async () => {
+    const el = await mount({ card: true })
     const rates = (): (string | undefined)[] =>
       [...el.shadowRoot!.querySelectorAll('tbody tr[data-program]')].map(
         (tr) => tr.querySelectorAll('td')[6]!.textContent?.trim(),
       )
-    // One control covers the whole table (webui-ui: 单一控件覆盖全部分组).
-    expect(el.shadowRoot!.querySelectorAll('ak-select.rate-select')).toHaveLength(1)
-    expect(rates()).toEqual(['2.0/s', '2.0/s'])
-    const select = el.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
-    select.value = '60'
-    select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
+    // The one switch lives on the page / card head, not in the body
+    // (webui-ui: 卡片自身不带速率控件).
+    expect(el.shadowRoot!.querySelector('ak-rate-window')).toBeNull()
+    expect(rates()).toEqual(['2.0/s'])
+    window.dispatchEvent(new CustomEvent('ak-rate-window', { detail: 60 }))
     await el.updateComplete
-    // Every group re-reads the new window immediately.
-    expect(rates()).toEqual(['3.0/s', '3.0/s'])
+    expect(rates()).toEqual(['3.0/s'])
     el.remove()
   })
 
   it('keeps every table on the page on the same window', async () => {
     const first = await mount()
     const second = await mount()
-    const select = first.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
+    const select = rateControl(first)
     select.value = '1'
     select.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
     await Promise.all([first.updateComplete, second.updateComplete])
-    const mirror = second.shadowRoot!.querySelector('ak-select.rate-select') as unknown as HTMLElement & { value: string }
+    const mirror = rateControl(second)
     expect(mirror.value).toBe('1')
     expect(cells(second)[6]!.textContent?.trim()).toBe('1.0/s')
     first.remove()
@@ -612,12 +625,10 @@ describe('program-table', () => {
     ].map((c) => [c.getAttribute('data-col'), c.getAttribute('style')])
 
     const flat = await mount()
-    const grouped = await mount({
-      programs: [],
-      groups: [{ app: 'demo', programs: [program('web')] }],
-    })
-    // Dashboard (groups) and an app overview (flat) resolve the same widths.
-    expect(cols(grouped)).toEqual(cols(flat))
+    const card = await mount({ card: true })
+    // A card body and a plain table resolve the same widths: every card on
+    // the overview shares one column grid (webui-visual-system).
+    expect(cols(card)).toEqual(cols(flat))
     expect(cols(flat)).toHaveLength(9)
     // The name column absorbs the leftover width; the rest carry fixed tokens.
     expect(cols(flat)[0]).toEqual(['name', null])
@@ -637,7 +648,7 @@ describe('program-table', () => {
     expect(cssText).toMatch(/table\s*\{[^}]*table-layout:\s*fixed/)
     expect(cssText).toMatch(/table\s*\{[^}]*min-width:\s*var\(--ak-table-min/)
     flat.remove()
-    grouped.remove()
+    card.remove()
   })
 
   it('caps the status column and wraps/clamps a long reason with the full title', async () => {
