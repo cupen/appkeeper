@@ -11,7 +11,7 @@
 
 #### Scenario: app 扇出启动按既有排序
 
-- **WHEN** 执行 `ak start --app <name>` 且该 app 含多个程序
+- **WHEN** 执行 `ak start <name>/all` 且该 app 含多个程序
 - **THEN** 各程序按 priority 与 depends_on 排序规则依次启动，返回逐程序结果
 
 #### Scenario: 扇出 start 覆盖 user_stopped
@@ -21,7 +21,7 @@
 
 #### Scenario: 扇出停止按逆序
 
-- **WHEN** 执行 `ak stop --app <name>`
+- **WHEN** 执行 `ak stop <name>/all`
 - **THEN** 各程序按启动排序的逆序依次停止
 
 ### Requirement: signal 动作
