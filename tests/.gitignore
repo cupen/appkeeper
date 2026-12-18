@@ -1,0 +1,4 @@
+# runtime artifacts: local history only, never committed
+reports/
+.run/
+__pycache__/

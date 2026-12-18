@@ -5180,8 +5180,13 @@ mod tests {
             DeleteOutcome::Changed(removed) => {
                 assert!(!removed.contains("state_dir ="), "{removed}");
                 let v = config_effective_value(Some(&removed), "state_dir").unwrap();
+                // Documented platform defaults (see resolve_state_dir): root
+                // gets `/var/lib/appkeeper/<uid>`, non-root ends with
+                // `appkeeper` (XDG / ~/.local/state). The acceptance image runs
+                // the suite as root, so both shapes are valid here.
+                let root_default = format!("/var/lib/appkeeper/{}", effective_uid());
                 assert!(
-                    Path::new(&v).is_absolute() && v.ends_with("appkeeper"),
+                    Path::new(&v).is_absolute() && (v.ends_with("appkeeper") || v == root_default),
                     "the derived default is this environment's appkeeper state dir: {v:?}"
                 );
             }

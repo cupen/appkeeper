@@ -171,6 +171,17 @@ RUN mkdir -p /work /out
 # suite; any argument (e.g. `bash`) replaces it for interactive use.
 # profile.d keeps `bash -l` sessions on the same PATH as the entrypoint.
 RUN printf '%s\n' 'export PATH=/ak/cargo/bin:$PATH' > /etc/profile.d/appkeeper-test.sh
+
+# Acceptance harness needs `kill` as an executable: the e2e liveness checks
+# (pid_alive / signal_pid) spawn `kill` via PATH, and debian-slim only ships the
+# shell builtin. Kept as its own trailing layer so the pre-baked toolchain and
+# dependency cache above stay reusable.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends procps; \
+    rm -rf /var/lib/apt/lists/*; \
+    command -v kill
+
 COPY docker/entrypoint.sh /usr/local/bin/ak-test-entrypoint
 RUN chmod +x /usr/local/bin/ak-test-entrypoint
 ENTRYPOINT ["/usr/local/bin/ak-test-entrypoint"]

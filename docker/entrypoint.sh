@@ -9,6 +9,9 @@
 #
 # AK_TEST_STAGES selects a comma-separated subset (test,webui,e2e,bench).
 set -uo pipefail
+# Test workspaces live under /tmp and the identity scenarios drop to `nobody`
+# to write there; the default 022 mask would make those dirs unwritable.
+umask 000
 
 WORK="${AK_WORK_DIR:-/work}"
 OUT="${AK_OUT_DIR:-/out}"
