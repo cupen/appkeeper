@@ -2,8 +2,9 @@
 //
 // add-dev-webui 7.1/7.2: the console converges its entry points on the host
 // reported by `GET /api/mode`. `dev` hides registry-only entries (app/standalone
-// removal, pending/apply, log viewer) while keeping lifecycle controls and
-// custom actions; `daemon` and a failed probe keep the full console.
+// removal, pending/apply) while keeping lifecycle controls, custom actions and
+// the log viewer (dev-webui-program-logs 5.1); `daemon` and a failed probe keep
+// the full console.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AkAppOverview } from './views/app-overview.js'
@@ -149,7 +150,7 @@ describe('credential gate host hint (7.2)', () => {
 })
 
 describe('program detail host convergence (7.2)', () => {
-  it('dev keeps lifecycle/custom actions but replaces the log viewer', async () => {
+  it('dev keeps lifecycle/custom actions and the log viewer without a placeholder note', async () => {
     const el = document.createElement('ak-program-detail') as AkProgramDetail
     el.store = stubStore(doc([program()]), 'dev')
     el.app = 'demo'
@@ -160,11 +161,11 @@ describe('program detail host convergence (7.2)', () => {
     // Custom actions and the ⋯ lifecycle menu stay available.
     expect(el.shadowRoot!.querySelector('.actions')).not.toBeNull()
     expect(el.shadowRoot!.querySelector('.op-trigger')).not.toBeNull()
-    // No log capture in this host: the viewer is replaced by the explanation.
-    expect(el.shadowRoot!.querySelector('ak-log-viewer')).toBeNull()
-    expect(el.shadowRoot!.querySelector('.log-note')!.textContent).toContain(
-      'dev 模式不采集程序输出',
-    )
+    // The dev host captures output in memory: same log viewer as daemon, no
+    // explanation placeholder.
+    expect(el.shadowRoot!.querySelector('ak-log-viewer')).not.toBeNull()
+    expect(el.shadowRoot!.querySelector('.log-note')).toBeNull()
+    expect(el.shadowRoot!.textContent).not.toContain('dev 模式不采集程序输出')
   })
 
   it('dev hides the standalone removal entry', async () => {
@@ -187,6 +188,7 @@ describe('program detail host convergence (7.2)', () => {
     await settle(el)
     expect(el.shadowRoot!.querySelector('ak-log-viewer')).not.toBeNull()
     expect(el.shadowRoot!.querySelector('.log-note')).toBeNull()
+    expect(el.shadowRoot!.textContent).not.toContain('dev 模式不采集程序输出')
   })
 })
 

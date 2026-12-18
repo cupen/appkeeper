@@ -194,9 +194,10 @@ export interface StatusDoc {
 
 /**
  * Which host serves this console (`GET /api/mode`, add-dev-webui): `dev` is
- * the in-process `ak dev` host (no registry, no log capture), `daemon` the
- * normal supervisor. A probe failure or an unknown value MUST be treated as
- * `daemon` — the conservative default that hides nothing.
+ * the in-process `ak dev` host (no registry; logs are captured in memory and
+ * served like the daemon's), `daemon` the normal supervisor. A probe failure
+ * or an unknown value MUST be treated as `daemon` — the conservative default
+ * that hides nothing.
  */
 export type ConsoleMode = 'dev' | 'daemon'
 

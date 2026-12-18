@@ -73,10 +73,11 @@ function stubStore(
   p: ProgramInfo,
   running: (action: string) => boolean = () => false,
   series: ProgramSeries | null = null,
+  mode: 'daemon' | 'dev' = 'daemon',
 ) {
   const runAction = vi.fn().mockResolvedValue(null)
   const store = {
-    getSnapshot: () => ({ doc: doc(p), transport: 'live' as const }),
+    getSnapshot: () => ({ doc: doc(p), transport: 'live' as const, mode }),
     subscribe: () => () => {},
     start: () => {},
     isActionRunning: (_program: string, action: string) => running(action),
@@ -242,6 +243,30 @@ describe('ak-program-detail custom actions', () => {
     const link = internal.el.shadowRoot!.querySelector('.crumb')!
     expect(link.tagName.toLowerCase()).toBe('a')
     expect(link.textContent).toBe('demo')
+  })
+
+  it('renders the log viewer in dev mode too, without the old placeholder note (dev-webui-program-logs 5.1)', async () => {
+    const { store } = stubStore(program(), () => false, null, 'dev')
+    const el = document.createElement('ak-program-detail') as AkProgramDetail
+    el.store = store
+    el.app = 'demo'
+    el.program = 'web'
+    document.body.appendChild(el)
+    await el.updateComplete
+    await new Promise((r) => setTimeout(r, 0))
+    await el.updateComplete
+
+    const viewer = el.shadowRoot!.querySelector('ak-log-viewer')!
+    expect(viewer).not.toBeNull()
+    expect((viewer as unknown as { program: string }).program).toBe('web')
+    expect(el.shadowRoot!.querySelector('.log-note')).toBeNull()
+    expect(el.shadowRoot!.textContent).not.toContain('dev 模式不采集程序输出')
+
+    // The daemon-mode rendering stays identical.
+    document.body.innerHTML = ''
+    const daemon = await mount(program())
+    expect(daemon.el.shadowRoot!.querySelector('ak-log-viewer')).not.toBeNull()
+    expect(daemon.el.shadowRoot!.querySelector('.log-note')).toBeNull()
   })
 })
 
