@@ -721,8 +721,9 @@ SHALL 满足：
 - 保留单程序启停/重启按钮、列表行快捷操作与自定义动作入口（含动作结果面板）；
 - 隐藏 App 与散装程序移除入口，以及 pending 变更提示与 apply 操作；
 - 显示可见的 `DEV` 标识；
-- 进程详情的日志区域 SHALL NOT 展示日志查看器，改为说明「dev 模式不采集程序
-  输出，请在终端查看」。
+- 进程详情的日志区域 SHALL 展示与守护模式相同的日志查看器（out/err 切换、tail、
+  follow），MUST NOT 显示「dev 模式不采集程序输出」的说明，也 MUST NOT 增加 dev
+  专属提示或修饰。
 
 凭据失效提示 SHALL 指向从 `ak dev` 终端重新获取 URL（或重启 `ak dev`），MUST NOT
 提示执行 `ak webui`。
@@ -742,8 +743,13 @@ SHALL 满足：
 #### Scenario: dev 模式标注与日志说明
 
 - **WHEN** 进入 dev 模式的控制台并打开某程序详情
-- **THEN** 页面含 `DEV` 标识，日志区域显示「dev 模式不采集程序输出」的说明，
-  不显示日志查看器
+- **THEN** 页面含 `DEV` 标识，日志区域显示与 daemon 模式相同的日志查看器，
+  不出现「dev 模式不采集程序输出」的说明
+
+#### Scenario: dev 日志查看器可用
+
+- **WHEN** dev 模式下某程序已有 stdout/stderr 输出，用户在详情页切换流派并跟随
+- **THEN** 可分别查看 out 与 err 的历史行，follow 状态随新输出追加行
 
 #### Scenario: dev 模式凭据提示
 

@@ -318,23 +318,39 @@ MUST NOT 进入 spawn 失败的重试循环。`HOME` / `USER` / `LOGNAME` / `SHE
 
 ### Requirement: 输出与运行身份
 
-声明只有 1 个程序时，子进程的 stdout/stderr SHALL 直接继承 `ak dev` 的 stdio
-（不转发、不加前缀、不接管），子进程 MUST NOT 另建进程组——与 `ak dev` 同组，在
-终端里即前台进程组——以保留 TTY 检测与行缓冲语义。
+声明只有 1 个程序时：
 
-声明有多个程序时，两路输出 SHALL 按行转发，每行以 `[<程序名>] ` 前缀标识归属
-（与 `ak log` 多程序渲染一致）；不足一行的残留 SHALL 在程序退出时 flush。
+- 控制台开启（默认，即未传 `--no-webui`）下，子进程 stdout/stderr SHALL 经
+  `ak dev` 的管道采集：读到的原始字节流 SHALL 即时回显到终端（不加前缀），完整行
+  SHALL 进入该流的内存环形缓冲；子进程的 stdout/stderr MUST NOT 是终端（不检测到
+  TTY），stdin SHALL 仍继承终端。子进程 MUST NOT 另建进程组——与 `ak dev` 同组，
+  按 pid 停机——终端 Ctrl+C 仍同时送达子进程与 `ak dev`。
+- 控制台关闭（`--no-webui`）下，子进程的 stdout/stderr SHALL 直接继承 `ak dev` 的
+  stdio（不转发、不加前缀、不接管），子进程 MUST NOT 另建进程组，以保留 TTY 检测
+  与行缓冲语义。
+
+声明有多个程序时，两路输出 SHALL 经管道按行转发，每行以 `[<程序名>] ` 前缀标识
+归属（与 `ak log` 多程序渲染一致）；不足一行的残留 SHALL 在程序退出时 flush；
+控制台开启时每一行同时进入该程序对应流的内存环形缓冲。
 
 `ak dev` 自身的生命周期事件（starting / running / exited / restarting /
-unhealthy / stopping）SHALL 写 stderr，MUST NOT 混入程序 stdout。
+unhealthy / stopping）SHALL 写 stderr，MUST NOT 混入程序 stdout，MUST NOT 进入
+控制台的程序日志。
 
 本模式不写日志文件：声明中的 `log` 表（`max_size` / `keep`）SHALL 被忽略，
 并在出现时于 stderr 打印一次说明。声明中的自定义 action SHALL 被忽略、MUST NOT
 被执行，并在出现时于 stderr 打印一次说明。
 
+#### Scenario: 单程序默认管道采集并回显
+
+- **WHEN** 声明只有一个程序且执行不带 `--no-webui` 的 `ak dev`，该程序向 stdout
+  写入内容
+- **THEN** 输出原样即时出现在终端且不带 `[name] ` 前缀，子进程的 stdout 不是
+  TTY，同时这些行可从控制台的日志查询读到
+
 #### Scenario: 单程序直通 stdio
 
-- **WHEN** 声明只有一个程序且其向 stdout 写入带颜色的输出
+- **WHEN** 声明只有一个程序且执行 `ak dev --no-webui`
 - **THEN** 输出原样出现在终端，未加 `[name] ` 前缀，子进程仍检测到 TTY
 
 #### Scenario: 多程序逐行加前缀
@@ -346,7 +362,7 @@ unhealthy / stopping）SHALL 写 stderr，MUST NOT 混入程序 stdout。
 
 - **WHEN** 某程序启动后崩溃并进入重启退避
 - **THEN** starting/exited/restarting 事件出现在 stderr，程序的 stdout 中不含
-  这些事件
+  这些事件，控制台的程序日志中也不含这些事件
 
 #### Scenario: 日志表被忽略
 
@@ -500,16 +516,18 @@ NOT 启动指标采样，其投影的指标字段保持为空/零且 MUST NOT �
 打印带 `?token=` 引导参数的 URL。控制台 SHALL 随 `ak dev` 退出而关闭，MUST NOT
 写任何文件、MUST NOT 注册应用、MUST NOT 改变 `ak dev` 的退出码。
 
-控制台 SHALL 提供读能力（概览、程序列表与详情、WebSocket 状态快照）、程序级
-控制（start / stop / restart，语义见「dev 程序控制与自定义动作」）与声明中定义的
-自定义动作。控制台后端 SHALL 复用守护形态的路由、投影与推送实现，仅按宿主关闭
-注册表与日志相关端点。控制台 MUST NOT 提供移除应用/程序、apply 或 pending 操作：
-dev 没有注册记录与暂存变更，这类请求 SHALL 被明确拒绝。状态数据 SHALL 来自本次
-dev 运行的 Supervisor 实例（各程序 state / pid / 重启次数 / 最近退出原因 /
-command / work_dir / 动作表），且使用与守护控制台相同的投影字段形状。
+控制台 SHALL 提供读能力（概览、程序列表与详情、程序日志、WebSocket 状态快照与
+日志订阅）、程序级控制（start / stop / restart，语义见「dev 程序控制与自定义
+动作」）与声明中定义的自定义动作。控制台后端 SHALL 复用守护形态的路由、投影与
+推送实现，仅按宿主关闭注册表相关端点。控制台 MUST NOT 提供移除应用/程序、apply
+或 pending 操作：dev 没有注册记录与暂存变更，这类请求 SHALL 被明确拒绝。状态
+数据 SHALL 来自本次 dev 运行的 Supervisor 实例（各程序 state / pid / 重启次数 /
+最近退出原因 / command / work_dir / 动作表），且使用与守护控制台相同的投影字段
+形状。
 
-本版控制台 SHALL NOT 采集或展示程序输出（日志查看为后续变更）；单程序直通 stdio
-的既有行为 MUST NOT 改变。
+控制台 SHALL 采集并展示本次运行程序的 stdout/stderr 日志（仅内存、不落盘，见
+「dev 程序日志仅存内存环形缓冲」与「dev 控制台的日志查看」）；单程序在控制台
+开启时改走管道采集（见「输出与运行身份」）。
 
 #### Scenario: 默认伺服并打印引导 URL
 
@@ -521,6 +539,11 @@ command / work_dir / 动作表），且使用与守护控制台相同的投影�
 
 - **WHEN** 连续两次执行 `ak dev`
 - **THEN** 两次监听的端口与 token 均可能不同，旧 URL 不能访问新实例
+
+#### Scenario: 控制台查看程序日志
+
+- **WHEN** 默认 `ak dev` 中单程序向 stdout 写入内容，用户打开该程序详情
+- **THEN** 日志查看器显示这些行，并可 follow 程序随后输出的新行
 
 #### Scenario: 控制台执行程序控制与自定义动作
 
@@ -628,3 +651,49 @@ SHALL 跳过打开、保留 URL 输出，并在终端给出一行说明未打开
   `--no-open` / `--no-webui` 的 `ak dev`
 - **THEN** 终端仍打印带 token 的控制台 URL，并另给出一行提示说明未检测到图形会话、
   未打开浏览器；不启动任何 launcher，程序继续运行，退出码不受影响
+
+### Requirement: dev 程序日志仅存内存环形缓冲
+
+`ak dev` SHALL 为每个程序的 stdout 与 stderr 各保留一份有界内存环形缓冲（上限
+沿用 daemon `log_buffer_lines` 的默认值，不新增 dev 配置键），作为控制台日志查看
+的唯一来源。缓冲 SHALL 跨程序重启累积，随 `ak dev` 退出清空。`ak dev` MUST NOT
+为程序输出创建、写入或轮转任何日志文件，MUST NOT 在 `app_dir` / `state_dir` /
+`log_dir` 下产生文件或目录变化。
+
+#### Scenario: 历史 tail 来自内存
+
+- **WHEN** 某程序向 stdout 输出多行后请求最近 N 行日志
+- **THEN** 返回最近 N 行，且不包含 `ak dev` 的生命周期事件
+
+#### Scenario: 重启后缓冲累积
+
+- **WHEN** 程序崩溃并被 `ak dev` 重启后再次输出
+- **THEN** 缓冲中仍保留重启前的行，新行追加在后
+
+#### Scenario: 实时 follow 推送新行
+
+- **WHEN** 控制台处于日志 follow 状态时程序输出新行
+- **THEN** 新行在进入环形缓冲的同时推送给客户端
+
+#### Scenario: 退出即清空
+
+- **WHEN** 一次 `ak dev` 结束并启动新的 `ak dev` 实例
+- **THEN** 新实例看不到上一次运行的程序日志
+
+### Requirement: dev 控制台的日志查看
+
+`ak dev` 的控制台 SHALL 提供程序日志查看：按程序与流（out/err）查询历史 tail 并
+follow 新行，语义与守护控制台一致。日志 SHALL 来自本次 dev 实例的内存环形缓冲，
+MUST NOT 读取日志文件；`--no-webui` 时不伺服控制台，不要求采集日志。
+
+#### Scenario: 控制台查看单程序日志
+
+- **WHEN** 默认 `ak dev` 的单程序向 stdout 与 stderr 各写入内容，用户打开该程序
+  详情
+- **THEN** 日志查看器分别可读到 out 与 err 两流的内容
+
+#### Scenario: 日志查看不要求落盘
+
+- **WHEN** 在默认 `ak dev` 中查看日志并使其 follow
+- **THEN** 日志可见且跟随更新，声明目录与 `app_dir` / `state_dir` / `log_dir`
+  均无日志文件产生
