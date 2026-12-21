@@ -337,8 +337,9 @@ MUST NOT 进入 spawn 失败的重试循环。`HOME` / `USER` / `LOGNAME` / `SHE
 unhealthy / stopping）SHALL 写 stderr，MUST NOT 混入程序 stdout，MUST NOT 进入
 控制台的程序日志。
 
-本模式不写日志文件：声明中的 `log` 表（`max_size` / `keep`）SHALL 被忽略，
-并在出现时于 stderr 打印一次说明。声明中的自定义 action SHALL 被忽略、MUST NOT
+本模式不写日志文件：声明中 `log` 表的轮转字段（`max_size` / `keep`）SHALL 被忽略，
+并在出现时于 stderr 打印一次说明；`log.buffer_size` 仍 SHALL 作为内存缓冲的字节
+上限生效（见「dev 程序日志仅存内存环形缓冲」）。声明中的自定义 action SHALL 被忽略、MUST NOT
 被执行，并在出现时于 stderr 打印一次说明。
 
 #### Scenario: 单程序默认管道采集并回显
@@ -654,11 +655,13 @@ SHALL 跳过打开、保留 URL 输出，并在终端给出一行说明未打开
 
 ### Requirement: dev 程序日志仅存内存环形缓冲
 
-`ak dev` SHALL 为每个程序的 stdout 与 stderr 各保留一份有界内存环形缓冲（上限
-沿用 daemon `log_buffer_lines` 的默认值，不新增 dev 配置键），作为控制台日志查看
-的唯一来源。缓冲 SHALL 跨程序重启累积，随 `ak dev` 退出清空。`ak dev` MUST NOT
-为程序输出创建、写入或轮转任何日志文件，MUST NOT 在 `app_dir` / `state_dir` /
-`log_dir` 下产生文件或目录变化。
+`ak dev` SHALL 以内存字节预算为每个程序保留 stdout 与 stderr 的最近日志（两流
+共享同一预算；默认 2MB = 2×1024² 字节，可由声明 `log.buffer_size` 覆盖，`-c` 的
+`[app-default]` 可提供默认），作为控制台日志查看的唯一来源。预算按日志文本 UTF-8
+字节计数；缓冲 SHALL 跨程序重启累积，随 `ak dev` 退出清空。`ak dev` MUST NOT 为
+程序输出创建、写入或轮转任何日志文件，MUST NOT 在 `app_dir` / `state_dir` /
+`log_dir` 下产生文件或目录变化。超限淘汰与超长行截断 SHALL 与 log-management 的
+字节预算语义一致（dev 无磁盘文件，终端回显仍保留完整原文）。
 
 #### Scenario: 历史 tail 来自内存
 
@@ -679,6 +682,16 @@ SHALL 跳过打开、保留 URL 输出，并在终端给出一行说明未打开
 
 - **WHEN** 一次 `ak dev` 结束并启动新的 `ak dev` 实例
 - **THEN** 新实例看不到上一次运行的程序日志
+
+#### Scenario: dev 默认字节预算
+
+- **WHEN** 声明未设置 `log.buffer_size`，某程序的 out+err 合计输出超过 2×1024² 字节
+- **THEN** 该程序的内存缓冲保留文本不超过 2×1024² 字节（两流合计），保留最新内容
+
+#### Scenario: dev 声明覆盖预算
+
+- **WHEN** 声明中 `web` 写 `log.buffer_size = "1MB"`、`api` 未写
+- **THEN** `web` 的 out+err 合计预算为 1×1024² 字节，`api` 仍为默认 2×1024² 字节
 
 ### Requirement: dev 控制台的日志查看
 
