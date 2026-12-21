@@ -156,13 +156,16 @@ env 以免泄露凭据）。已设置 `RUST_LOG` 时总是启用日志，且 `RU
 应用/散装程序、pending 提示与 apply 入口不可用（页面也不展示），顶部显示
 `DEV` 标识。
 
-**程序日志（仅内存）**：默认 `ak dev` 为每个程序的 out/err 各保留一份有界
-内存环形缓冲（容量沿用守护的 `daemon.log_buffer_lines`，默认 1000 行），控制台
-的进程详情可查看历史 tail 并 follow 新行；缓冲跨程序重启累积，随 `ak dev` 退出
-即清空。`ak dev` 仍然零落盘：不为程序输出创建、写入或轮转任何日志文件，声明里的
-`log` 表被忽略并在 stderr 提示一次。`--no-webui` 不伺服控制台，单程序保留继承
-终端 stdio（TTY）；默认（控制台开启）下单程序 stdout/stderr 走管道、不再是 TTY，
-但输出仍实时回显到当前终端（单程序原始字节无前缀，多程序逐行 `[名] ` 前缀）。
+**程序日志（仅内存）**：默认 `ak dev` 为每个程序的 stdout 与 stderr 共享一份
+有界内存日志缓冲，按日志文本的 UTF-8 字节计数，默认上限 2MB，可由声明里的
+`log.buffer_size`（或 `-c` 的 `[app-default] log.buffer_size`）覆盖；超限时淘汰
+最旧整行，单行超限只保留行首合法 UTF-8 前缀。控制台的进程详情可查看历史 tail
+并 follow 新行；缓冲跨程序重启累积，随 `ak dev` 退出即清空。`ak dev` 仍然零落盘：
+不为程序输出创建、写入或轮转任何日志文件，声明里的轮转字段（`log.max_size` /
+`log.keep`）被忽略并在出现时于 stderr 提示一次（`log.buffer_size` 仍生效）。
+`--no-webui` 不伺服控制台，单程序保留继承终端 stdio（TTY）；默认（控制台开启）
+下单程序 stdout/stderr 走管道、不再是 TTY，但输出仍实时回显到当前终端（单程序
+原始字节无前缀，多程序逐行 `[名] ` 前缀）。
 声明动作的输出不进程序日志：完整结果在控制台的动作结果面板查看，终端侧仅在带
 `-v` / `RUST_LOG` 时能看到内部生命周期日志。
 
@@ -232,6 +235,8 @@ state_dir = "/srv/appkeeper/state"  # 持久状态目录（unless-stopped 用户
 app_dir = "app.d"                   # 注册目录（相对 daemon 配置所在目录）
 # socket = "tcp://127.0.0.1:7310"   # 缺省本地 IPC：/run/appkeeper/<uid>/ak.sock
 # auth_token = "<随机串>"           # 仅 tcp:// 形态必配，路径形态拒绝
+log_buffer_size = "2MB"             # 每程序 out/err 共享内存日志缓冲的全局默认字节预算
+                                    # （缺省 2MB；旧键 log_buffer_lines 已移除）
 
 [app-default]
 restart = "always"                  # 全体应用的默认策略
@@ -250,7 +255,19 @@ desc = "订单接口"                   # 可选；程序级展示文本，优�
 restart = "on-failure"
 depends_on = ["db"]                 # 依赖编排；可跨应用（程序名全局唯一）
 health_check = "http://127.0.0.1:8000/health"  # http(s):// | tcp://host:port | exec 命令
+log = { max_size = "10MB", keep = 3, buffer_size = "1MB" }
+                                    # buffer_size：该程序 out+err 共享的字节预算（缺省取
+                                    # daemon.log_buffer_size / 内置 2MB；按程序覆盖生效）
+
+[program.db]                        # 被 api 依赖的最小声明
+command = "sleep 3600"
+restart = "always"
 ```
+
+控制面与 Web 控制台的项目投影携带只读字段 `log_buffer_bytes`：`daemon` 上为
+全局默认字节数，每个程序上为该程序生效的字节上限（含 `log.buffer_size` 覆盖）。
+旧投影字段 `log_buffer_lines` 已移除；控制台日志工具栏据此显示保留行数与该程序
+生效的字节上限。
 
 CLI 旗标对应：`compose --name/--desc`，`compose up` 仅 `--name`（desc 随声明
 文件生效），`run` 的 `--name/--desc`（写进散装记录）。

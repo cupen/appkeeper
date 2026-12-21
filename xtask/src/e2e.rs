@@ -79,6 +79,11 @@
 //!   console: the pending badge appears after a disk edit, "Apply 此应用"
 //!   (app-scope) confirms and applies, the result text renders, and a second
 //!   app's pending is untouched by the scoped apply.
+//! - byte-budget pass (byte-budget-log-buffer): an isolated daemon proves the
+//!   shared out+err byte budget end to end — daemon/program
+//!   `log_buffer_bytes` projections, cross-stream oldest-first eviction,
+//!   overlong-line UTF-8 truncation in tail/follow while the disk files keep
+//!   the full original lines.
 //! - windows service pass (Windows + admin only, add-windows-service-registration):
 //!   `daemon install --name ak-xtask-e2e-<pid> --desc e2e --now` against a throwaway
 //!   config, read the registration back through the windows-service crate
@@ -1507,7 +1512,7 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         "log_dir",
         "monitor_interval",
         "socket",
-        "log_buffer_lines",
+        "log_buffer_size",
         "app_dir",
     ] {
         expect(
@@ -1552,6 +1557,14 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     let sample = dir.join("app.d/example.toml.sample");
     expect(sample.is_file(), "example.toml.sample is created")?;
     expect(out.contains("next:"), "init prints the next-step hint")?;
+    expect(
+        text.contains("log_buffer_size = \"2MB\""),
+        "the template renders log_buffer_size with the built-in default 2MB",
+    )?;
+    expect(
+        !text.contains("log_buffer_lines"),
+        "the removed line-based buffer key is not rendered",
+    )?;
 
     step("K2. config --get: defaults for unset keys, bare value / key=value");
     let out = cli_cfg(bin, &cfg, &["config", "--get", "socket"])?;
@@ -1568,6 +1581,15 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         out.contains("socket=/run/appkeeper/") && out.contains("log_level=info")
             || (cfg!(windows) && out.contains(r"socket=\\.\pipe\ak-")),
         &format!("multiple keys print key=value lines: {out:?}"),
+    )?;
+    // configuration「日志缓冲字节上限配置」: an unset key falls back to the
+    // built-in size string, not a made-up byte count.
+    let unset_buf = ws.root.join("cfgcmd-no-buffer.toml");
+    std::fs::write(&unset_buf, "[daemon]\nlog_level = \"info\"\n")?;
+    let out = cli_cfg(bin, &unset_buf, &["config", "--get", "log_buffer_size"])?;
+    expect(
+        out.trim() == "2MB",
+        &format!("an unset log_buffer_size prints the built-in 2MB default: {out:?}"),
     )?;
 
     step("K3. config --init refuses to overwrite an existing config");
@@ -1631,11 +1653,17 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     )?;
     let out = cli_cfg(bin, &cfg, &["config", "--get", "log_level"])?;
     expect(out.trim() == "debug", "log_level was written")?;
+    cli_cfg(bin, &cfg, &["config", "--set", "log_buffer_size=3MB"])?;
+    let out = cli_cfg(bin, &cfg, &["config", "--get", "log_buffer_size"])?;
+    expect(
+        out.trim() == "3MB",
+        &format!("the written size string round-trips through --get: {out:?}"),
+    )?;
 
     step("K5. --set keeps comments, key order and untouched values");
     std::fs::write(
         &cfg,
-        "# my header\n[daemon]\n# keep me\nlog_level = \"info\"\nlog_buffer_lines = 7 # count\nsocket = \"/tmp/old.sock\" # trailing\n",
+        "# my header\n[daemon]\n# keep me\nlog_level = \"info\"\nlog_buffer_size = \"7KB\" # count\nsocket = \"/tmp/old.sock\" # trailing\n",
     )?;
     cli_cfg(bin, &cfg, &["config", "--set", "socket=/tmp/new.sock"])?;
     let text = std::fs::read_to_string(&cfg)?;
@@ -1643,7 +1671,7 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         "# my header",
         "# keep me",
         "log_level = \"info\"",
-        "log_buffer_lines = 7 # count",
+        "log_buffer_size = \"7KB\" # count",
     ] {
         expect(
             text.contains(snippet),
@@ -1670,6 +1698,8 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         "foo=1",
         "log_level=verbose",
         "monitor_interval=0",
+        "log_buffer_size=0",     // must be > 0
+        "log_buffer_size=2TB",   // unknown unit
         "log_dir=relative/logs", // parses, fails whole-config validation
     ] {
         let (ok, code, _combined) = cli_try_cfg(bin, &cfg, &["config", "--set", bad])?;
@@ -1698,6 +1728,29 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     expect(
         std::fs::read_to_string(&cfg)? == before,
         "the removed-key sets left the file byte-identical",
+    )?;
+    // The old line-based log buffer key is refused by every config action
+    // and points at its replacement (configuration: 旧键被拒绝).
+    for action in [
+        vec!["config", "--set", "log_buffer_lines=2000"],
+        vec!["config", "--get", "log_buffer_lines"],
+        vec!["config", "--delete", "log_buffer_lines"],
+    ] {
+        let (ok, code, combined) = cli_try_cfg(bin, &cfg, &action)?;
+        expect(
+            !ok && code == 2,
+            &format!("{action:?} is refused for the removed buffer key: {code} {combined}"),
+        )?;
+        expect(
+            combined.contains("log_buffer_lines") && combined.contains("log_buffer_size"),
+            &format!(
+                "the error names the removal and the log_buffer_size replacement: {combined:?}"
+            ),
+        )?;
+    }
+    expect(
+        std::fs::read_to_string(&cfg)? == before,
+        "the removed buffer-key actions left the file byte-identical",
     )?;
     // tcp-control-endpoint: `auth_token` is a conditional key again. On a
     // path-form socket the write parses, but whole-config validation refuses
@@ -1733,6 +1786,19 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
         std::fs::read_to_string(&cfg)? == before,
         "the live config was untouched by the legacy checks",
     )?;
+    // The removed line-based log buffer key fails validate outright and names
+    // its replacement (configuration: 旧键被拒绝).
+    let legacy_buf = ws.root.join("cfgcmd-legacy-buffer.toml");
+    std::fs::write(&legacy_buf, "[daemon]\nlog_buffer_lines = 1000\n")?;
+    let (ok, _code, combined) = cli_try_cfg(bin, &legacy_buf, &["validate"])?;
+    expect(
+        !ok,
+        &format!("a daemon config with log_buffer_lines fails validate: {combined:?}"),
+    )?;
+    expect(
+        combined.contains("log_buffer_lines") && combined.contains("log_buffer_size"),
+        &format!("the validate error names the removed key and its replacement: {combined:?}"),
+    )?;
 
     step("K7. --set on a missing file is refused with the --init hint");
     let fresh = ws.root.join("cfgcmd-fresh.toml");
@@ -1758,7 +1824,7 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     let text = std::fs::read_to_string(&cfg)?;
     expect(!text.contains("socket ="), "the socket line is gone")?;
     expect(
-        text.contains("log_buffer_lines = 7 # count"),
+        text.contains("log_buffer_size = \"7KB\" # count"),
         "untouched keys survive the delete",
     )?;
 
@@ -1813,7 +1879,7 @@ fn config_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     let out = cli_cfg(bin, &cfg, &["config", "--get", "webui.listen"])?;
     expect(out.trim() == "127.0.0.1:19877", "get reads the section")?;
     let other = dir.join("daemon-empty.toml");
-    std::fs::write(&other, "[daemon]\nlog_buffer_lines = 500\n")?;
+    std::fs::write(&other, "[daemon]\nlog_buffer_size = \"500KB\"\n")?;
     let out = cli_cfg(bin, &other, &["config", "--get", "webui.listen"])?;
     expect(
         out.trim() == "127.0.0.1:9877",
@@ -10148,8 +10214,8 @@ console.log('BROWSER LAYOUT PASS OK');
 /// Real-browser checks for the log reader (task 7.2): ANSI SGR lines render as
 /// coloured text with no visible escape characters, in-buffer search highlights
 /// and jumps, copy yields plain text, download keeps the raw bytes under
-/// `<program>-<stream>-<timestamp>.log`, and the toolbar names the effective
-/// daemon buffer cap.
+/// `<program>-<stream>-<timestamp>.log`, and the projection/toolbar carry the
+/// program's effective byte budget (`log_buffer_bytes`).
 fn browser_log_pass(bin: &Path, ws: &Workspace) -> Result<()> {
     step("M. browser log reading: ANSI colours, search, copy and download");
     if !cfg!(unix) {
@@ -10171,6 +10237,7 @@ restart = "always"
 command = 'sh'
 args = ['-c', "while true; do printf '\\033[32mGREEN\\033[0m plain text\\n'; printf 'err-line\\n' >&2; sleep 0.2; done"]
 startsecs = 0.2
+log = { buffer_size = "1MB" }
 "#,
     )?;
     cli(
@@ -10180,6 +10247,33 @@ startsecs = 0.2
     )?;
     cli(bin, ws, &["apply", "logread/all"])?;
     wait_running(ws, "log-a")?;
+    // Control-plane projection: daemon default bytes, the program override,
+    // and no legacy line-count field anywhere.
+    let status: serde_json::Value = serde_json::from_str(&api(ws, "/v1/status")?)?;
+    expect(
+        status["daemon"]["log_buffer_bytes"].as_u64() == Some(2 * 1024 * 1024),
+        &format!(
+            "daemon.log_buffer_bytes is the 2MB default: {}",
+            status["daemon"]
+        ),
+    )?;
+    expect(
+        status["daemon"].get("log_buffer_lines").is_none(),
+        "the legacy daemon.log_buffer_lines field is gone from /v1/status",
+    )?;
+    let log_a = status["programs"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["name"].as_str() == Some("log-a")))
+        .cloned()
+        .context("log-a in /v1/status")?;
+    expect(
+        log_a["log_buffer_bytes"].as_u64() == Some(1024 * 1024),
+        &format!("log-a projects its log.buffer_size override: {log_a}"),
+    )?;
+    expect(
+        log_a.get("log_buffer_lines").is_none(),
+        "the legacy program log_buffer_lines field is gone from /v1/status",
+    )?;
     let (launch, _token) = webui_launch_target(ws)?;
     let run = run_playwright_script(ws, "e2e-log-reading.mjs", log_reading_script(&launch));
     // The loop never exits on its own; stop it so later passes see no load.
@@ -10252,7 +10346,28 @@ try {{
   }}
   ok('ANSI SGR renders as colour; no escape characters are visible');
 
-  // -- buffer-cap note (design D5): the workspace daemon keeps 1000 lines ---
+  // -- projection: daemon default + the program override --------------------
+  const projection = await page.evaluate(async () => {{
+    const res = await fetch('/api/overview');
+    if (!res.ok) throw new Error('/api/overview answered ' + res.status);
+    return res.json();
+  }});
+  if (projection.daemon?.log_buffer_bytes !== 2 * 1024 * 1024) {{
+    throw new Error('daemon.log_buffer_bytes must be the 2MB default: ' + JSON.stringify(projection.daemon));
+  }}
+  if ('log_buffer_lines' in (projection.daemon ?? {{}})) {{
+    throw new Error('daemon.log_buffer_lines must be gone from the projection');
+  }}
+  const logA = (projection.programs ?? []).find((p) => p.name === 'log-a');
+  if (logA?.log_buffer_bytes !== 1024 * 1024) {{
+    throw new Error('log-a must project its log.buffer_size override: ' + JSON.stringify(logA));
+  }}
+  if ('log_buffer_lines' in (logA ?? {{}})) {{
+    throw new Error('program log_buffer_lines must be gone from the projection');
+  }}
+  ok('projection carries daemon + program log_buffer_bytes (program override 1MB)');
+
+  // -- buffer-cap note: the program's effective byte budget -----------------
   const meta = await page.evaluate(() => {{
     const root = document
       .querySelector('ak-app')
@@ -10260,10 +10375,13 @@ try {{
       ?.shadowRoot?.querySelector('ak-log-viewer')?.shadowRoot;
     return root?.querySelector('.meta')?.textContent?.trim() ?? '';
   }});
-  if (!meta.includes('生效上限 1000 行') || !meta.includes('守护缓冲')) {{
-    throw new Error('the line-count note must name the effective daemon cap: ' + JSON.stringify(meta));
+  if (!meta.includes('缓冲上限 1.0 MB')) {{
+    throw new Error('the line-count note must name the program byte budget (1.0 MB): ' + JSON.stringify(meta));
   }}
-  ok('the toolbar names the effective daemon buffer cap (1000 lines)');
+  if (meta.includes('2.0 MB')) {{
+    throw new Error('the note must use the program override, not the daemon default: ' + JSON.stringify(meta));
+  }}
+  ok('the toolbar names the effective program buffer byte cap (1.0 MB)');
 
   // -- in-buffer search: highlight every match, then jump to a visible row --
   await page.evaluate(() => {{
@@ -16710,6 +16828,7 @@ async fn dev_ws_log_frames(
     program: &str,
     stream: &str,
     window: Duration,
+    trigger: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<Vec<Vec<u8>>> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -16731,6 +16850,14 @@ async fn dev_ws_log_frames(
     ws.send(Message::Binary(serde_json::to_vec(&action)?.into()))
         .await
         .context("send the subscribe action")?;
+    // Optional side effect once the subscription is on the wire (a marker
+    // file that releases a waiting program, so logs arrive after subscribe).
+    if let Some(trigger) = trigger {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            trigger();
+        });
+    }
     let deadline = tokio::time::Instant::now() + window;
     loop {
         let now = tokio::time::Instant::now();
@@ -17268,11 +17395,22 @@ fn dev_console_scenarios(
     );
     let log_proj = root.join("logproj");
     std::fs::create_dir_all(&log_proj).context("create the log scenario project")?;
+    let trunc_marker = log_proj.join("trunc.go");
+    let trunc_long = "你".repeat(10); // 30 bytes > the 24-byte budget
     std::fs::write(
         log_proj.join(DECLARATION_FILE),
-        "[program.emitter]\ncommand = \"sh\"\n\
-         args = [\"-c\", \"echo log-first; sleep 3; echo log-second; sleep 100000\"]\n\
-         startsecs = 0.0\nrestart = \"no\"\n",
+        format!(
+            "[program.emitter]\ncommand = \"sh\"\n\
+             args = [\"-c\", \"echo log-first; sleep 3; echo log-second; sleep 100000\"]\n\
+             startsecs = 0.0\nrestart = \"no\"\n\n\
+             [program.trunc]\ncommand = \"sh\"\n\
+             args = [\"-c\", 'while [ ! -f \"{m}\" ]; do sleep 0.05; done; echo old; \
+             sleep 0.2; echo {long}; sleep 100000']\n\
+             startsecs = 0.0\nrestart = \"no\"\n\
+             log = {{ buffer_size = \"24\" }}\n",
+            m = trunc_marker.display(),
+            long = trunc_long,
+        ),
     )?;
     let log_proj_s = log_proj.display().to_string();
     let mut log_dev = spawn_dev(
@@ -17326,6 +17464,7 @@ fn dev_console_scenarios(
         "emitter",
         "out",
         Duration::from_secs(5),
+        None,
     ))?;
     let mut log_text = String::new();
     for frame in &log_frames {
@@ -17347,6 +17486,83 @@ fn dev_console_scenarios(
     expect(
         log_text.find("log-first") < log_text.find("log-second"),
         &format!("tail precedes the followed line: {log_text:?}"),
+    )?;
+
+    step(
+        "DC5c. dev log follow under a 24-byte budget: the overlong UTF-8 line reaches WS follow and the tail as its 24-byte prefix while the terminal echo keeps the full line",
+    );
+    dev_wait_state(
+        &log_base,
+        &log_cookie,
+        "trunc",
+        "running",
+        Duration::from_secs(20),
+    )?;
+    let trunc_marker_bg = trunc_marker.clone();
+    let trigger: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = std::fs::write(&trunc_marker_bg, "go\n");
+    });
+    let trunc_frames = rt.block_on(dev_ws_log_frames(
+        log_port,
+        &log_cookie,
+        "trunc",
+        "out",
+        Duration::from_secs(5),
+        Some(trigger),
+    ))?;
+    let mut trunc_text = String::new();
+    for frame in &trunc_frames {
+        if let Some((name, stream, text)) = ws_log_frame(frame)
+            && name == "trunc"
+            && stream == 0
+        {
+            trunc_text.push_str(&text);
+        }
+    }
+    let trunc_prefix = "你".repeat(8); // 24 bytes, the largest valid prefix <= budget
+    expect(
+        trunc_text.contains(&trunc_prefix),
+        &format!("WS follow sees the 24-byte valid UTF-8 prefix: {trunc_text:?}"),
+    )?;
+    expect(
+        !trunc_text.contains(&trunc_long),
+        &format!("WS follow never sees the 30-byte original line: {trunc_text:?}"),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, body) = dev_http(
+            &log_base,
+            Some(&log_cookie),
+            "GET",
+            "/api/programs/trunc/logs?stream=out&tail=5",
+            None,
+        )?;
+        let lines = if code == 200 {
+            serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|doc| {
+                    doc["lines"].as_array().map(|a| {
+                        a.iter()
+                            .filter_map(|l| l.as_str().map(str::to_string))
+                            .collect::<Vec<String>>()
+                    })
+                })
+        } else {
+            None
+        };
+        if lines.as_deref() == Some(std::slice::from_ref(&trunc_prefix)) {
+            break;
+        }
+        expect(
+            Instant::now() < deadline,
+            &format!("the trunc tail never became the single 24-byte prefix: {code} {body}"),
+        )?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let echo = std::fs::read_to_string(root.join("dev-log.out")).unwrap_or_default();
+    expect(
+        echo.contains(&format!("[trunc] {trunc_long}")),
+        &format!("the terminal echo keeps the full overlong line: {echo:?}"),
     )?;
     log_dev.sigterm()?;
     let log_exit = log_dev.wait_exit(Duration::from_secs(20))?;
@@ -17739,6 +17955,360 @@ fn dev_console_scenarios(
     Ok(())
 }
 
+// -- byte-budget log buffer scenario group (byte-budget-log-buffer) ----------
+
+/// An isolated workspace with its own daemon, config, apps and log dir. The
+/// daemon sets a non-default global budget (4MB) so a program that declares
+/// no `log.buffer_size` proves the global key reaches the live ring.
+fn setup_byte_budget_workspace() -> Result<Workspace> {
+    let root = std::env::temp_dir().join(format!("ak-xtask-e2e-bytebudget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for d in ["apps", "logs", "state", "app-pass"] {
+        std::fs::create_dir_all(root.join(d)).context("create byte-budget workspace dirs")?;
+    }
+    let control_socket = control_socket_in(&root);
+    let log_dir = root.join("logs").to_string_lossy().replace('\\', "/");
+    let state_dir = root.join("state").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        root.join("daemon.toml"),
+        format!(
+            "[daemon]\nsocket = {socket}\nlog_dir = \"{log_dir}\"\nstate_dir = \"{state_dir}\"\n\
+             log_level = \"warn\"\nmonitor_interval = 0.3\napp_dir = \"apps\"\n\
+             log_buffer_size = \"4MB\"\n",
+            socket = socket_toml_value(&control_socket),
+        ),
+    )?;
+    Ok(Workspace {
+        root,
+        control_socket,
+        webui_port: 0,
+    })
+}
+
+/// The four programs of the byte-budget scenario: `tiny` interleaves 20-byte
+/// out/err lines under a 60-byte shared budget, `long` emits one overlong
+/// multibyte UTF-8 line under 64 bytes, `emitter` waits for a marker before
+/// emitting its 100-byte line (so follow can subscribe first), and `inherit`
+/// declares no budget at all.
+fn write_byte_budget_app(ws: &Workspace) -> Result<()> {
+    let pad = |tag: &str| format!("{tag}{}", "x".repeat(20 - tag.len()));
+    let tiny_script = format!(
+        "echo {e0} >&2; sleep 0.4; echo {o1}; sleep 0.4; echo {o2}; sleep 0.4; \
+         echo {o3}; sleep 0.4; echo {e9} >&2; sleep 30",
+        e0 = pad("e0"),
+        o1 = pad("o1"),
+        o2 = pad("o2"),
+        o3 = pad("o3"),
+        e9 = pad("e9"),
+    );
+    let long_text = "你".repeat(30);
+    let long_script = format!("echo old-line; sleep 0.2; echo {long_text}; sleep 30");
+    let go_marker = ws.root.join("emitter.go");
+    let emitter_script = format!(
+        "while [ ! -f \"{go}\" ]; do sleep 0.05; done; echo before; sleep 0.2; \
+         i=0; while [ $i -lt 100 ]; do printf A; i=$((i+1)); done; echo; sleep 30",
+        go = go_marker.display(),
+    );
+    let decl = ws.root.join("app-pass").join(DECLARATION_FILE);
+    std::fs::write(
+        &decl,
+        format!(
+            r#"[app]
+
+[program.tiny]
+command = "sh"
+args = ["-c", '{tiny_script}']
+startsecs = 0.0
+restart = "always"
+log = {{ buffer_size = "60" }}
+
+[program.long]
+command = "sh"
+args = ["-c", '{long_script}']
+startsecs = 0.0
+restart = "always"
+log = {{ buffer_size = "64" }}
+
+[program.emitter]
+command = "sh"
+args = ["-c", '{emitter_script}']
+startsecs = 0.0
+restart = "always"
+log = {{ buffer_size = "32" }}
+
+[program.inherit]
+command = "sh"
+args = ["-c", 'echo inherited; sleep 30']
+startsecs = 0.0
+restart = "always"
+"#
+        ),
+    )?;
+    link_registration(&decl, &ws.root.join("apps").join("bytes.toml"))?;
+    Ok(())
+}
+
+/// The byte-budget scenario group: its own daemon this pass spawns and shuts
+/// down itself.
+fn byte_budget_pass(bin: &Path) -> Result<()> {
+    if !cfg!(unix) {
+        println!("    (windows: the byte-budget log scenario needs sh; skipping)");
+        return Ok(());
+    }
+    let ws = setup_byte_budget_workspace()?;
+    write_byte_budget_app(&ws)?;
+    let mut daemon = spawn_daemon(bin, &ws)?;
+    let result = byte_budget_scenarios(bin, &ws);
+    shutdown_daemon(&ws, &mut daemon);
+    let _ = std::fs::remove_dir_all(&ws.root);
+    result
+}
+
+/// One program's projection entry from a status/programs document.
+fn projected_program<'a>(doc: &'a serde_json::Value, name: &str) -> Result<&'a serde_json::Value> {
+    doc["programs"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["name"].as_str() == Some(name)))
+        .with_context(|| format!("program {name:?} in the projection: {doc}"))
+}
+
+/// The in-memory tail of one stream via the control-plane log endpoint.
+fn log_tail(ws: &Workspace, program: &str, stream: &str) -> Result<Vec<String>> {
+    let body = api(
+        ws,
+        &format!("/v1/programs/{program}/logs?stream={stream}&tail=500"),
+    )?;
+    let doc: serde_json::Value = serde_json::from_str(&body)?;
+    Ok(doc["lines"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| l.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Poll until the in-memory tail of `program`/`stream` equals `want` exactly.
+fn wait_log_tail(ws: &Workspace, program: &str, stream: &str, want: &[String]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let lines = log_tail(ws, program, stream)?;
+        if lines == want {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            bail!("program[{program}] {stream} tail never became {want:?}; got {lines:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn byte_budget_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
+    let pad = |tag: &str| format!("{tag}{}", "x".repeat(20 - tag.len()));
+    let (e0, o1, o2, o3, e9) = (pad("e0"), pad("o1"), pad("o2"), pad("o3"), pad("e9"));
+
+    for name in ["tiny", "long", "emitter", "inherit"] {
+        wait_running(ws, name)?;
+    }
+
+    step(
+        "BB1. daemon.log_buffer_size (4MB) and per-program log.buffer_size project on /v1/status and /v1/programs",
+    );
+    let status: serde_json::Value = serde_json::from_str(&api(ws, "/v1/status")?)?;
+    let listed: serde_json::Value = serde_json::from_str(&api(ws, "/v1/programs")?)?;
+    expect(
+        status["daemon"]["log_buffer_bytes"].as_u64() == Some(4 * 1024 * 1024),
+        &format!(
+            "daemon.log_buffer_bytes is the parsed daemon global (4MB): {}",
+            status["daemon"]
+        ),
+    )?;
+    expect(
+        status["daemon"].get("log_buffer_lines").is_none(),
+        "the removed daemon.log_buffer_lines is not projected",
+    )?;
+    for (name, bytes) in [
+        ("tiny", 60u64),
+        ("long", 64),
+        ("emitter", 32),
+        ("inherit", 4 * 1024 * 1024),
+    ] {
+        for (surface, doc) in [("/v1/status", &status), ("/v1/programs", &listed)] {
+            let p = projected_program(doc, name)?;
+            expect(
+                p["log_buffer_bytes"].as_u64() == Some(bytes),
+                &format!("{surface} program {name} projects log_buffer_bytes {bytes}: {p}"),
+            )?;
+            expect(
+                p.get("log_buffer_lines").is_none(),
+                &format!("{surface} program {name} carries no legacy log_buffer_lines: {p}"),
+            )?;
+        }
+    }
+
+    step(
+        "BB2. out+err share one 60-byte budget: oldest whole lines are evicted across streams, disk keeps every line",
+    );
+    // Arrival order (0.4s apart): e0(err) -> o1(out) -> o2(out) -> o3(out) ->
+    // e9(err). The shared budget is 60 bytes of 20-byte lines, so the final
+    // entries are o2, o3, e9: e0 was evicted by the out lines and o1 by the
+    // later err line, proving the eviction queue spans both streams.
+    wait_log_tail(ws, "tiny", "out", &[o2.clone(), o3.clone()])?;
+    wait_log_tail(ws, "tiny", "err", &[e9.clone()])?;
+    let out_lines = log_tail(ws, "tiny", "out")?;
+    let err_lines = log_tail(ws, "tiny", "err")?;
+    let retained: usize = out_lines
+        .iter()
+        .chain(err_lines.iter())
+        .map(String::len)
+        .sum();
+    expect(
+        retained == 60,
+        &format!(
+            "the shared buffer retains 60 bytes across both streams, got {retained}: out={out_lines:?} err={err_lines:?}"
+        ),
+    )?;
+    let disk_out = wait_file_contains(
+        &ws.root.join("logs/tiny.out.log"),
+        &o3,
+        Duration::from_secs(10),
+    )?;
+    let disk_err = wait_file_contains(
+        &ws.root.join("logs/tiny.err.log"),
+        &e9,
+        Duration::from_secs(10),
+    )?;
+    for (line, where_) in [
+        (&o1, &disk_out),
+        (&o2, &disk_out),
+        (&o3, &disk_out),
+        (&e0, &disk_err),
+        (&e9, &disk_err),
+    ] {
+        expect(
+            where_.contains(line.as_str()),
+            &format!("the on-disk log keeps the full line {line:?}"),
+        )?;
+    }
+    expect(
+        !out_lines.iter().any(|l| l == &o1) && !err_lines.iter().any(|l| l == &e0),
+        "the evicted whole lines are gone from the memory buffer",
+    )?;
+
+    step(
+        "BB3. a line over budget keeps only its valid UTF-8 prefix in memory while the disk file keeps the original",
+    );
+    let long_text = "你".repeat(30); // 90 bytes > 64
+    let prefix = "你".repeat(21); // 63 bytes, the largest valid prefix <= 64
+    wait_log_tail(ws, "long", "out", &[prefix.clone()])?;
+    let disk_long = wait_file_contains(
+        &ws.root.join("logs/long.out.log"),
+        &long_text,
+        Duration::from_secs(10),
+    )?;
+    expect(
+        disk_long.contains("old-line"),
+        "the disk file keeps the earlier line the oversize line evicted in memory",
+    )?;
+    expect(
+        prefix.len() == 63,
+        &format!(
+            "the retained prefix is 63 bytes (a char boundary), got {}",
+            prefix.len()
+        ),
+    )?;
+
+    step(
+        "BB4. `ak log -f` follows the truncated line; the ring drops the earlier line while the disk file keeps the complete original",
+    );
+    let prefix_a = "A".repeat(32);
+    let full_a = "A".repeat(100);
+    let follow_path = ws.root.join("emitter.follow.out");
+    let follow_file = std::fs::File::create(&follow_path)?;
+    let mut follow = Command::new(bin)
+        .arg("--config")
+        .arg(ws.root.join("daemon.toml"))
+        .args(["log", "emitter", "--tail", "1", "-f"])
+        .stdout(Stdio::from(follow_file))
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn `ak log -f` for the byte-budget program")?;
+    let follow_result = (|| -> Result<()> {
+        // Let the follower connect (the program waits for its trigger file).
+        std::thread::sleep(Duration::from_millis(700));
+        expect(
+            matches!(follow.try_wait(), Ok(None)),
+            "`ak log -f` is still following before the trigger",
+        )?;
+        std::fs::write(ws.root.join("emitter.go"), "go\n")?;
+        let text = wait_file_contains(&follow_path, &prefix_a, Duration::from_secs(10))?;
+        expect(
+            !text.contains(&full_a),
+            &format!(
+                "follow receives the 32-byte prefix, never the original 100-byte line: {text:?}"
+            ),
+        )?;
+        wait_log_tail(ws, "emitter", "out", &[prefix_a.clone()])?;
+        let disk = wait_file_contains(
+            &ws.root.join("logs/emitter.out.log"),
+            &full_a,
+            Duration::from_secs(10),
+        )?;
+        expect(
+            disk.contains("before"),
+            "the disk file keeps the earlier line evicted from the ring",
+        )?;
+        Ok(())
+    })();
+    let _ = follow.kill();
+    let _ = follow.wait();
+    follow_result?;
+
+    step(
+        "BB5. an apply that reloads a new daemon global does not retrofit existing programs, while a program it creates takes the new global",
+    );
+    // A reload/apply changes `daemon.log_buffer_size` (4MB -> 8MB) and adds a
+    // program in the same batch. Existing programs keep their
+    // construction-time ring (4MB); the newly created program must inherit the
+    // freshly loaded global (8MB) — the budget each program's projection
+    // advertises.
+    let decl = ws.root.join("app-pass").join(DECLARATION_FILE);
+    let existing = std::fs::read_to_string(&decl)?;
+    std::fs::write(
+        &decl,
+        format!(
+            "{existing}\n[program.fresh]\ncommand = \"sleep 30\"\nstartsecs = 0.0\nrestart = \"no\"\n"
+        ),
+    )?;
+    let cfg_path = ws.root.join("daemon.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path)?;
+    std::fs::write(
+        &cfg_path,
+        cfg_text.replace("log_buffer_size = \"4MB\"", "log_buffer_size = \"8MB\""),
+    )?;
+    cli(bin, ws, &["apply"])?;
+    let status: serde_json::Value = serde_json::from_str(&api(ws, "/v1/status")?)?;
+    expect(
+        status["daemon"]["log_buffer_bytes"].as_u64() == Some(8 * 1024 * 1024),
+        &format!(
+            "the apply published the new daemon global (8MB): {}",
+            status["daemon"]
+        ),
+    )?;
+    let inherit = projected_program(&status, "inherit")?;
+    expect(
+        inherit["log_buffer_bytes"].as_u64() == Some(4 * 1024 * 1024),
+        &format!("an existing program keeps its construction-time budget: {inherit}"),
+    )?;
+    let fresh = projected_program(&status, "fresh")?;
+    expect(
+        fresh["log_buffer_bytes"].as_u64() == Some(8 * 1024 * 1024),
+        &format!("a program created by the applying reload takes the new global budget: {fresh}"),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn run(args: Args) -> Result<()> {
     let started = Instant::now();
     // The e2e drives the MANUAL-start path end to end. A harness that itself
@@ -17772,6 +18342,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
     // add-dev-webui: the embedded console of `ak dev`, also before the daemon
     // exists (the console must never borrow the control plane).
     dev_console_pass(&bin)?;
+    // byte-budget-log-buffer: its own isolated daemon proves the shared
+    // out+err byte budget, projections, truncation and follow end to end.
+    byte_budget_pass(&bin)?;
     let mut daemon = spawn_daemon(&bin, &ws)?;
     let result = (|| {
         cli_pass(&bin, &ws)?;

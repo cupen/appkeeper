@@ -110,7 +110,7 @@ function baseDoc(): StatusDoc {
       monitor_interval: 1,
       uptime_secs: 10,
       config_source: '/t',
-      log_buffer_lines: 1000,
+      log_buffer_bytes: 2 * 1024 * 1024,
     },
     pending: emptyPending(),
     programs: [program('alpha', 'web'), program('alpha', 'worker'), program('beta', 'job')],

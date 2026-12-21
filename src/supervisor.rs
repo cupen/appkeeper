@@ -1555,12 +1555,13 @@ impl Supervisor {
         {
             let mut st = self.state.lock().unwrap();
             let log_dir = config::resolve_path(&st.config.daemon.log_dir, &st.config_dir);
-            let ring_cap = st.config.daemon.log_buffer_lines;
+            let daemon_buffer = st.config.daemon.log_buffer_bytes();
             for app in &resolved {
                 for p in app.programs.clone() {
+                    let budget = effective_log_buffer_bytes(&p, daemon_buffer);
                     st.programs.insert(
                         p.name.clone(),
-                        ManagedProgram::new(p, log_dir.clone(), ring_cap),
+                        ManagedProgram::new(p, log_dir.clone(), budget),
                     );
                 }
             }
@@ -1590,21 +1591,23 @@ impl Supervisor {
     /// The caller (the dev entry point) renders the TOML.
     pub fn bootstrap_resolved(&self, app: ResolvedApp, capture: bool) -> Result<()> {
         let policy = self.host.policy();
-        let (log_dir, ring_cap) = match policy.program_storage {
-            ProgramStorage::Disk => {
-                let st = self.state.lock().unwrap();
-                (
-                    config::resolve_path(&st.config.daemon.log_dir, &st.config_dir),
-                    st.config.daemon.log_buffer_lines,
-                )
-            }
-            // No file sink; the ring is the console's only log source and
-            // shares the daemon's capacity setting (dev-webui-program-logs
-            // D4): `log_dir` stays empty and is never resolved or created.
-            ProgramStorage::None => {
-                let st = self.state.lock().unwrap();
-                (PathBuf::new(), st.config.daemon.log_buffer_lines)
-            }
+        // No file sink (dev): the ring is the console's only log source;
+        // `log_dir` stays empty and is never resolved or created. The global
+        // fallback differs by host: daemon -> configured `log_buffer_size`,
+        // dev -> the built-in 2MB (a dev run never reads the daemon key).
+        let (log_dir, default_buffer) = {
+            let st = self.state.lock().unwrap();
+            let log_dir = match policy.program_storage {
+                ProgramStorage::Disk => {
+                    config::resolve_path(&st.config.daemon.log_dir, &st.config_dir)
+                }
+                ProgramStorage::None => PathBuf::new(),
+            };
+            let default_buffer = match self.host {
+                Host::Daemon => st.config.daemon.log_buffer_bytes(),
+                Host::Dev => config::DEFAULT_LOG_BUFFER_BYTES,
+            };
+            (log_dir, default_buffer)
         };
         let ResolvedApp {
             name,
@@ -1636,8 +1639,9 @@ impl Supervisor {
             let mut st = self.state.lock().unwrap();
             for def in programs {
                 let program_name = def.name.clone();
+                let budget = effective_log_buffer_bytes(&def, default_buffer);
                 let program =
-                    ManagedProgram::new(def, log_dir.clone(), ring_cap).with_spawn_mode(mode);
+                    ManagedProgram::new(def, log_dir.clone(), budget).with_spawn_mode(mode);
                 st.programs.insert(program_name, program);
             }
             if !standalone {
@@ -2882,8 +2886,9 @@ impl Supervisor {
         let pid = {
             let mut st = self.state.lock().unwrap();
             let log_dir = config::resolve_path(&st.config.daemon.log_dir, &st.config_dir);
-            let ring_cap = st.config.daemon.log_buffer_lines;
-            let mut mp = ManagedProgram::new(resolved.programs[0].clone(), log_dir, ring_cap);
+            let daemon_buffer = st.config.daemon.log_buffer_bytes();
+            let budget = effective_log_buffer_bytes(&resolved.programs[0], daemon_buffer);
+            let mut mp = ManagedProgram::new(resolved.programs[0].clone(), log_dir, budget);
             if !spec.register_only {
                 mp.spawn();
             }
@@ -3055,7 +3060,7 @@ impl Supervisor {
         let pid = {
             let mut st = self.state.lock().unwrap();
             let log_dir = config::resolve_path(&st.config.daemon.log_dir, &st.config_dir);
-            let ring_cap = st.config.daemon.log_buffer_lines;
+            let daemon_buffer = st.config.daemon.log_buffer_bytes();
             // Stop and drop every process of the old definition (the record is
             // already the new one), then install the new program.
             let stale: Vec<String> = st
@@ -3069,7 +3074,8 @@ impl Supervisor {
                     old.stop();
                 }
             }
-            let mut mp = ManagedProgram::new(resolved.programs[0].clone(), log_dir, ring_cap);
+            let budget = effective_log_buffer_bytes(&resolved.programs[0], daemon_buffer);
+            let mut mp = ManagedProgram::new(resolved.programs[0].clone(), log_dir, budget);
             if !spec.register_only {
                 mp.spawn();
             }
@@ -3495,7 +3501,7 @@ impl Supervisor {
         {
             let mut st = self.state.lock().unwrap();
             let log_dir = config::resolve_path(&st.config.daemon.log_dir, &st.config_dir);
-            let ring_cap = st.config.daemon.log_buffer_lines;
+            let daemon_buffer = st.config.daemon.log_buffer_bytes();
             for pname in declaration_order(&resolved.programs) {
                 let Some(def) = resolved.programs.iter().find(|p| p.name == pname) else {
                     continue;
@@ -3515,14 +3521,16 @@ impl Supervisor {
                         program: pname.clone(),
                         reason,
                     });
+                    let budget = effective_log_buffer_bytes(def, daemon_buffer);
                     st.programs.insert(
                         pname.clone(),
-                        ManagedProgram::new(def.clone(), log_dir.clone(), ring_cap),
+                        ManagedProgram::new(def.clone(), log_dir.clone(), budget),
                     );
                     staged_programs.push(pname);
                     continue;
                 }
-                let mut mp = ManagedProgram::new(def.clone(), log_dir.clone(), ring_cap);
+                let budget = effective_log_buffer_bytes(def, daemon_buffer);
+                let mut mp = ManagedProgram::new(def.clone(), log_dir.clone(), budget);
                 mp.spawn();
                 waits.push(ComposeWait {
                     program: pname.clone(),
@@ -3878,7 +3886,12 @@ impl Supervisor {
         {
             let mut st = self.state.lock().unwrap();
             let log_dir = config::resolve_path(&st.config.daemon.log_dir, &st.config_dir);
-            let ring_cap = st.config.daemon.log_buffer_lines;
+            // Apply resolves programs against `new_config` (det.config); a
+            // daemon-global budget changed in the same apply must reach the
+            // newly created/rebuilt program objects. Existing unchanged
+            // programs are not rebuilt, so they keep their construction-time
+            // budget (no retroactive resize).
+            let daemon_buffer = new_config.daemon.log_buffer_bytes();
 
             // Apps no longer registered: stop and drop all their programs.
             // Standalone programs are kept while any standalone record still
@@ -4006,8 +4019,8 @@ impl Supervisor {
                                 old.is_running() || matches!(old.state(), ProgramState::Backoff);
                             let keep_stopped = old.user_stopped() && !was_alive;
                             old.stop();
-                            let mut np =
-                                ManagedProgram::new(def.clone(), log_dir.clone(), ring_cap);
+                            let budget = effective_log_buffer_bytes(def, daemon_buffer);
+                            let mut np = ManagedProgram::new(def.clone(), log_dir.clone(), budget);
                             if was_alive {
                                 np.spawn();
                             } else if keep_stopped {
@@ -4034,8 +4047,8 @@ impl Supervisor {
                             // (no → only registered; unless-stopped → unless a
                             // user-stop record exists). `--restart` starts it
                             // regardless.
-                            let mut np =
-                                ManagedProgram::new(def.clone(), log_dir.clone(), ring_cap);
+                            let budget = effective_log_buffer_bytes(def, daemon_buffer);
+                            let mut np = ManagedProgram::new(def.clone(), log_dir.clone(), budget);
                             let started = if restart
                                 || def.restart.pulls_up(st.user_stopped.contains(&def.name))
                             {
@@ -4910,6 +4923,14 @@ fn poll_startup(st: &SupervisorState, program: &str) -> Option<StartupOutcome> {
             }),
         },
     }
+}
+
+/// Effective in-memory log buffer budget for one program: the declared
+/// `log.buffer_size` (already merged/parsed into the resolved definition)
+/// wins; otherwise the daemon global `daemon.log_buffer_size` bytes. Fixed
+/// when the `ManagedProgram` is constructed (a reload does not resize it).
+fn effective_log_buffer_bytes(def: &ResolvedProgram, daemon_default: u64) -> u64 {
+    def.log_buffer_bytes.unwrap_or(daemon_default)
 }
 
 /// Per-program upper bound of the startup judgement (the app-level max lives
@@ -10167,18 +10188,23 @@ mod tests {
         }
     }
 
-    /// 3.1: the dev host's rings use `daemon.log_buffer_lines` (default 1000;
-    /// here 5 to observe eviction) and its log_dir stays empty/uncreated.
+    /// 3.1: the dev host's rings use the declared `log.buffer_size` (default
+    /// 2MB), never the daemon `log_buffer_size`, and its log_dir stays
+    /// empty/uncreated.
     #[cfg(unix)]
     #[test]
-    fn dev_ring_capacity_matches_the_projected_buffer_lines() {
+    fn dev_log_buffer_bytes_follow_declaration_and_builtin_default() {
         let dir = std::env::temp_dir().join(format!("ak-test-dev-cap-{}", unique_tag()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut config = dev_config_in(&dir);
-        config.daemon.log_buffer_lines = 5;
+        // A dev run must not read the daemon global key: even a value pinned
+        // on the in-process config is ignored in favor of the built-in 2MB.
+        config.daemon.log_buffer_size = "1MB".into();
         let sup = Supervisor::new_for(Host::Dev, config, &dir).unwrap();
-        let text = "[program.p]\ncommand='sleep 30'\nrestart='no'\nstartsecs=0.0\n";
+        let text = "[program.p]\ncommand='sleep 30'\nrestart='no'\nstartsecs=0.0\n\
+                    log = { buffer_size = \"30\" }\n\n\
+                    [program.q]\ncommand='sleep 30'\nrestart='no'\nstartsecs=0.0\n";
         let parsed = config::resolve_declaration_for_run(
             text,
             &dir,
@@ -10189,71 +10215,115 @@ mod tests {
         )
         .unwrap();
         sup.bootstrap_resolved(parsed.app, true).unwrap();
-        let ring = {
+        let (ring, p_budget, q_budget, p_log_dir) = {
             let st = sup.state.lock().unwrap();
-            assert!(
-                st.programs["p"].log_dir.as_os_str().is_empty(),
-                "dev log_dir stays empty"
-            );
-            st.programs["p"].ring(pump::Stream::Out)
+            let p = &st.programs["p"];
+            let q = &st.programs["q"];
+            (
+                p.ring(pump::Stream::Out),
+                p.log_buffer_bytes(),
+                q.log_buffer_bytes(),
+                p.log_dir.clone(),
+            )
         };
+        assert!(p_log_dir.as_os_str().is_empty(), "dev log_dir stays empty");
         assert!(!dir.join("logs").exists(), "log_dir must not be created");
-        let projected = crate::server::status_doc(&sup).daemon.log_buffer_lines;
-        assert_eq!(projected, 5, "the projection reads the same config field");
+        assert_eq!(p_budget, 30, "declared log.buffer_size overrides");
+        assert_eq!(
+            q_budget,
+            config::DEFAULT_LOG_BUFFER_BYTES,
+            "undeclared program gets the built-in 2MB, not daemon 1MB"
+        );
+        let doc = crate::server::status_doc(&sup);
+        assert_eq!(
+            doc.daemon.log_buffer_bytes,
+            config::DEFAULT_LOG_BUFFER_BYTES,
+            "dev daemon projection is the built-in 2MB"
+        );
+        let p_info = doc.programs.iter().find(|p| p.name == "p").unwrap();
+        let q_info = doc.programs.iter().find(|p| p.name == "q").unwrap();
+        assert_eq!(p_info.log_buffer_bytes, 30, "program override projected");
+        assert_eq!(q_info.log_buffer_bytes, config::DEFAULT_LOG_BUFFER_BYTES);
+
+        // 30 bytes of the 6-7 byte lines: line-8..line-11 fit (26 bytes),
+        // adding line-7 would exceed the budget.
         for i in 0..12 {
             ring.push(format!("line-{i}"));
         }
-        let tail = ring.tail(100);
         assert_eq!(
-            tail.len(),
-            projected,
-            "the ring capacity equals the projected log_buffer_lines"
-        );
-        assert_eq!(
-            tail,
-            vec![
-                "line-7".to_string(),
-                "line-8".to_string(),
-                "line-9".to_string(),
-                "line-10".to_string(),
-                "line-11".to_string()
-            ],
-            "only the most recent capacity lines remain"
+            ring.tail(100),
+            vec!["line-8", "line-9", "line-10", "line-11"],
+            "only the newest lines fitting the byte budget remain"
         );
         sup.stop_start_order_reverse();
         let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // The default capacity is 1000 and the projection reports the same.
-        let (sup_default, dir_default, _decl_default) = dev_sup(
-            "cap-default",
-            "[program.p]\ncommand='sleep 30'\nstartsecs=0.0\n",
-        );
-        let (ring_default, projected_default) = {
-            let st = sup_default.state.lock().unwrap();
-            (
-                st.programs["p"].ring(pump::Stream::Out),
-                st.config.daemon.log_buffer_lines,
-            )
+    /// 2.3: the daemon global budget and per-program override fix the ring
+    /// size at construction; changing the global (a reload) does not resize
+    /// existing programs, while a newly constructed program takes the new
+    /// value.
+    #[test]
+    fn daemon_global_and_program_override_fix_the_budget_at_construction() {
+        let dir = std::env::temp_dir().join(format!("ak-test-budget-{}", unique_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config::DaemonConfig::default();
+        config.daemon.log_dir = dir.join("logs");
+        config.daemon.state_dir = Some(dir.join("state"));
+        config.daemon.socket = dir.join("ak.sock");
+        config.daemon.log_buffer_size = "4MB".into();
+        let sup = Supervisor::new_for(Host::Daemon, config, &dir).unwrap();
+
+        let boot = |name: &str, body: &str| {
+            let raw: config::AppRaw = toml::from_str(body).unwrap();
+            let app = config::resolve_app(name, Path::new("x.toml"), &raw, None).unwrap();
+            sup.bootstrap_resolved(app, false).unwrap();
         };
-        assert_eq!(projected_default, 1000, "the dev default ring capacity");
-        assert_eq!(
-            crate::server::status_doc(&sup_default)
-                .daemon
-                .log_buffer_lines,
-            projected_default,
-            "the overview projection matches the ring capacity"
+        boot(
+            "app1",
+            "[program.p]\ncommand='true'\nrestart='no'\nlog = { buffer_size = \"1MB\" }\n",
         );
-        for i in 0..1005 {
-            ring_default.push(format!("default-{i}"));
+        boot("app2", "[program.q]\ncommand='true'\nrestart='no'\n");
+        {
+            let st = sup.state.lock().unwrap();
+            assert_eq!(st.programs["p"].log_buffer_bytes(), 1024 * 1024);
+            assert_eq!(st.programs["q"].log_buffer_bytes(), 4 * 1024 * 1024);
         }
-        let tail_default = ring_default.tail(2000);
-        assert_eq!(tail_default.len(), projected_default);
-        assert_eq!(tail_default.first().map(String::as_str), Some("default-5"));
-        assert_eq!(
-            tail_default.last().map(String::as_str),
-            Some("default-1004")
-        );
-        finish_dev(&sup_default, &dir_default);
+        let doc = crate::server::status_doc(&sup);
+        assert_eq!(doc.daemon.log_buffer_bytes, 4 * 1024 * 1024);
+        let p = doc.programs.iter().find(|p| p.name == "p").unwrap();
+        let q = doc.programs.iter().find(|p| p.name == "q").unwrap();
+        assert_eq!(p.log_buffer_bytes, 1024 * 1024);
+        assert_eq!(q.log_buffer_bytes, 4 * 1024 * 1024);
+
+        // A reload changes the global for future programs only.
+        {
+            let mut st = sup.state.lock().unwrap();
+            st.config.daemon.log_buffer_size = "8MB".into();
+            assert_eq!(st.config.daemon.log_buffer_bytes(), 8 * 1024 * 1024);
+        }
+        boot("app3", "[program.r]\ncommand='true'\nrestart='no'\n");
+        {
+            let st = sup.state.lock().unwrap();
+            assert_eq!(
+                st.programs["p"].log_buffer_bytes(),
+                1024 * 1024,
+                "an existing ring keeps its construction-time budget"
+            );
+            assert_eq!(
+                st.programs["q"].log_buffer_bytes(),
+                4 * 1024 * 1024,
+                "a reload does not retrofit existing programs"
+            );
+            assert_eq!(
+                st.programs["r"].log_buffer_bytes(),
+                8 * 1024 * 1024,
+                "a newly constructed program uses the new global"
+            );
+        }
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 3.2: a dev ring accumulates across program restarts, a fresh dev

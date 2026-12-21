@@ -23,8 +23,9 @@
  * - Copy / download (webui-ui: 复制为纯文本、下载保留原始字节): both cover the
  *   retained buffer only and the toolbar says so; copy strips ANSI, download
  *   keeps it under `<program>-<stdout|stderr>-<timestamp>.log`.
- * - The line-count note names the effective cap: the daemon's
- *   `log_buffer_lines` when it is the smaller bound (webui-ui: 缓冲上限标注).
+ * - The line-count note names the program's effective byte budget
+ *   (`log_buffer_bytes`, falling back to the daemon projection when the
+ *   program field is absent) in readable byte units (webui-ui: 缓冲上限标注).
  */
 
 import { LitElement, css, html } from 'lit'
@@ -99,11 +100,12 @@ export class AkLogViewer extends LitElement {
   @state() following = true
   @state() entryCount = 0
   /**
-   * The daemon's ring-buffer cap (`daemon.log_buffer_lines`, design D5), `null`
-   * while the projection has not arrived. When it is lower than `MAX_ENTRIES`
-   * the daemon buffer is the effective bound and `.meta` says so.
+   * The viewed program's effective byte budget: its projection's
+   * `log_buffer_bytes`, falling back to `daemon.log_buffer_bytes`; `null`
+   * while no projection carries a positive budget (never fabricated). The
+   * viewer's own 5000-line bound stays separate and is never compared to it.
    */
-  @state() private daemonCap: number | null = null
+  @state() private bufferBytes: number | null = null
   private storeUnsub: (() => void) | null = null
   private entries: LogEntry[] = []
   /** Partial line carried between frames (frames split mid-line). */
@@ -359,9 +361,9 @@ export class AkLogViewer extends LitElement {
   connectedCallback(): void {
     super.connectedCallback()
     this.attachLogRouting()
-    // The effective buffer cap rides the daemon projection (design D5).
-    this.storeUnsub = this.store.subscribe(() => this.syncDaemonCap())
-    this.syncDaemonCap()
+    // The effective byte budget rides the shared status projection.
+    this.storeUnsub = this.store.subscribe(() => this.syncBufferCap())
+    this.syncBufferCap()
   }
 
   disconnectedCallback(): void {
@@ -370,6 +372,12 @@ export class AkLogViewer extends LitElement {
     this.storeUnsub = null
     if (this.renderTimer) clearTimeout(this.renderTimer)
     super.disconnectedCallback()
+  }
+
+  protected willUpdate(changed: Map<string, unknown>): void {
+    // Program switched: pick the new program's projected byte budget before
+    // this render so no extra update is scheduled.
+    if (changed.has('program')) this.syncBufferCap()
   }
 
   updated(changed: Map<string, unknown>): void {
@@ -417,25 +425,27 @@ export class AkLogViewer extends LitElement {
     this.store.subscribeLogs(this.program, this.stream)
   }
 
-  /** Mirror `daemon.log_buffer_lines`; missing / malformed values mean "no projection". */
-  private syncDaemonCap(): void {
-    const raw = this.store.getSnapshot().doc?.daemon?.log_buffer_lines
-    const next = typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null
-    if (next !== this.daemonCap) this.daemonCap = next
+  /**
+   * Mirror the effective byte budget for the viewed program: prefer the
+   * program projection, fall back to the daemon projection; missing or
+   * malformed values mean "no projection".
+   */
+  private syncBufferCap(): void {
+    const doc = this.store.getSnapshot().doc
+    const programRaw = doc?.programs?.find((p) => p.name === this.program)?.log_buffer_bytes
+    const next = positiveInt(programRaw) ?? positiveInt(doc?.daemon?.log_buffer_bytes)
+    if (next !== this.bufferBytes) this.bufferBytes = next
   }
 
   /**
    * Toolbar line-count text (webui-ui: 工具栏的行数说明): the retained line
-   * count plus the effective cap — the daemon ring when it is the smaller
-   * bound (design D5), the viewer's own `MAX_ENTRIES` otherwise.
+   * count plus the program's effective byte budget in readable units; the
+   * budget is omitted when the projection carries none (never forged).
    */
   private metaText(): string {
-    const cap = this.daemonCap
-    const capText =
-      cap !== null && cap < MAX_ENTRIES
-        ? `生效上限 ${cap} 行（守护缓冲）`
-        : `缓冲上限 ${MAX_ENTRIES} 行`
-    return `${this.entryCount} 行 · ${capText}`
+    const bytes = this.bufferBytes
+    if (bytes === null) return `${this.entryCount} 行`
+    return `${this.entryCount} 行 · 缓冲上限 ${formatBufferBytes(bytes)}`
   }
 
   private setStream(s: StreamId): void {
@@ -974,4 +984,23 @@ declare global {
   interface HTMLElementTagNameMap {
     'ak-log-viewer': AkLogViewer
   }
+}
+
+/** Positive integer bytes from an untrusted projection field, else `null`. */
+function positiveInt(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null
+}
+
+/** Readable byte budget for the toolbar, e.g. 2097152 → "2.0 MB". */
+export function formatBufferBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit++
+  }
+  const shown = value >= 100 ? value.toFixed(0) : value.toFixed(1)
+  return `${shown} ${units[unit]}`
 }

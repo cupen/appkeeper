@@ -910,9 +910,11 @@ on a system-assigned 127.0.0.1 port with a fresh per-run token; the bootstrap UR
 Program output: with the console on (the default) stdout/stderr are captured through \
 a pipe and echoed live to this terminal (single program: raw bytes, no prefix; multiple \
 programs: `[<name>] ` per line), and live in bounded in-memory ring buffers for the \
-console (never written to disk). A single program's stdout/stderr is therefore NOT a \
-TTY (stdin still inherits the terminal). `--no-webui` keeps the single-program stdio \
-inheritance, so the child still detects a TTY.\n\n\
+console (never written to disk): each program's stdout and stderr share one byte budget \
+(default 2MB; declaration `log.buffer_size` overrides; rotation fields `max_size`/`keep` \
+are ignored). A single program's stdout/stderr is therefore NOT a TTY (stdin still \
+inherits the terminal). `--no-webui` keeps the single-program stdio inheritance, so the \
+child still detects a TTY.\n\n\
 `-v` / `-vv` enable internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
         config::DECLARATION_FILE
     )
@@ -4606,14 +4608,14 @@ mod config_cmd_tests {
         let path = dir.join("daemon.toml");
         std::fs::write(
             &path,
-            "[daemon]\n# socket note\nsocket = \"/tmp/old.sock\"\nlog_level = \"debug\"\n",
+            "[daemon]\n# socket note\nsocket = \"/tmp/old.sock\"\nlog_level = \"debug\"\nlog_buffer_size = \"4MB\"\n",
         )
         .unwrap();
         let code = config_cmd(
             &path,
             &[],
             &[],
-            &["socket".to_string(), "log_buffer_lines".to_string()],
+            &["socket".to_string(), "log_buffer_size".to_string()],
             false,
             false,
             false,
@@ -4622,7 +4624,7 @@ mod config_cmd_tests {
         assert_eq!(code, EXIT_OK);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
-            !text.contains("/tmp/old.sock") && !text.contains("log_buffer_lines"),
+            !text.contains("/tmp/old.sock") && !text.contains("log_buffer_size"),
             "{text}"
         );
         assert!(

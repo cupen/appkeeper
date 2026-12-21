@@ -1821,6 +1821,7 @@ mod tests {
             config_path: None,
             description: None,
             health_confirmed: true,
+            log_buffer_bytes: 2 * 1024 * 1024,
         };
         let b_changed = {
             let mut x = a.clone();
@@ -1864,6 +1865,7 @@ mod tests {
             config_path: None,
             description: None,
             health_confirmed: true,
+            log_buffer_bytes: 2 * 1024 * 1024,
         };
         let mut b = a.clone();
         b.cpu_percent = Some(37.5);
@@ -1904,6 +1906,7 @@ mod tests {
             config_path: None,
             description: desc.map(String::from),
             health_confirmed: true,
+            log_buffer_bytes: 2 * 1024 * 1024,
         };
         let before = mk(Some("old"), Some("old program"));
         let after_app = mk(Some("new app desc"), Some("old program"));
@@ -1958,6 +1961,7 @@ mod tests {
             config_path: None,
             description: None,
             health_confirmed: true,
+            log_buffer_bytes: 2 * 1024 * 1024,
         };
         let before = vec![mk("web", "api"), mk("web", "web"), mk("other", "job")];
         // `web` (a whole app) went away; `other.job` stays.
@@ -2550,6 +2554,87 @@ mod tests {
         assert_eq!(snap["target"], env!("AK_BUILD_TARGET"));
     }
 
+    /// webui-api「控制台投影与 WS 同构」+ control-plane「三处投影一致」:
+    /// `/api/overview` and the `/ws` snapshot carry the daemon's global
+    /// log_buffer_bytes and each program's effective value (override or
+    /// global), never the removed line field.
+    #[tokio::test]
+    async fn overview_and_ws_snapshot_share_log_buffer_bytes() {
+        use crate::config::{AppRaw, resolve_app};
+        use crate::program::ManagedProgram;
+        let dir = std::env::temp_dir().join(format!("ak-test-web-loglbuf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = DaemonConfig::default();
+        config.daemon.log_dir = dir.join("logs");
+        config.daemon.log_buffer_size = "4MB".into();
+        let sup = Supervisor::new(config, &dir).unwrap();
+        let raw: AppRaw = toml::from_str(
+            "[program.over]\ncommand = 'true'\nlog = { buffer_size = \"1MB\" }\n\n\
+             [program.inherit]\ncommand = 'true'\n",
+        )
+        .unwrap();
+        let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
+        {
+            let mut st = sup.state.lock().unwrap();
+            for def in app.programs {
+                let budget = def.log_buffer_bytes.unwrap_or(4 * 1024 * 1024);
+                st.programs.insert(
+                    def.name.clone(),
+                    ManagedProgram::new(def, dir.clone(), budget),
+                );
+            }
+        }
+        let (status, body) = get(build_router(sup.clone(), test_stop(), ""), "/api/overview").await;
+        assert_eq!(status, StatusCode::OK);
+        let rest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rest["daemon"]["log_buffer_bytes"], 4 * 1024 * 1024);
+        assert!(
+            rest["daemon"].get("log_buffer_lines").is_none(),
+            "old line field is gone: {rest}"
+        );
+        let over = rest["programs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "over")
+            .unwrap();
+        let inherit = rest["programs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "inherit")
+            .unwrap();
+        assert_eq!(over["log_buffer_bytes"], 1024 * 1024);
+        assert_eq!(inherit["log_buffer_bytes"], 4 * 1024 * 1024);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sup2 = sup.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(sup2, test_stop(), "")).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let msg = ws.next().await.unwrap().unwrap();
+        let (t, payload) = api::decode_ws_message(&msg.into_data()).unwrap();
+        assert_eq!(t, msg_type::SNAPSHOT, "the first frame is the snapshot");
+        let snap: StatusDoc = rmp_serde::from_slice(&payload).unwrap();
+        let snap = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            snap["daemon"]["log_buffer_bytes"], rest["daemon"]["log_buffer_bytes"],
+            "WS and /api/overview agree on the daemon budget"
+        );
+        assert_eq!(
+            snap["programs"], rest["programs"],
+            "WS and /api/overview carry the same program projections"
+        );
+        let _ = ws.close(None).await;
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The control plane's projection is served over the local IPC endpoint —
     /// same JSON, no TCP port involved. It is queried with the in-tree client,
     /// which speaks HTTP/1.1 over that endpoint.
@@ -3079,6 +3164,7 @@ mod tests {
             config_path: None,
             description: None,
             health_confirmed: true,
+            log_buffer_bytes: 2 * 1024 * 1024,
         };
         let mut b = a.clone();
         b.actions.push(crate::server::ProgramActionInfo {
@@ -3278,7 +3364,7 @@ mod high_speed_tests {
         let text: String = (0..total)
             .map(|i| format!("disk-{i}-0123456789abcdef\n"))
             .collect();
-        let ring = pump::Ring::new(1000);
+        let ring = pump::Ring::pair(1024).0;
         let path = tmp.join("d.log");
         // max_size None: no rotation — file must hold every line.
         pump::pump(
@@ -3289,7 +3375,17 @@ mod high_speed_tests {
         );
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), total);
-        assert_eq!(ring.tail(total + 1).len(), 1000, "ring stays bounded");
+        let tail = ring.tail(total + 1);
+        let retained: usize = tail.iter().map(String::len).sum();
+        assert!(
+            retained <= 1024,
+            "the memory ring stays within its byte budget: {retained}"
+        );
+        assert_eq!(
+            tail.last().map(String::as_str),
+            Some("disk-49999-0123456789abcdef"),
+            "the newest line is retained"
+        );
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

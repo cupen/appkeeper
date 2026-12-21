@@ -133,6 +133,9 @@ pub struct ManagedProgram {
     mode: SpawnMode,
     out_ring: Arc<pump::Ring>,
     err_ring: Arc<pump::Ring>,
+    /// Effective in-memory log buffer budget fixed at construction time
+    /// (out+err shared); a config reload never resizes an existing buffer.
+    log_buffer_bytes: u64,
     state: ProgramState,
     child: Option<Child>,
     job: Option<platform::JobHandle>,
@@ -259,13 +262,15 @@ fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
 }
 
 impl ManagedProgram {
-    pub fn new(def: ResolvedProgram, log_dir: PathBuf, ring_cap: usize) -> Self {
+    pub fn new(def: ResolvedProgram, log_dir: PathBuf, log_buffer_bytes: u64) -> Self {
+        let (out_ring, err_ring) = pump::Ring::pair(log_buffer_bytes);
         Self {
             def,
             log_dir,
             mode: SpawnMode::Daemon,
-            out_ring: pump::Ring::new(ring_cap),
-            err_ring: pump::Ring::new(ring_cap),
+            out_ring,
+            err_ring,
+            log_buffer_bytes,
             state: ProgramState::Stopped,
             child: None,
             job: None,
@@ -434,6 +439,12 @@ impl ManagedProgram {
             Stream::Out => self.out_ring.clone(),
             Stream::Err => self.err_ring.clone(),
         }
+    }
+
+    /// The effective in-memory log buffer budget (bytes, out+err shared)
+    /// this program was constructed with; projected as `log_buffer_bytes`.
+    pub fn log_buffer_bytes(&self) -> u64 {
+        self.log_buffer_bytes
     }
 
     /// Current per-stream log line rates for the status projection.
@@ -1063,6 +1074,20 @@ mod tests {
     fn make(toml_text: &str, tag: &str) -> ManagedProgram {
         let def = resolved(toml_text);
         ManagedProgram::new(def, tmp_dir(tag), 100)
+    }
+
+    /// 2.3/1.2: the constructor fixes the effective byte budget on the shared
+    /// out/err buffer (both handles see the same budget).
+    #[test]
+    fn constructor_uses_the_effective_log_buffer_budget() {
+        let def = resolved("[program.t]\ncommand = 'x'\n");
+        let p = ManagedProgram::new(def, tmp_dir("budget"), 1234);
+        assert_eq!(p.log_buffer_bytes(), 1234);
+        let out = p.ring(Stream::Out);
+        let err = p.ring(Stream::Err);
+        out.push("x".repeat(2000));
+        assert_eq!(out.tail(10), vec!["x".repeat(1234)]);
+        assert!(err.tail(10).is_empty(), "the err handle shares the buffer");
     }
 
     fn fast_exit(overrides: &str) -> String {

@@ -95,7 +95,7 @@ fn spawn_daemon(bin: &Path, _args: &Args) -> Result<Daemon> {
     std::fs::write(
         workspace.join("daemon.toml"),
         format!(
-            "[daemon]\nport = {control_port}\nlog_dir = \"{}/logs\"\nlog_level = \"warn\"\nlog_buffer_lines = 100000\n\n[webui]\nlisten = \"127.0.0.1:{webui_port}\"\n",
+            "[daemon]\nport = {control_port}\nlog_dir = \"{}/logs\"\nlog_level = \"warn\"\nlog_buffer_size = \"4MB\"\n\n[webui]\nlisten = \"127.0.0.1:{webui_port}\"\n",
             workspace.display()
         ),
     )?;

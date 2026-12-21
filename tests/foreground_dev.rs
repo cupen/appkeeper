@@ -1463,6 +1463,257 @@ fn log_lines(doc: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// GET the dev console's shared status projection.
+fn dev_overview(base: &str, cookie: &str) -> serde_json::Value {
+    let agent = ureq::Agent::new_with_defaults();
+    let mut resp = agent
+        .get(&format!("{base}/api/overview"))
+        .header("Cookie", cookie)
+        .call()
+        .expect("read the dev overview endpoint");
+    assert_eq!(resp.status().as_u16(), 200, "dev overview status");
+    let body = resp.body_mut().read_to_string().expect("overview body");
+    serde_json::from_str(&body).expect("the overview JSON document")
+}
+
+fn overview_program<'a>(overview: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    overview["programs"]
+        .as_array()
+        .and_then(|programs| programs.iter().find(|p| p["name"].as_str() == Some(name)))
+        .unwrap_or_else(|| panic!("program {name:?} in the projection: {overview}"))
+}
+
+/// `log.buffer_size` is a memory-budget field, not a rotation field: the
+/// declaration override and the `-c` `[app-default]` default both project
+/// (`web` 1KB, `api` 2KB), the dev daemon projection reports the built-in 2MB
+/// (never the daemon config's `log_buffer_size`), there is no legacy
+/// `log_buffer_lines`, and no ignore note is printed for `buffer_size` alone.
+/// Nothing is written under the `-c` app/state/log dirs or the socket path.
+#[test]
+fn dev_log_buffer_bytes_follow_the_declaration_and_app_default() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-buffer-proj");
+    let cfg = ws.path("daemon.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[daemon]\nlog_buffer_size = \"1MB\"\napp_dir = \"{}\"\nstate_dir = \"{}\"\n\
+             log_dir = \"{}\"\nsocket = \"{}\"\n\n\
+             [app-default]\nlog = {{ buffer_size = \"2KB\" }}\n",
+            ws.path("apps").display(),
+            ws.path("state").display(),
+            ws.path("logs").display(),
+            ws.path("ak.sock").display()
+        ),
+    )
+    .unwrap();
+    ws.decl(
+        "[program.web]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo web-ready; sleep 30\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\
+         log = { buffer_size = \"1KB\" }\n\n\
+         [program.api]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"echo api-ready; sleep 30\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    );
+    let running = ws.start(&["-c", cfg.to_str().unwrap(), "--no-open"]);
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    assert!(
+        !err.contains("`log` tables (rotation) are ignored"),
+        "log.buffer_size alone is not an ignored rotation field: {err}"
+    );
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let overview = loop {
+        let overview = dev_overview(&base, &cookie);
+        let ready = overview["programs"]
+            .as_array()
+            .map(|ps| {
+                ["web", "api"]
+                    .iter()
+                    .all(|name| ps.iter().any(|p| p["name"].as_str() == Some(name)))
+            })
+            .unwrap_or(false);
+        if ready {
+            break overview;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both programs never appeared in the projection: {overview}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(
+        overview["daemon"]["log_buffer_bytes"].as_u64(),
+        Some(2 * 1024 * 1024),
+        "dev never reads daemon.log_buffer_size; its daemon projection is the built-in 2MB: {}",
+        overview["daemon"]
+    );
+    assert!(
+        overview["daemon"].get("log_buffer_lines").is_none(),
+        "the legacy daemon line-count field is gone: {}",
+        overview["daemon"]
+    );
+    let web = overview_program(&overview, "web");
+    let api = overview_program(&overview, "api");
+    assert_eq!(
+        web["log_buffer_bytes"].as_u64(),
+        Some(1024),
+        "the declaration log.buffer_size override is projected: {web}"
+    );
+    assert_eq!(
+        api["log_buffer_bytes"].as_u64(),
+        Some(2048),
+        "the -c [app-default] log.buffer_size default is projected: {api}"
+    );
+    assert!(
+        web.get("log_buffer_lines").is_none() && api.get("log_buffer_lines").is_none(),
+        "program projections carry no legacy line-count field: {web} / {api}"
+    );
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+    assert!(
+        !ws.read("ak.err")
+            .contains("`log` tables (rotation) are ignored"),
+        "no rotation ignore note is printed for log.buffer_size: {}",
+        ws.read("ak.err")
+    );
+    for path in ["apps", "state", "logs", "ak.sock"] {
+        assert!(!ws.path(path).exists(), "ak dev must not create {path}");
+    }
+}
+
+/// The out and err streams share one byte budget; eviction keeps the newest
+/// lines and the retained text across both streams never exceeds the budget.
+#[test]
+fn dev_log_ring_shares_one_byte_budget_across_out_and_err() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-shared-budget");
+    ws.decl(
+        "[program.shared]\n\
+         command = \"sh\"\n\
+         args = [\"-c\", \"i=0; while [ $i -lt 60 ]; do echo out-$i-padding-padding-padding; i=$((i+1)); done; sleep 0.4; i=0; while [ $i -lt 40 ]; do echo err-$i-padding-padding-padding >&2; i=$((i+1)); done; sleep 30\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\
+         log = { buffer_size = \"2KB\" }\n",
+    );
+    let running = ws.start(&["--no-open"]);
+    ws.wait_stream(
+        "ak.out",
+        "out-59-padding-padding-padding",
+        Duration::from_secs(10),
+    );
+    ws.wait_stream(
+        "ak.err",
+        "err-39-padding-padding-padding",
+        Duration::from_secs(10),
+    );
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (out_lines, err_lines) = loop {
+        let out_lines = log_lines(&dev_logs(&base, &cookie, "shared", "out"));
+        let err_lines = log_lines(&dev_logs(&base, &cookie, "shared", "err"));
+        if out_lines
+            .iter()
+            .any(|l| l == "out-59-padding-padding-padding")
+            && err_lines
+                .iter()
+                .any(|l| l == "err-39-padding-padding-padding")
+        {
+            break (out_lines, err_lines);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the newest lines never reached the rings: out={:?} err={:?}",
+            out_lines.iter().rev().take(3).collect::<Vec<_>>(),
+            err_lines.iter().rev().take(3).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let total_bytes: usize = out_lines
+        .iter()
+        .chain(err_lines.iter())
+        .map(String::len)
+        .sum();
+    assert!(
+        total_bytes <= 2048,
+        "out+err share one 2KB budget, retained {total_bytes} bytes: out={out_lines:?} err={err_lines:?}"
+    );
+    assert!(
+        !out_lines.is_empty() && !err_lines.is_empty(),
+        "both streams stay represented in the shared buffer"
+    );
+    assert!(
+        !out_lines.iter().any(|l| l.starts_with("out-0-")),
+        "the oldest lines were evicted: {out_lines:?}"
+    );
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+}
+
+/// A single line longer than the budget is cut to its leading valid UTF-8
+/// prefix in memory (old lines evicted), while the terminal echo keeps the
+/// complete original line.
+#[test]
+fn dev_log_ring_truncates_an_overlong_line_to_the_leading_prefix() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("dev-overlong-line");
+    ws.decl(
+        r#"[program.big]
+command = "sh"
+args = ["-c", "echo old-line; i=0; while [ $i -lt 5000 ]; do printf A; i=$((i+1)); done; printf '\\n'; sleep 30"]
+startsecs = 0.0
+restart = "no"
+log = { buffer_size = "1KB" }
+"#,
+    );
+    let running = ws.start(&["--no-open"]);
+    let full_line = "A".repeat(5000);
+    ws.wait_stream("ak.out", &full_line, Duration::from_secs(10));
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let lines = loop {
+        let lines = log_lines(&dev_logs(&base, &cookie, "big", "out"));
+        if lines.iter().any(|l| l.len() == 1024) {
+            break lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the overlong line never entered the ring as a 1KB prefix: {:?}",
+            lines.iter().map(String::len).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        lines,
+        vec!["A".repeat(1024)],
+        "only the 1KB leading prefix remains; the older line was evicted"
+    );
+    assert!(
+        !lines.iter().any(|l| l == "old-line"),
+        "the older line was evicted by the overlong line: {lines:?}"
+    );
+    // The terminal echo kept the complete original line (no truncation).
+    assert!(
+        ws.read("ak.out").contains(&full_line),
+        "terminal echo keeps the full overlong line"
+    );
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+}
+
 /// Real binary, real console: the ring accumulated across program restarts
 /// (the pre-restart line stays in the tail) and a new `ak dev` instance sees
 /// none of the previous run's program logs.

@@ -91,8 +91,8 @@ export interface DaemonInfo {
   monitor_interval: number
   uptime_secs: number
   config_source: string
-  /** Ring-buffer cap (lines) the daemon keeps for log tail replay. */
-  log_buffer_lines: number
+  /** Global default byte budget for each program's shared out+err log buffer. */
+  log_buffer_bytes: number
 }
 
 /**
@@ -124,6 +124,11 @@ export interface ProgramInfo {
    * (add-standalone-programs D7). Additive field: absent means false.
    */
   standalone?: boolean
+  /**
+   * Effective in-memory log-buffer byte budget for this program (includes
+   * `log.buffer_size` overrides). Additive: older payloads may omit it.
+   */
+  log_buffer_bytes?: number
   state: string
   pid: number | null
   unhealthy: boolean

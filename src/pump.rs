@@ -88,47 +88,122 @@ impl Subscriber {
     }
 }
 
-/// Bounded ring of recent lines plus live-follow subscribers. Each ring also
-/// counts its lines for the log-rate metrics (hot path: one atomic add per
-/// line — no lock, no viewer required).
+/// One program's shared log buffer: stdout and stderr entries in one arrival
+/// queue under a single byte budget. [`Ring`] handles expose the per-stream
+/// tail/subscribe/rate API on top of it.
+struct Entry {
+    stream: Stream,
+    text: String,
+}
+
+struct BufferInner {
+    /// Arrival order across both streams; eviction always pops the front.
+    entries: VecDeque<Entry>,
+    /// Sum of `text.len()` (UTF-8 bytes, no newline) of every entry.
+    bytes: u64,
+    /// Program-wide budget in UTF-8 text bytes (out+err combined).
+    budget: u64,
+    subs_out: Vec<Subscriber>,
+    subs_err: Vec<Subscriber>,
+}
+
+impl BufferInner {
+    fn subs_mut(&mut self, stream: Stream) -> &mut Vec<Subscriber> {
+        match stream {
+            Stream::Out => &mut self.subs_out,
+            Stream::Err => &mut self.subs_err,
+        }
+    }
+}
+
+/// The largest UTF-8 prefix of `text` whose byte length does not exceed
+/// `budget`. An empty prefix is a legal result (a very small budget).
+fn utf8_prefix(text: &str, budget: u64) -> &str {
+    let max = text
+        .len()
+        .min(usize::try_from(budget).unwrap_or(usize::MAX));
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A per-stream handle into a program's shared byte-budgeted log buffer.
+/// Handles created by [`Ring::pair`] share the same entries/budget (out and
+/// err participate in one global eviction order) while each keeps its own
+/// subscriber list and line-rate counter.
 pub struct Ring {
-    inner: Mutex<RingInner>,
+    shared: Arc<Mutex<BufferInner>>,
+    stream: Stream,
     rate: RateCounter,
 }
 
-struct RingInner {
-    lines: VecDeque<String>,
-    cap: usize,
-    subs: Vec<Subscriber>,
-}
-
 impl Ring {
-    pub fn new(cap: usize) -> Arc<Ring> {
-        Arc::new(Ring {
-            inner: Mutex::new(RingInner {
-                lines: VecDeque::with_capacity(cap),
-                cap,
-                subs: Vec::new(),
-            }),
+    /// Create the two stream handles of one program sharing a single
+    /// `budget_bytes` buffer (stdout + stderr combined).
+    pub fn pair(budget_bytes: u64) -> (Arc<Ring>, Arc<Ring>) {
+        let shared = Arc::new(Mutex::new(BufferInner {
+            entries: VecDeque::new(),
+            bytes: 0,
+            budget: budget_bytes,
+            subs_out: Vec::new(),
+            subs_err: Vec::new(),
+        }));
+        let out = Arc::new(Ring {
+            shared: Arc::clone(&shared),
+            stream: Stream::Out,
             rate: RateCounter::new(),
-        })
+        });
+        let err = Arc::new(Ring {
+            shared,
+            stream: Stream::Err,
+            rate: RateCounter::new(),
+        });
+        (out, err)
     }
 
     /// Append a batch of complete lines: one rate add, one lock, one
-    /// delivery attempt per subscriber.
+    /// delivery attempt per subscriber of this stream. Only the in-memory
+    /// buffer and the subscribers see truncation; callers keep the original
+    /// batch for the file sink and terminal echo.
     pub fn push_batch(&self, lines: &[String]) {
         if lines.is_empty() {
             return;
         }
         self.rate.bump_by(lines.len() as u64);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.shared.lock().unwrap();
+        let budget = g.budget;
+        let mut delivered: Vec<String> = Vec::with_capacity(lines.len());
         for line in lines {
-            if g.lines.len() == g.cap {
-                g.lines.pop_front();
-            }
-            g.lines.push_back(line.clone());
+            let text = if line.len() as u64 > budget {
+                // A single line larger than the whole budget: evict every
+                // older entry of the program, then keep the longest valid
+                // UTF-8 prefix that fits.
+                g.entries.clear();
+                g.bytes = 0;
+                utf8_prefix(line, budget).to_string()
+            } else {
+                // Normal line: evict the oldest whole lines (out/err mixed)
+                // until the new line fits; the newest line itself is never
+                // truncated in this branch.
+                while g.bytes + line.len() as u64 > budget {
+                    let Some(old) = g.entries.pop_front() else {
+                        break;
+                    };
+                    g.bytes -= old.text.len() as u64;
+                }
+                line.clone()
+            };
+            g.bytes += text.len() as u64;
+            g.entries.push_back(Entry {
+                stream: self.stream,
+                text: text.clone(),
+            });
+            delivered.push(text);
         }
-        g.subs.retain_mut(|s| s.deliver(lines));
+        g.subs_mut(self.stream)
+            .retain_mut(|s| s.deliver(&delivered));
     }
 
     #[allow(dead_code)] // single-line convenience; hot path is push_batch
@@ -136,27 +211,38 @@ impl Ring {
         self.push_batch(std::slice::from_ref(&line));
     }
 
+    /// The most recent `n` lines of this stream, oldest first. Lines of the
+    /// other stream are filtered out even though both share the budget.
     pub fn tail(&self, n: usize) -> Vec<String> {
-        let g = self.inner.lock().unwrap();
-        g.lines.iter().rev().take(n).rev().cloned().collect()
+        let g = self.shared.lock().unwrap();
+        let mut out: Vec<String> = g
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| e.stream == self.stream)
+            .take(n)
+            .map(|e| e.text.clone())
+            .collect();
+        out.reverse();
+        out
     }
 
-    /// Subscribe to live batches. The channel is bounded: consuming slower
-    /// than the pump produces loses only this subscriber's undelivered
-    /// batches (signalled via [`SubItem::Gap`]); it can never slow the
-    /// child, the ring, or the log files.
+    /// Subscribe to live batches of this stream. The channel is bounded:
+    /// consuming slower than the pump produces loses only this subscriber's
+    /// undelivered batches (signalled via [`SubItem::Gap`]); it can never
+    /// slow the child, the ring, or the log files.
     pub fn subscribe(&self) -> Receiver<SubItem> {
         let (tx, rx) = mpsc::sync_channel(SUB_CHANNEL_BATCHES);
-        self.inner
+        self.shared
             .lock()
             .unwrap()
-            .subs
+            .subs_mut(self.stream)
             .push(Subscriber { tx, dropped: 0 });
         rx
     }
 
     /// The rate counter of this stream (rotation is driven by the metrics
-    /// sampler; reading works at any time).
+    /// sampler; reading works at any time). Counts lines, not bytes.
     pub fn rate(&self) -> &RateCounter {
         &self.rate
     }
@@ -802,9 +888,14 @@ impl Write for RotatingWriter {
 mod tests {
     use super::*;
 
+    /// One out handle backed by its own shared per-program buffer.
+    fn ring_out(budget_bytes: u64) -> Arc<Ring> {
+        Ring::pair(budget_bytes).0
+    }
+
     #[test]
     fn ring_tail_and_subscribe() {
-        let r = Ring::new(3);
+        let r = ring_out(15);
         for i in 0..5 {
             r.push(format!("line{i}"));
         }
@@ -821,7 +912,7 @@ mod tests {
 
     #[test]
     fn rate_counts_without_viewers_and_resets() {
-        let r = Ring::new(10);
+        let r = ring_out(10);
         for _ in 0..5 {
             r.push("x".to_string());
         }
@@ -843,7 +934,7 @@ mod tests {
     fn slow_subscriber_gets_gap_ring_and_disk_stay_complete() {
         let tmp = std::env::temp_dir().join(format!("ak-test-gap-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
-        let ring = Ring::new(1000);
+        let ring = ring_out(100_000);
         let path = tmp.join("g.log");
         let mut file = FileOut::open(FileTarget::new(path.clone(), None, 2)).unwrap();
 
@@ -892,7 +983,7 @@ mod tests {
 
     #[test]
     fn gap_precedes_next_delivered_batch() {
-        let r = Ring::new(1000);
+        let r = ring_out(1000);
         let rx = r.subscribe();
         // Overflow the queue without draining it.
         for b in 0..(SUB_CHANNEL_BATCHES + 3) {
@@ -926,7 +1017,7 @@ mod tests {
 
     #[test]
     fn dead_subscriber_is_dropped_silently() {
-        let r = Ring::new(10);
+        let r = ring_out(100);
         let rx = r.subscribe();
         drop(rx);
         r.push("nobody listens".to_string());
@@ -960,7 +1051,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
         let data = "l1\nl2\nl3\n";
         let reader = std::io::Cursor::new(data.as_bytes().to_vec());
-        let ring = Ring::new(10);
+        let ring = ring_out(10);
         let path = tmp.join("p.log");
         pump(
             reader,
@@ -979,7 +1070,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("ak-test-pump-eof-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let reader = std::io::Cursor::new(b"complete\npartial-no-newline".to_vec());
-        let ring = Ring::new(10);
+        let ring = ring_out(100);
         let path = tmp.join("p.log");
         pump(
             reader,
@@ -1010,7 +1101,7 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         }
         let path = dir.join("p.log");
-        let ring = Ring::new(100);
+        let ring = ring_out(100);
         let data = "line-1\nline-2\n";
         // open_append fails (read-only dir): output degrades to memory-only.
         pump(
@@ -1278,8 +1369,7 @@ mod tests {
             .expect("spawn the child");
         let out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
-        let out_ring = Ring::new(10);
-        let err_ring = Ring::new(10);
+        let (out_ring, err_ring) = Ring::pair(100);
         let mut pumps = start(
             out,
             err,
@@ -1316,7 +1406,7 @@ mod tests {
             gate: rx,
             idx: 0,
         };
-        let ring = Ring::new(10);
+        let ring = ring_out(10);
         let ring2 = ring.clone();
         let path2 = path.clone();
         let handle = std::thread::spawn(move || {
@@ -1368,7 +1458,7 @@ mod tests {
             gate: rx,
             idx: 0,
         };
-        let ring = Ring::new(10);
+        let ring = ring_out(10);
         let ring2 = ring.clone();
         let handle = std::thread::spawn(move || {
             pump(reader, ring2, None, Echo::Raw(Box::new(writer)));
@@ -1408,7 +1498,7 @@ mod tests {
             gate: rx,
             idx: 0,
         };
-        let ring = Ring::new(10);
+        let ring = ring_out(100);
         let ring2 = ring.clone();
         let handle = std::thread::spawn(move || {
             pump(
@@ -1437,7 +1527,7 @@ mod tests {
     /// 1.2: a failing echo writer never stops the ring (or the pump).
     #[test]
     fn echo_failure_does_not_block_the_ring() {
-        let ring = Ring::new(10);
+        let ring = ring_out(10);
         pump(
             std::io::Cursor::new(b"a\nb\n".to_vec()),
             ring.clone(),
@@ -1445,7 +1535,7 @@ mod tests {
             Echo::Raw(Box::new(FailingWriter)),
         );
         assert_eq!(ring.tail(10), vec!["a", "b"]);
-        let ring = Ring::new(10);
+        let ring = ring_out(10);
         pump(
             std::io::Cursor::new(b"c\nd\n".to_vec()),
             ring.clone(),
@@ -1456,5 +1546,166 @@ mod tests {
             },
         );
         assert_eq!(ring.tail(10), vec!["c", "d"]);
+    }
+
+    /// 1.1/1.2: out and err share one budget and one arrival order; eviction
+    /// removes the oldest whole line regardless of which stream produced it.
+    #[test]
+    fn shared_budget_evicts_oldest_line_across_streams() {
+        let (out, err) = Ring::pair(8);
+        out.push_batch(&["aaaa".to_string()]); // 4 bytes
+        err.push_batch(&["bbbb".to_string()]); // 8 bytes total
+        // The new out line overflows the shared budget and evicts the oldest
+        // entry (out "aaaa"), even though the newest line arrived on out.
+        out.push_batch(&["cc".to_string()]);
+        assert_eq!(out.tail(10), vec!["cc"]);
+        assert_eq!(err.tail(10), vec!["bbbb"], "err's older line survives");
+
+        err.push_batch(&["dd".to_string()]); // fits exactly
+        assert_eq!(err.tail(10), vec!["bbbb", "dd"], "err keeps both lines");
+
+        // A later out line evicts the oldest remaining entry (err "bbbb"),
+        // proving eviction order spans both streams.
+        out.push_batch(&["e".to_string()]);
+        assert_eq!(out.tail(10), vec!["cc", "e"]);
+        assert_eq!(err.tail(10), vec!["dd"], "cross-stream oldest was evicted");
+        // Total text bytes stay within the shared budget.
+        let total: usize = out.tail(100).iter().map(String::len).sum::<usize>()
+            + err.tail(100).iter().map(String::len).sum::<usize>();
+        assert!(total <= 8, "{total} bytes retained");
+    }
+
+    /// 1.1: tail stays per stream and returns the most recent N lines,
+    /// oldest first.
+    #[test]
+    fn tail_filters_by_stream_and_keeps_the_most_recent_n() {
+        let (out, err) = Ring::pair(1000);
+        for i in 0..5 {
+            out.push(format!("out-{i}"));
+            err.push(format!("err-{i}"));
+        }
+        assert_eq!(out.tail(2), vec!["out-3", "out-4"]);
+        assert_eq!(err.tail(2), vec!["err-3", "err-4"]);
+        assert_eq!(
+            err.tail(100),
+            vec!["err-0", "err-1", "err-2", "err-3", "err-4"]
+        );
+    }
+
+    /// 1.1: subscribers are per stream; each receives only its stream's
+    /// batches.
+    #[test]
+    fn subscribers_are_per_stream() {
+        let (out, err) = Ring::pair(100);
+        let out_rx = out.subscribe();
+        let err_rx = err.subscribe();
+        out.push_batch(&["o1".to_string(), "o2".to_string()]);
+        err.push_batch(&["e1".to_string()]);
+        assert_eq!(
+            out_rx.recv_timeout(Duration::from_millis(100)).unwrap(),
+            SubItem::Lines(vec!["o1".to_string(), "o2".to_string()])
+        );
+        assert_eq!(
+            err_rx.recv_timeout(Duration::from_millis(100)).unwrap(),
+            SubItem::Lines(vec!["e1".to_string()])
+        );
+        assert!(out_rx.try_recv().is_err(), "out saw no err line");
+        assert!(err_rx.try_recv().is_err(), "err saw no out line");
+    }
+
+    /// 1.2: a single line over budget keeps only a valid UTF-8 prefix and
+    /// clears every older line of the program; an empty prefix is legal at
+    /// very small budgets.
+    #[test]
+    fn oversized_line_keeps_a_utf8_prefix_and_clears_older_lines() {
+        let (out, err) = Ring::pair(4);
+        out.push_batch(&["old".to_string()]);
+        err.push_batch(&["older".to_string()]); // 5 > 4: clears, prefix "olde"
+        assert_eq!(out.tail(10), Vec::<String>::new(), "older lines all gone");
+        assert_eq!(err.tail(10), vec!["olde"]);
+
+        out.push_batch(&["你好".to_string()]); // 6 bytes > 4: prefix "你" (3 bytes)
+        assert_eq!(err.tail(10), Vec::<String>::new());
+        assert_eq!(out.tail(10), vec!["你"]);
+
+        // 3 is inside the next 3-byte char: the last valid boundary is 1.
+        let (out, _err) = Ring::pair(3);
+        out.push_batch(&["a你b".to_string()]); // 1 + 3 + 1 bytes
+        assert_eq!(out.tail(10), vec!["a"]);
+
+        // Budget 1 on a 3-byte char: the legal prefix is empty.
+        let (out, _err) = Ring::pair(1);
+        out.push_batch(&["你".to_string()]);
+        assert_eq!(out.tail(10), vec![""]);
+
+        // Exact budget keeps the whole line.
+        let (out, _err) = Ring::pair(6);
+        out.push_batch(&["你好".to_string()]);
+        assert_eq!(out.tail(10), vec!["你好"]);
+    }
+
+    /// 1.1: rates count lines (not bytes) even when lines are truncated; each
+    /// stream has its own window.
+    #[test]
+    fn rate_counts_truncated_lines_per_stream() {
+        let (out, err) = Ring::pair(4);
+        out.push_batch(&["longer-than-budget".to_string()]);
+        err.push_batch(&["shrt".to_string()]);
+        out.rate().rotate();
+        err.rate().rotate();
+        assert!((out.rate().rate(1) - 1.0).abs() < 1e-9);
+        assert!((err.rate().rate(1) - 1.0).abs() < 1e-9);
+        out.reset_rate();
+        assert_eq!(out.rate().rate(1), 0.0);
+        assert!((err.rate().rate(1) - 1.0).abs() < 1e-9);
+    }
+
+    /// 1.2: memory and subscribers see the truncated text while the log file
+    /// and the terminal echo still receive the original complete lines.
+    #[test]
+    fn pump_truncates_memory_only_not_disk_or_echo() {
+        let tmp = std::env::temp_dir().join(format!("ak-test-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let long = "x".repeat(20);
+        let data = format!("你好世界\n{long}\n");
+        let (out, _err) = Ring::pair(4);
+        let rx = out.subscribe();
+        let echo_data = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = CaptureWriter {
+            data: echo_data.clone(),
+            flushes: std::sync::Arc::new(AtomicUsize::new(0)),
+        };
+        let path = tmp.join("p.log");
+        pump(
+            std::io::Cursor::new(data.clone().into_bytes()),
+            out.clone(),
+            Some(FileTarget::new(path.clone(), None, 2)),
+            Echo::Prefixed {
+                name: "web".to_string(),
+                writer: Box::new(writer),
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            data,
+            "disk keeps the original lines"
+        );
+        assert_eq!(
+            String::from_utf8(echo_data.lock().unwrap().clone()).unwrap(),
+            format!("[web] 你好世界\n[web] {long}\n"),
+            "terminal echo keeps the original lines"
+        );
+        assert_eq!(
+            out.tail(10),
+            vec!["xxxx"],
+            "the second oversized line cleared the first; memory holds its prefix"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)).unwrap(),
+            SubItem::Lines(vec!["你".to_string(), "xxxx".to_string()]),
+            "subscribers receive the truncated batch"
+        );
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

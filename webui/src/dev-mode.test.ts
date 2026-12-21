@@ -75,7 +75,7 @@ function doc(programs: ProgramInfo[], pending: StatusDoc['pending'] = emptyPendi
       monitor_interval: 1,
       uptime_secs: 90,
       config_source: '/tmp/appkeeper.toml',
-      log_buffer_lines: 1000,
+      log_buffer_bytes: 2 * 1024 * 1024,
     },
     pending,
     programs,

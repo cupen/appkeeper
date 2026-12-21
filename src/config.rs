@@ -365,6 +365,17 @@ pub fn parse_size(s: &str) -> Result<u64> {
         .with_context(|| format!("size {s:?} overflows u64 bytes"))
 }
 
+/// Parse an in-memory log-buffer budget: the same size syntax as [`parse_size`]
+/// (KB/MB/GB in 1024 steps, or plain bytes), but the value MUST be > 0
+/// (configuration spec: 日志缓冲字节上限配置).
+pub fn parse_log_buffer_size(s: &str) -> Result<u64> {
+    let bytes = parse_size(s).with_context(|| format!("invalid log_buffer_size {s:?}"))?;
+    if bytes == 0 {
+        bail!("log_buffer_size must be > 0, got {s:?}");
+    }
+    Ok(bytes)
+}
+
 // ---------------------------------------------------------------------------
 // restart policy
 // ---------------------------------------------------------------------------
@@ -655,6 +666,11 @@ pub fn validate_listen_addr(s: &str) -> std::result::Result<(), String> {
 pub const DEFAULT_LOG_MAX_SIZE: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_LOG_ROTATE_KEEP: u32 = 2;
 
+/// Built-in memory log buffer budget per program (stdout + stderr combined):
+/// 2MB = 2×1024² bytes (configuration spec: 日志缓冲字节上限配置).
+pub const DEFAULT_LOG_BUFFER_SIZE: &str = "2MB";
+pub const DEFAULT_LOG_BUFFER_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Fixed absolute default so the log location never depends on where the
 /// daemon config lives. `/tmp` is volatile by design (see README); pin an
 /// absolute `log_dir` (e.g. `/var/log/appkeeper`) for logs that survive reboots.
@@ -683,7 +699,10 @@ pub struct DaemonSettings {
     /// endpoint has no application credential; the OS decides by owner).
     /// `None` = unconfigured.
     pub auth_token: Option<String>,
-    pub log_buffer_lines: usize,
+    /// Memory log buffer budget per program (stdout+stderr shared), a size
+    /// string such as `"2MB"` (kept verbatim for `config --get`/template
+    /// echo; runtime bytes via [`DaemonSettings::log_buffer_bytes`]).
+    pub log_buffer_size: String,
     pub app_dir: PathBuf,
     /// Persistent-state directory (harden-daemon-autostart): where the
     /// `unless-stopped` user-stop records live. MUST be absolute when
@@ -700,9 +719,16 @@ pub struct DaemonSettings {
 /// in the file is worse than one that stops the daemon). The list was
 /// `[host, port, auth_token]` before tcp-control-endpoint: `auth_token`
 /// returned as a conditional key and left this list.
-pub const REMOVED_DAEMON_KEYS: [&str; 2] = ["host", "port"];
+pub const REMOVED_DAEMON_KEYS: [&str; 3] = ["host", "port", "log_buffer_lines"];
 
 fn removed_key_error(key: &str) -> String {
+    if key == "log_buffer_lines" {
+        return "daemon.log_buffer_lines has been removed: the in-memory log buffer is now a \
+                per-program byte budget — set `log_buffer_size` instead (a size string, e.g. \
+                `log_buffer_size = \"2MB\"`; `ak config --set log_buffer_size=2MB`), and delete \
+                the old key"
+            .to_string();
+    }
     format!(
         "daemon.{key} has been removed: the control endpoint is one URL now — set `socket` \
          instead (a local IPC path or `tcp://host:port`; `ak config --set socket=<endpoint>`), \
@@ -750,11 +776,13 @@ struct DaemonSettingsRaw {
     monitor_interval: Option<f64>,
     socket: Option<PathBuf>,
     auth_token: Option<String>,
-    log_buffer_lines: Option<usize>,
+    log_buffer_size: Option<String>,
     app_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     host: Option<toml::Value>,
     port: Option<toml::Value>,
+    /// Removed key: parsed only so the error can point at `log_buffer_size`.
+    log_buffer_lines: Option<toml::Value>,
 }
 
 impl<'de> serde::Deserialize<'de> for DaemonSettings {
@@ -762,10 +790,11 @@ impl<'de> serde::Deserialize<'de> for DaemonSettings {
         use serde::de::Error as _;
         let raw = DaemonSettingsRaw::deserialize(d)?;
         for key in REMOVED_DAEMON_KEYS {
-            let present = if key == "host" {
-                raw.host.is_some()
-            } else {
-                raw.port.is_some()
+            let present = match key {
+                "host" => raw.host.is_some(),
+                "port" => raw.port.is_some(),
+                "log_buffer_lines" => raw.log_buffer_lines.is_some(),
+                _ => false,
             };
             if present {
                 return Err(D::Error::custom(removed_key_error(key)));
@@ -785,8 +814,8 @@ impl<'de> serde::Deserialize<'de> for DaemonSettings {
             out.socket = v;
         }
         out.auth_token = raw.auth_token.filter(|t| !t.is_empty());
-        if let Some(v) = raw.log_buffer_lines {
-            out.log_buffer_lines = v;
+        if let Some(v) = raw.log_buffer_size {
+            out.log_buffer_size = v;
         }
         if let Some(v) = raw.app_dir {
             out.app_dir = v;
@@ -806,13 +835,23 @@ impl Default for DaemonSettings {
             monitor_interval: 1.0,
             socket: crate::transport::Endpoint::default_path(),
             auth_token: None,
-            log_buffer_lines: 1000,
+            log_buffer_size: DEFAULT_LOG_BUFFER_SIZE.to_string(),
             // Registry default name (run-daemon-first D9): `app.d` under the
             // daemon config's directory (production default
             // `/etc/appkeeper/app.d`). An explicit `app_dir` overrides it.
             app_dir: PathBuf::from("app.d"),
             state_dir: None,
         }
+    }
+}
+
+impl DaemonSettings {
+    /// The configured memory log-buffer budget in bytes (the global default
+    /// for programs that do not override `log.buffer_size`). Falls back to
+    /// the built-in 2MB if somehow unparsable (whole-config validation
+    /// rejects invalid values before this is ever consulted at runtime).
+    pub fn log_buffer_bytes(&self) -> u64 {
+        parse_log_buffer_size(&self.log_buffer_size).unwrap_or(DEFAULT_LOG_BUFFER_BYTES)
     }
 }
 
@@ -1144,8 +1183,8 @@ impl DaemonConfig {
                 }
             }
         }
-        if d.log_buffer_lines == 0 {
-            errors.push("daemon.log_buffer_lines: must be > 0".to_string());
+        if let Err(e) = parse_log_buffer_size(&d.log_buffer_size) {
+            errors.push(format!("daemon.log_buffer_size: {e:#}"));
         }
         if let Some(def) = &self.app_default {
             check_level_defaults("[app-default]", def, &mut errors);
@@ -1219,6 +1258,19 @@ pub struct LogOptions {
     pub max_size: Option<String>,
     /// Number of compressed archives to keep (`log-management` spec).
     pub keep: Option<u32>,
+    /// In-memory log buffer byte budget for this program (`"2MB"`; must be
+    /// > 0). Merged field-wise across `[program.*] > [app] > [app-default]`;
+    /// the daemon-level `log_buffer_size` sits below those layers.
+    pub buffer_size: Option<String>,
+}
+
+impl LogOptions {
+    /// Does this layer set a rotation field (`max_size` / `keep`)? Only
+    /// rotation triggers the foreground `ak dev` "log table ignored" note;
+    /// `buffer_size` alone is honored there (design D2 / foreground-run).
+    pub fn sets_rotation(&self) -> bool {
+        self.max_size.is_some() || self.keep.is_some()
+    }
 }
 
 /// Optional program-level knobs shared across layers. Each layer may set any
@@ -1341,6 +1393,11 @@ fn check_level_defaults(label: &str, l: &AppDefaults, errors: &mut Vec<String>) 
             "{label}: `sandbox` is only supported on [program.*]; the default layers do not \
              merge it"
         ));
+    }
+    if let Some(bs) = l.log.as_ref().and_then(|l| l.buffer_size.as_deref())
+        && let Err(e) = parse_log_buffer_size(bs)
+    {
+        errors.push(format!("{label}.log.buffer_size: {e:#}"));
     }
     if let Some(b) = l.restart_backoff
         && b <= 0.0
@@ -1957,6 +2014,10 @@ pub struct ResolvedProgram {
     pub restart_on_unhealthy: bool,
     pub log_max_size: Option<u64>,
     pub log_rotate_keep: u32,
+    /// Declared per-program in-memory log buffer byte budget (`log.buffer_size`
+    /// after the three-layer merge), `None` = use the daemon global budget.
+    #[serde(default)]
+    pub log_buffer_bytes: Option<u64>,
     pub health: Option<HealthCheck>,
     /// Optional Linux sandbox. `None` = the table was never declared;
     /// `Some(SandboxSpec { .. all None })` = the explicit `sandbox = {}`.
@@ -2325,6 +2386,35 @@ pub fn resolve_program(
         .or_else(|| meta.and_then(|m| m.log.as_ref()).and_then(|l| l.keep))
         .or_else(|| defaults.and_then(|d| d.log.as_ref()).and_then(|l| l.keep))
         .unwrap_or(DEFAULT_LOG_ROTATE_KEEP);
+    // `buffer_size` merges field-wise like max_size/keep. Every layer is
+    // parsed (even a shadowed one) so an invalid [app]/[app-default] value is
+    // rejected at resolve/validate time, not silently ignored.
+    let program_buffer = raw
+        .log
+        .as_ref()
+        .and_then(|l| l.buffer_size.as_deref())
+        .map(|s| {
+            parse_log_buffer_size(s)
+                .with_context(|| format!("program[{prog_name}].log.buffer_size: {s:?}"))
+        })
+        .transpose()?;
+    let app_buffer = meta
+        .and_then(|m| m.log.as_ref())
+        .and_then(|l| l.buffer_size.as_deref())
+        .map(|s| {
+            parse_log_buffer_size(s)
+                .with_context(|| format!("app[{app_name}].log.buffer_size: {s:?}"))
+        })
+        .transpose()?;
+    let defaults_buffer = defaults
+        .and_then(|d| d.log.as_ref())
+        .and_then(|l| l.buffer_size.as_deref())
+        .map(|s| {
+            parse_log_buffer_size(s)
+                .with_context(|| format!("[app-default].log.buffer_size: {s:?}"))
+        })
+        .transpose()?;
+    let log_buffer_bytes = program_buffer.or(app_buffer).or(defaults_buffer);
 
     if restart_backoff <= 0.0 {
         bail!("program[{prog_name}]: restart_backoff must be > 0");
@@ -2422,6 +2512,7 @@ pub fn resolve_program(
         restart_on_unhealthy,
         log_max_size,
         log_rotate_keep,
+        log_buffer_bytes,
         health,
         sandbox,
         hash: 0,
@@ -3083,8 +3174,15 @@ pub fn resolve_declaration_for_run(
         let abs = resolve_command_on(caller_path, &p.command)?;
         p.command = abs.display().to_string();
     }
-    let ignores_log_table = raw.app.as_ref().and_then(|m| m.log.as_ref()).is_some()
-        || raw.program.values().any(|p| p.log.is_some());
+    let ignores_log_table = raw
+        .app
+        .as_ref()
+        .and_then(|m| m.log.as_ref())
+        .is_some_and(LogOptions::sets_rotation)
+        || raw
+            .program
+            .values()
+            .any(|p| p.log.as_ref().is_some_and(LogOptions::sets_rotation));
     let ignores_actions = raw.program.values().any(|p| !p.action.is_empty());
     Ok(ForegroundDeclaration {
         app,
@@ -3247,7 +3345,6 @@ pub fn import_legacy(legacy_path: &Path) -> Result<LegacyImport> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyValue {
     Str(String),
-    Int(i64),
     Float(f64),
 }
 
@@ -3255,7 +3352,6 @@ impl std::fmt::Display for KeyValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KeyValue::Str(s) => f.write_str(s),
-            KeyValue::Int(i) => write!(f, "{i}"),
             KeyValue::Float(v) => f.write_str(&fmt_float(*v)),
         }
     }
@@ -3272,9 +3368,10 @@ fn fmt_float(v: f64) -> String {
 }
 
 /// Type parsers for the known `[daemon]` keys (design D3). Range rules that
-/// belong to whole-config validation (e.g. monitor_interval <= 60, non-zero
-/// log_buffer_lines) are NOT duplicated here — the post-write validation
-/// catches them and the write rolls back.
+/// belong to whole-config validation (e.g. monitor_interval <= 60) are NOT
+/// duplicated here — the post-write validation catches them and the write
+/// rolls back. `log_buffer_size` is parsed here because its size syntax (and
+/// > 0) is the key's own type.
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
 fn parse_log_level(s: &str) -> std::result::Result<KeyValue, String> {
@@ -3326,14 +3423,14 @@ fn parse_monitor_interval(s: &str) -> std::result::Result<KeyValue, String> {
     Ok(KeyValue::Float(v))
 }
 
-fn parse_count(s: &str) -> std::result::Result<KeyValue, String> {
-    let v: i64 = s
-        .parse()
-        .map_err(|_| format!("log_buffer_lines must be a non-negative integer, got {s:?}"))?;
-    if v < 0 {
-        return Err(format!("log_buffer_lines must be >= 0, got {s:?}"));
-    }
-    Ok(KeyValue::Int(v))
+/// `daemon.log_buffer_size`: a size string whose parsed byte value must be
+/// > 0; the string itself is stored verbatim (config --get echoes it, the
+/// init template renders it) so `"2MB"` round-trips rather than becoming a
+/// bare byte count.
+fn parse_log_buffer_size_key(s: &str) -> std::result::Result<KeyValue, String> {
+    parse_log_buffer_size(s)
+        .map(|_| KeyValue::Str(s.to_string()))
+        .map_err(|e| format!("{e:#}"))
 }
 
 fn parse_string(s: &str) -> std::result::Result<KeyValue, String> {
@@ -3397,8 +3494,8 @@ pub const DAEMON_KEYS: &[DaemonKey] = &[
         parse: parse_daemon_auth_token,
     },
     DaemonKey {
-        name: "log_buffer_lines",
-        parse: parse_count,
+        name: "log_buffer_size",
+        parse: parse_log_buffer_size_key,
     },
     DaemonKey {
         name: "app_dir",
@@ -3495,7 +3592,7 @@ pub fn daemon_key_display(settings: &DaemonSettings, name: &str) -> String {
         // Unconfigured prints the empty string (spec: --get auth_token 未配置
         // 打印空串) — the key has no default to fall back to.
         "auth_token" => settings.auth_token.clone().unwrap_or_default(),
-        "log_buffer_lines" => settings.log_buffer_lines.to_string(),
+        "log_buffer_size" => settings.log_buffer_size.clone(),
         "app_dir" => settings.app_dir.to_string_lossy().into_owned(),
         // Unconfigured prints the derived platform State default for THIS
         // process environment (spec: 服务形态的实际取值由 systemd 注入，可能与
@@ -3600,7 +3697,6 @@ fn inline_value_decor(tbl: &toml_edit::InlineTable, key: &str) -> ValueDecor {
 fn typed_value_item(kv: &KeyValue, decor: ValueDecor) -> toml_edit::Item {
     let mut item = match kv {
         KeyValue::Str(s) => toml_edit::value(s.clone()),
-        KeyValue::Int(i) => toml_edit::value(*i),
         KeyValue::Float(f) => toml_edit::value(*f),
     };
     if let Some(v) = item.as_value_mut() {
@@ -3914,9 +4010,12 @@ socket = {socket}
 # SSH tunnel). On the default path form this key must stay commented out:
 # setting auth_token on a local IPC endpoint is a validation error.
 # auth_token = \"change-me\"
-# Recent output lines kept in memory per stream (the source for
-# `ak log` and the webui live log).
-log_buffer_lines = {log_buffer_lines}
+# In-memory log buffer budget per program, stdout+stderr combined (the source
+# for `ak log` and the webui live log). Size string: KB/MB/GB (1024 steps) or
+# plain bytes; must be > 0. Per-program override: [program.<name>.log]
+# buffer_size = 1MB. Oldest whole lines are evicted when over budget;
+# a single line longer than the budget keeps only its leading UTF-8 prefix.
+log_buffer_size = {log_buffer_size}
 # App registry directory: one <name>.toml record per registered app.
 # A relative value resolves against the directory of THIS config file.
 app_dir = {app_dir}
@@ -3926,7 +4025,7 @@ app_dir = {app_dir}
         log_dir = s(&d.log_dir.to_string_lossy()),
         monitor_interval = fmt_float(d.monitor_interval),
         socket = s(&d.socket.to_string_lossy()),
-        log_buffer_lines = d.log_buffer_lines,
+        log_buffer_size = s(&d.log_buffer_size),
         app_dir = s(&d.app_dir.to_string_lossy()),
     );
     out.push_str(INIT_APP_DEFAULT_SECTION);
@@ -6137,6 +6236,153 @@ mod tests {
             }
         }
     }
+
+    /// configuration: `log.buffer_size` merges field-wise over the three
+    /// layers (program > [app] > [app-default]); unset leaves the daemon
+    /// global fallback for the supervisor.
+    #[test]
+    fn log_buffer_size_merges_across_layers() {
+        // Program layer wins; the literal inline form and the section form
+        // are equivalent.
+        let inline = app_of("[program.a]\ncommand='x'\nlog = { buffer_size = \"1MB\" }\n").unwrap();
+        assert_eq!(inline.programs[0].log_buffer_bytes, Some(1024 * 1024));
+        let section =
+            app_of("[program.a]\ncommand='x'\n\n[program.a.log]\nbuffer_size = \"1MB\"\n").unwrap();
+        assert_eq!(section.programs[0].log_buffer_bytes, Some(1024 * 1024));
+
+        // Program unset -> the [app] layer applies.
+        let app_layer =
+            app_of("[app]\nlog = { buffer_size = \"3MB\" }\n[program.a]\ncommand='x'\n").unwrap();
+        assert_eq!(
+            app_layer.programs[0].log_buffer_bytes,
+            Some(3 * 1024 * 1024)
+        );
+
+        // Program wins over [app]; [app] wins over [app-default].
+        let both = app_of(
+            "[app]\nlog = { buffer_size = \"3MB\" }\n\
+             [program.a]\ncommand='x'\nlog = { buffer_size = \"1MB\" }\n",
+        )
+        .unwrap();
+        assert_eq!(both.programs[0].log_buffer_bytes, Some(1024 * 1024));
+
+        let raw: AppRaw = toml::from_str("[program.a]\ncommand='x'\n").unwrap();
+        let defaults = AppDefaults {
+            log: Some(LogOptions {
+                buffer_size: Some("4MB".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let app = resolve_app(
+            "demo",
+            Path::new("/opt/demo/appkeeper.toml"),
+            &raw,
+            Some(&defaults),
+        )
+        .unwrap();
+        assert_eq!(app.programs[0].log_buffer_bytes, Some(4 * 1024 * 1024));
+
+        // Field-wise merge: the program's max_size does not drop the app-level
+        // buffer_size.
+        let merged = app_of(
+            "[app]\nlog = { buffer_size = \"3MB\" }\n\
+             [program.a]\ncommand='x'\nlog = { max_size = \"10MB\" }\n",
+        )
+        .unwrap();
+        assert_eq!(merged.programs[0].log_buffer_bytes, Some(3 * 1024 * 1024));
+        assert_eq!(merged.programs[0].log_max_size, Some(10 * 1024 * 1024));
+
+        // Nothing declared -> None (the daemon global budget is applied at
+        // program construction, not baked into the resolved definition).
+        let unset = app_of("[program.a]\ncommand='x'\n").unwrap();
+        assert_eq!(unset.programs[0].log_buffer_bytes, None);
+    }
+
+    /// configuration: invalid `buffer_size` values are rejected at every
+    /// layer that can carry them, even when a higher layer shadows the
+    /// invalid value.
+    #[test]
+    fn invalid_log_buffer_size_layers_are_rejected() {
+        for bad in ["0", "-1", "2TB", "abc", ""] {
+            let program_err = format!(
+                "{:#}",
+                app_of(&format!(
+                    "[program.a]\ncommand='x'\nlog = {{ buffer_size = \"{bad}\" }}\n"
+                ))
+                .err()
+                .unwrap()
+            );
+            assert!(
+                program_err.contains("buffer_size"),
+                "program {bad:?}: {program_err}"
+            );
+            let app_err = format!(
+                "{:#}",
+                app_of(&format!(
+                    "[app]\nlog = {{ buffer_size = \"{bad}\" }}\n[program.a]\ncommand='x'\n"
+                ))
+                .err()
+                .unwrap()
+            );
+            assert!(app_err.contains("buffer_size"), "app {bad:?}: {app_err}");
+            let cfg: DaemonConfig = toml::from_str(&format!(
+                "[app-default]\nlog = {{ buffer_size = \"{bad}\" }}\n"
+            ))
+            .unwrap();
+            let defaults_err = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(
+                defaults_err.contains("buffer_size"),
+                "app-default {bad:?}: {defaults_err}"
+            );
+        }
+        // A shadowed invalid app layer is still rejected.
+        let shadowed = format!(
+            "{:#}",
+            app_of(
+                "[app]\nlog = { buffer_size = \"0\" }\n\
+                 [program.a]\ncommand='x'\nlog = { buffer_size = \"1MB\" }\n"
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(shadowed.contains("buffer_size"), "{shadowed}");
+    }
+
+    /// configuration: the daemon key defaults to `"2MB"` (2×1024² bytes),
+    /// validates its size string, and the removed line key is a targeted
+    /// parse error pointing at `log_buffer_size`.
+    #[test]
+    fn daemon_log_buffer_size_default_and_validation() {
+        let d = DaemonSettings::default();
+        assert_eq!(d.log_buffer_size, "2MB");
+        assert_eq!(d.log_buffer_bytes(), 2 * 1024 * 1024);
+
+        let cfg: DaemonConfig = toml::from_str("[daemon]\nlog_buffer_size = \"4MB\"\n").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.daemon.log_buffer_size, "4MB");
+        assert_eq!(cfg.daemon.log_buffer_bytes(), 4 * 1024 * 1024);
+        let bytes: DaemonConfig =
+            toml::from_str("[daemon]\nlog_buffer_size = \"2097152\"\n").unwrap();
+        bytes.validate().unwrap();
+        assert_eq!(bytes.daemon.log_buffer_bytes(), 2 * 1024 * 1024);
+
+        for bad in ["0", "-1", "2TB", "abc", ""] {
+            let cfg: DaemonConfig =
+                toml::from_str(&format!("[daemon]\nlog_buffer_size = \"{bad}\"\n")).unwrap();
+            let err = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(err.contains("daemon.log_buffer_size"), "{bad:?}: {err}");
+        }
+
+        let old = format!(
+            "{:#}",
+            toml::from_str::<DaemonConfig>("[daemon]\nlog_buffer_lines = 1000\n").unwrap_err()
+        );
+        assert!(
+            old.contains("removed") && old.contains("log_buffer_size"),
+            "the removed key must name its replacement: {old}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6163,7 +6409,7 @@ mod config_cmd_tests {
                 "monitor_interval",
                 "socket",
                 "auth_token",
-                "log_buffer_lines",
+                "log_buffer_size",
                 "app_dir",
                 "state_dir"
             ]
@@ -6502,16 +6748,18 @@ mod config_cmd_tests {
                 "monitor_interval {bad:?} must be rejected"
             );
         }
-        // log_buffer_lines: non-negative integer.
-        assert_eq!(
-            parse("log_buffer_lines", "1000").unwrap(),
-            KeyValue::Int(1000)
-        );
-        assert_eq!(parse("log_buffer_lines", "0").unwrap(), KeyValue::Int(0));
-        for bad in ["abc", "-1", "1.5", ""] {
+        // log_buffer_size: a size string whose bytes are > 0; the string is
+        // kept verbatim for config --get / template echo.
+        for ok in ["2MB", "4MB", "512KB", "1GB", "2097152", " 1MB "] {
             assert!(
-                parse("log_buffer_lines", bad).is_err(),
-                "log_buffer_lines {bad:?} must be rejected"
+                matches!(parse("log_buffer_size", ok).unwrap(), KeyValue::Str(_)),
+                "log_buffer_size {ok:?} must be accepted as a size string"
+            );
+        }
+        for bad in ["0", "-1", "2TB", "abc", "", "1.5MB"] {
+            assert!(
+                parse("log_buffer_size", bad).is_err(),
+                "log_buffer_size {bad:?} must be rejected"
             );
         }
         // Strings accept anything.
@@ -6557,8 +6805,8 @@ mod config_cmd_tests {
         // Unset key in an existing file still falls back to the default
         // (spec: 回退内置默认).
         assert_eq!(
-            config_effective_value(Some(text), "log_buffer_lines").unwrap(),
-            "1000"
+            config_effective_value(Some(text), "log_buffer_size").unwrap(),
+            "2MB"
         );
         // The removed keys are rejected with an explanation, not as unknowns.
         for removed in REMOVED_DAEMON_KEYS {
@@ -6583,7 +6831,7 @@ mod config_cmd_tests {
 [daemon]
 # first key
 log_level = \"info\"
-log_buffer_lines = 7          # custom order + trailing note
+log_buffer_size = \"2MB\"          # custom order + trailing note
 # the socket comment
 socket = \"/tmp/old.sock\" # trailing
 app_dir = \"apps\"
@@ -6603,7 +6851,7 @@ autostart = true
             "# header comment",
             "# first key",
             "log_level = \"info\"",
-            "log_buffer_lines = 7          # custom order + trailing note",
+            "log_buffer_size = \"2MB\"          # custom order + trailing note",
             "# the socket comment",
             "app_dir = \"apps\"",
             "[app-default]",
@@ -6677,9 +6925,9 @@ autostart = true
     /// parse_sets validates every pair up front (all-or-nothing).
     #[test]
     fn parse_sets_is_all_or_nothing() {
-        let pairs = vec!["log_buffer_lines=80".to_string(), "foo=1".to_string()];
+        let pairs = vec!["log_buffer_size=4MB".to_string(), "foo=1".to_string()];
         assert!(parse_sets(&pairs).is_err(), "unknown key rejects the batch");
-        let pairs = vec!["log_buffer_lines".to_string()];
+        let pairs = vec!["log_buffer_size".to_string()];
         assert!(parse_sets(&pairs).is_err(), "missing '=' is rejected");
         let pairs = vec![
             "socket=/tmp/a.sock".to_string(),
@@ -6695,12 +6943,12 @@ autostart = true
     #[test]
     fn delete_removes_key_and_falls_back_to_default() {
         // The comment sits above `socket`, so it goes with it (a comment
-        // attached to a key is that key's decor); `log_buffer_lines` keeps
+        // attached to a key is that key's decor); `log_buffer_size` keeps
         // its own comment and must survive.
         let base = "\
 [daemon]
 socket = \"/tmp/old.sock\"
-log_buffer_lines = 7   # kept note
+log_buffer_size = \"2MB\"   # kept note
 ";
         let rendered = match config_apply_deletes(base, &["socket".to_string()]).unwrap() {
             DeleteOutcome::Changed(t) => t,
@@ -6829,7 +7077,7 @@ log_buffer_lines = 7   # kept note
 # socket note
 socket = \"/tmp/old.sock\"
 app_dir = \"apps\"
-log_buffer_lines = 7
+log_buffer_size = \"2MB\"
 ";
         let rendered =
             match config_apply_deletes(base, &["socket".to_string(), "daemon.app_dir".to_string()])
@@ -6840,7 +7088,7 @@ log_buffer_lines = 7
         assert!(!rendered.contains("/tmp/old.sock"), "{rendered}");
         assert!(!rendered.contains("app_dir"), "{rendered}");
         assert!(
-            rendered.contains("log_buffer_lines = 7"),
+            rendered.contains("log_buffer_size = \"2MB\""),
             "the untouched key survives: {rendered}"
         );
         load_daemon_text(&rendered).unwrap();
@@ -6871,7 +7119,13 @@ log_buffer_lines = 7
         assert_eq!(cfg.daemon.log_dir, d.log_dir);
         assert_eq!(cfg.daemon.monitor_interval, d.monitor_interval);
         assert_eq!(cfg.daemon.socket, d.socket);
-        assert_eq!(cfg.daemon.log_buffer_lines, d.log_buffer_lines);
+        assert_eq!(cfg.daemon.log_buffer_size, d.log_buffer_size);
+        assert_eq!(cfg.daemon.log_buffer_size, "2MB");
+        assert!(text.contains("log_buffer_size = \"2MB\""), "{text}");
+        assert!(
+            !text.contains("log_buffer_lines"),
+            "the removed line key must not appear in the template:\n{text}"
+        );
         assert_eq!(cfg.daemon.app_dir, d.app_dir);
         // harden-daemon-autostart 2.2: state_dir is documented as a COMMENTED
         // line (unset = derived from $STATE_DIRECTORY / the platform State
@@ -7434,5 +7688,159 @@ log_buffer_lines = 7
         assert!(run.ignores_log_table);
         assert!(run.ignores_actions);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// configuration: `buffer_size` alone is honored by `ak dev` (no
+    /// rotation-ignored note); `max_size`/`keep` still trigger it; a `-c`
+    /// `[app-default]` log table supplies the default budget.
+    #[test]
+    fn dev_declaration_buffer_size_and_ignores_log_table() {
+        let dir = fg_temp("buffer");
+        let base = std::fs::canonicalize(&dir).unwrap();
+        let only_buffer = format!(
+            "[program.web]\ncommand = \"{}\"\nlog = {{ buffer_size = \"1MB\" }}\n",
+            shell_command()
+        );
+        let run =
+            resolve_declaration_for_run(&only_buffer, &base, "shop", None, &BTreeMap::new(), None)
+                .unwrap();
+        let web = run.app.programs.iter().find(|p| p.name == "web").unwrap();
+        assert_eq!(web.log_buffer_bytes, Some(1024 * 1024));
+        assert!(
+            !run.ignores_log_table,
+            "buffer_size alone must not print the rotation-ignored note"
+        );
+
+        let with_rotation = format!(
+            "[program.web]\ncommand = \"{}\"\n\
+             log = {{ max_size = \"10MB\", buffer_size = \"1MB\" }}\n",
+            shell_command()
+        );
+        let run = resolve_declaration_for_run(
+            &with_rotation,
+            &base,
+            "shop",
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            run.app.programs[0].log_buffer_bytes,
+            Some(1024 * 1024),
+            "the budget survives while rotation is ignored"
+        );
+        assert!(run.ignores_log_table, "max_size still triggers the note");
+
+        // `-c` [app-default] log.buffer_size is a default the declaration can
+        // override; a declaration without it inherits the default.
+        let no_log = format!("[program.web]\ncommand = \"{}\"\n", shell_command());
+        let defaults = AppDefaults {
+            log: Some(LogOptions {
+                buffer_size: Some("2MB".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let run = resolve_declaration_for_run(
+            &no_log,
+            &base,
+            "shop",
+            None,
+            &BTreeMap::new(),
+            Some(&defaults),
+        )
+        .unwrap();
+        assert_eq!(run.app.programs[0].log_buffer_bytes, Some(2 * 1024 * 1024));
+        assert!(!run.ignores_log_table);
+        let run = resolve_declaration_for_run(
+            &only_buffer,
+            &base,
+            "shop",
+            None,
+            &BTreeMap::new(),
+            Some(&defaults),
+        )
+        .unwrap();
+        assert_eq!(
+            run.app.programs[0].log_buffer_bytes,
+            Some(1024 * 1024),
+            "the declaration still wins over the -c default"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// configuration: the removed `log_buffer_lines` key is rejected by every
+    /// config action (set/get/delete and writes over an old file), naming the
+    /// replacement `log_buffer_size` and never silently interpreted as lines.
+    #[test]
+    fn removed_log_buffer_lines_key_is_rejected_by_config_actions() {
+        for pair in ["log_buffer_lines=2000", "daemon.log_buffer_lines=2000"] {
+            let msg = parse_sets(&[pair.to_string()]).unwrap_err().to_string();
+            assert!(
+                msg.contains("removed") && msg.contains("log_buffer_size"),
+                "{pair}: {msg}"
+            );
+        }
+        let msg = config_effective_value(None, "log_buffer_lines")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("removed") && msg.contains("log_buffer_size"),
+            "{msg}"
+        );
+        let msg = format!(
+            "{:#}",
+            config_apply_deletes(
+                "[daemon]\nlog_buffer_lines = 1000\n",
+                &["log_buffer_lines".to_string()],
+            )
+            .unwrap_err()
+        );
+        assert!(
+            msg.contains("removed") && msg.contains("log_buffer_size"),
+            "{msg}"
+        );
+        // A file still carrying the old key cannot be modified silently.
+        let msg = format!(
+            "{:#}",
+            config_apply_sets(
+                "[daemon]\nlog_buffer_lines = 1000\n",
+                &[("log_level".to_string(), KeyValue::Str("debug".into()))],
+            )
+            .unwrap_err()
+        );
+        assert!(
+            msg.contains("log_buffer_lines") && msg.contains("log_buffer_size"),
+            "{msg}"
+        );
+    }
+
+    /// configuration: `config --set log_buffer_size=4MB` stores and displays
+    /// the size string verbatim; `--delete` falls back to the 2MB default.
+    #[test]
+    fn config_set_get_delete_roundtrips_log_buffer_size_string() {
+        let base = "[daemon]\nsocket = \"/tmp/ak.sock\"\n";
+        let sets = parse_sets(&["log_buffer_size=4MB".to_string()]).unwrap();
+        let rendered = config_apply_sets(base, &sets).unwrap();
+        assert!(rendered.contains("log_buffer_size = \"4MB\""), "{rendered}");
+        assert_eq!(
+            config_effective_value(Some(&rendered), "log_buffer_size").unwrap(),
+            "4MB"
+        );
+        let deleted =
+            match config_apply_deletes(&rendered, &["log_buffer_size".to_string()]).unwrap() {
+                DeleteOutcome::Changed(t) => t,
+                other => panic!("expected Changed, got {other:?}"),
+            };
+        assert_eq!(
+            config_effective_value(Some(&deleted), "log_buffer_size").unwrap(),
+            "2MB"
+        );
+        // Default from a missing file is the same 2MB string.
+        assert_eq!(
+            config_effective_value(None, "log_buffer_size").unwrap(),
+            "2MB"
+        );
     }
 }

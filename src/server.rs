@@ -123,6 +123,11 @@ pub(crate) struct ProgramInfo {
     /// successful probe. Backward-compatible addition.
     #[serde(default)]
     pub health_confirmed: bool,
+    /// Effective in-memory log buffer budget for this program in bytes
+    /// (stdout+stderr shared; includes `log.buffer_size` overrides). Fixed
+    /// when the program object was constructed. Backward-compatible addition.
+    #[serde(default)]
+    pub log_buffer_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,9 +187,12 @@ pub(crate) struct DaemonInfo {
     pub uptime_secs: f64,
     /// Where the daemon config was loaded from.
     pub config_source: String,
-    /// The ring-buffer cap (lines) the daemon keeps for log tail replay
-    /// (`daemon.log_buffer_lines`); the console labels the effective limit.
-    pub log_buffer_lines: usize,
+    /// The daemon-wide memory log buffer budget in bytes
+    /// (`daemon.log_buffer_size` parsed; the built-in 2MB) that programs
+    /// without a `log.buffer_size` override inherit. The console labels this
+    /// as the global default; each program carries its effective value.
+    #[serde(default)]
+    pub log_buffer_bytes: u64,
     /// The service manager running this daemon (harden-daemon-autostart
     /// 4.3): `systemd`, `scm`, or `null` for manual starts. Backward-
     /// compatible addition — consumers that ignore it are unaffected.
@@ -214,7 +222,12 @@ fn daemon_info(st: &crate::supervisor::SupervisorState, sup: &Arc<Supervisor>) -
         monitor_interval: st.config.daemon.monitor_interval,
         uptime_secs: (sup.uptime_secs() * 100.0).round() / 100.0,
         config_source: sup.config_path().display().to_string(),
-        log_buffer_lines: st.config.daemon.log_buffer_lines,
+        log_buffer_bytes: match sup.host() {
+            crate::supervisor::Host::Daemon => st.config.daemon.log_buffer_bytes(),
+            // ak dev never reads the daemon `log_buffer_size` key; the
+            // in-process console reports the built-in 2MB budget.
+            crate::supervisor::Host::Dev => crate::config::DEFAULT_LOG_BUFFER_BYTES,
+        },
         // No registry and no service manager in the dev host (add-dev-webui
         // D7); the daemon keeps its settled `managed_by` verdict.
         managed_by: match sup.host() {
@@ -369,6 +382,7 @@ pub(crate) fn program_info(
         description: description.map(String::from),
         program_desc: program_desc.map(String::from),
         health_confirmed: p.health_confirmed(),
+        log_buffer_bytes: p.log_buffer_bytes(),
     }
 }
 
@@ -2072,6 +2086,7 @@ mod tests {
             description: None,
             program_desc: None,
             health_confirmed: true,
+            log_buffer_bytes: 2 * 1024 * 1024,
         };
         StatusDoc {
             daemon: DaemonInfo {
@@ -2093,7 +2108,7 @@ mod tests {
                 monitor_interval: 1.0,
                 uptime_secs: 5.0,
                 config_source: "/tmp/appkeeper.toml".into(),
-                log_buffer_lines: 1000,
+                log_buffer_bytes: 2 * 1024 * 1024,
                 managed_by: None,
             },
             programs: vec![info],
@@ -2213,34 +2228,91 @@ mod tests {
     }
 
     /// webui-api「守护概况携带日志缓冲上限」: the one `DaemonInfo` constructor
-    /// projects `daemon.log_buffer_lines` verbatim (default 1000), so the
-    /// `/v1/status`, `/api/overview` and WS-snapshot surfaces cannot drift;
-    /// JSON and msgpack decode to the same value.
+    /// projects the daemon `log_buffer_size` parsed to bytes (built-in 2MB),
+    /// so `/v1/status`, `/api/overview` and the WS snapshot cannot drift;
+    /// JSON and msgpack decode to the same value, and the removed line field
+    /// never appears on the wire.
     #[test]
-    fn daemon_info_carries_log_buffer_lines() {
+    fn daemon_info_carries_log_buffer_bytes() {
         let dir = std::env::temp_dir().join(format!("ak-test-loglbuf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // Default config → the documented 1000-line default.
+        // Default config → the documented 2×1024²-byte default.
         let sup = Supervisor::new(crate::config::DaemonConfig::default(), &dir).unwrap();
-        assert_eq!(status_doc(&sup).daemon.log_buffer_lines, 1000);
+        assert_eq!(status_doc(&sup).daemon.log_buffer_bytes, 2 * 1024 * 1024);
         sup.request_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
 
-        // An explicit value rides the projection verbatim through both
-        // encodings the three surfaces share.
+        // An explicit size string rides the projection as parsed bytes
+        // through both encodings the three surfaces share.
         let dir = std::env::temp_dir().join(format!("ak-test-loglbuf2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut config = crate::config::DaemonConfig::default();
-        config.daemon.log_buffer_lines = 250;
+        config.daemon.log_buffer_size = "1MB".into();
         let sup = Supervisor::new(config, &dir).unwrap();
         let doc = status_doc(&sup);
-        assert_eq!(doc.daemon.log_buffer_lines, 250);
+        assert_eq!(doc.daemon.log_buffer_bytes, 1024 * 1024);
         let j: StatusDoc = serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
         let m: StatusDoc = rmp_serde::from_slice(&rmp_serde::to_vec_named(&doc).unwrap()).unwrap();
-        assert_eq!(j.daemon.log_buffer_lines, 250);
-        assert_eq!(m.daemon.log_buffer_lines, 250);
+        assert_eq!(j.daemon.log_buffer_bytes, 1024 * 1024);
+        assert_eq!(m.daemon.log_buffer_bytes, 1024 * 1024);
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["daemon"]["log_buffer_bytes"], 1024 * 1024);
+        assert!(
+            json["daemon"].get("log_buffer_lines").is_none(),
+            "the removed line field must not be serialized: {json}"
+        );
+        sup.request_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// control-plane「程序投影携带日志缓冲上限」: `ProgramInfo.log_buffer_bytes`
+    /// is the program's effective budget (override or daemon default), and
+    /// `status_doc` and `programs_snapshot` (the sources of `/v1/status` and
+    /// `/v1/programs`) carry the identical value.
+    #[test]
+    fn program_projection_carries_the_effective_log_buffer_bytes() {
+        let dir = std::env::temp_dir().join(format!("ak-test-proglbuf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = crate::config::DaemonConfig::default();
+        config.daemon.log_buffer_size = "4MB".into();
+        let sup = Supervisor::new(config, &dir).unwrap();
+        let raw: AppRaw = toml::from_str(
+            "[program.over]\ncommand = 'true'\nlog = { buffer_size = \"1MB\" }\n\n\
+             [program.inherit]\ncommand = 'true'\n",
+        )
+        .unwrap();
+        let app = resolve_app("demo", Path::new("x.toml"), &raw, None).unwrap();
+        {
+            let mut st = sup.state.lock().unwrap();
+            for def in app.programs {
+                let budget = def.log_buffer_bytes.unwrap_or(4 * 1024 * 1024);
+                st.programs.insert(
+                    def.name.clone(),
+                    ManagedProgram::new(def, dir.clone(), budget),
+                );
+            }
+        }
+        let doc = status_doc(&sup);
+        let over = doc.programs.iter().find(|p| p.name == "over").unwrap();
+        let inherit = doc.programs.iter().find(|p| p.name == "inherit").unwrap();
+        assert_eq!(over.log_buffer_bytes, 1024 * 1024);
+        assert_eq!(inherit.log_buffer_bytes, 4 * 1024 * 1024);
+        let st = sup.state.lock().unwrap();
+        let listed = programs_snapshot(&st, &sup);
+        drop(st);
+        let listed_over = listed.iter().find(|p| p.name == "over").unwrap();
+        let listed_inherit = listed.iter().find(|p| p.name == "inherit").unwrap();
+        assert_eq!(
+            listed_over.log_buffer_bytes, over.log_buffer_bytes,
+            "status and programs share the same ProgramInfo source"
+        );
+        assert_eq!(listed_inherit.log_buffer_bytes, inherit.log_buffer_bytes);
+        let json = serde_json::to_value(&doc).unwrap();
+        assert!(json["programs"][0].get("log_buffer_lines").is_none());
+        assert!(json["programs"][0].get("log_buffer_bytes").is_some());
         sup.request_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

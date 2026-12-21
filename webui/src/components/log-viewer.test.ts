@@ -67,13 +67,19 @@ function gapFrame(program: string, stream: StreamId, skipped: number): Uint8Arra
   return out
 }
 
-/** Minimal snapshot: only the daemon projection matters to the log viewer. */
-function snapshotFrame(logBufferLines?: number): Uint8Array {
+/** Minimal snapshot: the daemon and program log-buffer projections. */
+function snapshotFrame(
+  opts: { daemonBytes?: number; programs?: Record<string, number> } = {},
+): Uint8Array {
   const daemon: Record<string, unknown> = {}
-  if (logBufferLines !== undefined) daemon.log_buffer_lines = logBufferLines
+  if (opts.daemonBytes !== undefined) daemon.log_buffer_bytes = opts.daemonBytes
+  const programs = Object.entries(opts.programs ?? {}).map(([name, bytes]) => ({
+    name,
+    log_buffer_bytes: bytes,
+  }))
   const payload = encode({
     daemon,
-    programs: [],
+    programs,
     pending: { programs: [], apps_added: [], apps_removed: [], daemon_hints: [], errors: [] },
   })
   const out = new Uint8Array(payload.length + 1)
@@ -232,7 +238,7 @@ describe('ak-log-viewer', () => {
     const root = el.shadowRoot!
     expect(root.textContent).not.toContain('等待输出')
     expect(root.querySelector('.empty-hint')).toBeNull()
-    // The row counter is unaffected: 0 lines, buffer cap still named.
+    // The row counter is unaffected.
     expect(root.querySelector('.meta')?.textContent).toContain('0 行')
   })
 
@@ -510,8 +516,8 @@ describe('ak-log-viewer', () => {
     // Three occurrences across two rows, all marked with text nodes.
     expect(el.shadowRoot!.querySelectorAll('mark').length).toBe(3)
     expect(el.shadowRoot!.querySelector('.search-count')!.textContent).toContain('3')
-    // Buffer bound is untouched by search.
-    expect(el.shadowRoot!.querySelector('.meta')!.textContent).toContain('5000')
+    // Buffer bound is untouched by search (all three lines remain counted).
+    expect(el.shadowRoot!.querySelector('.meta')!.textContent).toContain('3 行')
 
     const next = el.shadowRoot!.querySelector<HTMLButtonElement>('button.search-nav.next')!
     const prev = el.shadowRoot!.querySelector<HTMLButtonElement>('button.search-nav.prev')!
@@ -621,30 +627,65 @@ describe('ak-log-viewer', () => {
     expect(el.shadowRoot!.querySelector('button.download')!.getAttribute('title')).toContain('当前缓冲')
   })
 
-  it('names the effective buffer cap from the daemon projection (6.1)', async () => {
-    ws.serverFrame(snapshotFrame(1000))
+  it('names the effective byte budget from the program projection (6.1)', async () => {
+    ws.serverFrame(
+      snapshotFrame({
+        daemonBytes: 2 * 1024 * 1024,
+        programs: { p: 2 * 1024 * 1024 },
+      }),
+    )
     await vi.advanceTimersByTimeAsync(20)
     await el.updateComplete
-    let meta = el.shadowRoot!.querySelector('.meta')!.textContent!
+    const meta = el.shadowRoot!.querySelector('.meta')!.textContent!
     expect(meta).toContain('0 行')
-    expect(meta).toContain('生效上限 1000 行')
-    expect(meta).toContain('守护缓冲')
-
-    // The viewer's own bound is the smaller one here, so it is the effective cap.
-    ws.serverFrame(snapshotFrame(5000))
-    await vi.advanceTimersByTimeAsync(20)
-    await el.updateComplete
-    meta = el.shadowRoot!.querySelector('.meta')!.textContent!
-    expect(meta).toContain('缓冲上限 5000 行')
-    expect(meta).not.toContain('守护缓冲')
+    expect(meta).toContain('缓冲上限 2.0 MB')
   })
 
-  it('falls back to the viewer cap when the projection is missing (6.1)', async () => {
+  it('shows the program override instead of the daemon default (webui-ui: 程序覆盖上限显示)', async () => {
+    ws.serverFrame(
+      snapshotFrame({
+        daemonBytes: 2 * 1024 * 1024,
+        programs: { p: 1024 * 1024 },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(20)
+    await el.updateComplete
+    const meta = el.shadowRoot!.querySelector('.meta')!.textContent!
+    expect(meta).toContain('缓冲上限 1.0 MB')
+    expect(meta).not.toContain('2.0 MB')
+  })
+
+  it('re-reads the byte budget when the viewed program changes', async () => {
+    ws.serverFrame(
+      snapshotFrame({
+        daemonBytes: 2 * 1024 * 1024,
+        programs: { p: 1024 * 1024, q: 3 * 1024 * 1024 },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(20)
+    await el.updateComplete
+    expect(el.shadowRoot!.querySelector('.meta')!.textContent).toContain('1.0 MB')
+    el.program = 'q'
+    await el.updateComplete
+    await vi.advanceTimersByTimeAsync(20)
+    await el.updateComplete
+    expect(el.shadowRoot!.querySelector('.meta')!.textContent).toContain('3.0 MB')
+  })
+
+  it('falls back to the daemon budget when the program field is missing (6.1)', async () => {
+    ws.serverFrame(snapshotFrame({ daemonBytes: 4 * 1024 * 1024 }))
+    await vi.advanceTimersByTimeAsync(20)
+    await el.updateComplete
+    const meta = el.shadowRoot!.querySelector('.meta')!.textContent!
+    expect(meta).toContain('4.0 MB')
+  })
+
+  it('omits the byte budget when the projection is missing (6.1)', async () => {
     ws.serverFrame(snapshotFrame())
     await vi.advanceTimersByTimeAsync(20)
     await el.updateComplete
     const meta = el.shadowRoot!.querySelector('.meta')!.textContent!
-    expect(meta).toContain('缓冲上限 5000 行')
-    expect(meta).not.toContain('守护缓冲')
+    expect(meta).toContain('0 行')
+    expect(meta).not.toContain('缓冲上限')
   })
 })
