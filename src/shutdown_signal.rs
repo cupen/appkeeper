@@ -189,6 +189,53 @@ where
     }
 }
 
+/// Signal-carrying variant of [`notifier_loop`]: every byte carries the
+/// signal number written by the handler, and each delivered signal is passed
+/// to `on_signal` (a batch of repeated deliveries yields repeated calls; the
+/// callback owns idempotence).
+pub fn notifier_loop_with_signals<F>(reader: OwnedFd, mut on_signal: F)
+where
+    F: FnMut(libc::c_int),
+{
+    let fd = reader.as_raw_fd();
+    loop {
+        match wait_readable(fd) {
+            Wake::Notified => {}
+            Wake::Retry => continue,
+            Wake::Closed => return,
+            Wake::Failed(kind) => {
+                log::error!("shutdown-signal notifier stopped: poll failed ({kind:?})");
+                return;
+            }
+        }
+        let mut buf = [0u8; 64];
+        loop {
+            match read_fd(fd, &mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    for &byte in &buf[..n] {
+                        if byte != 0 {
+                            on_signal(byte as libc::c_int);
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    break;
+                }
+                Err(kind) => {
+                    log::debug!("shutdown-signal notifier read ended: {kind}");
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Create the self-pipe: non-blocking read end, blocking write end, both
 /// close-on-exec.
 fn self_pipe() -> Result<(OwnedFd, OwnedFd)> {
@@ -242,11 +289,14 @@ fn set_fd_flags(fd: RawFd, flags: libc::c_int) -> io::Result<()> {
 /// Design D2: it writes one fixed byte into the self-pipe and restores
 /// `errno`; nothing else. No locks, no allocation, no logging — each call
 /// below is async-signal-safe.
-extern "C" fn handle_stop_signal(_signal: libc::c_int) {
+extern "C" fn handle_stop_signal(signal: libc::c_int) {
     let saved_errno = errno::get();
     let fd = WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte = 1u8;
+        // Encode the delivered signal in the byte so foreground hosts can
+        // forward SIGINT/SIGQUIT to program groups; any signal number fits.
+        let encoded = (signal & 0xff) as u8;
+        let byte = if encoded == 0 { 1 } else { encoded };
         // SAFETY: `write(2)` reads exactly one byte from our stack value. The
         // write end stays blocking, so while the pipe buffer has room the byte
         // is queued immediately; a short or failed write is tolerated — either
@@ -308,11 +358,30 @@ pub fn install_signals<F>(signals: &[libc::c_int], on_shutdown: F) -> Result<()>
 where
     F: Fn() + Send + 'static,
 {
+    install_with(signals, move |reader| notifier_loop(reader, on_shutdown))
+}
+
+/// Signal-aware installer for `ak dev`: the callback receives the delivered
+/// Unix signal number so it can forward SIGINT/SIGQUIT to program groups
+/// before requesting shutdown.
+pub fn install_signals_with_signal<F>(signals: &[libc::c_int], on_signal: F) -> Result<()>
+where
+    F: FnMut(libc::c_int) + Send + 'static,
+{
+    install_with(signals, move |reader| {
+        notifier_loop_with_signals(reader, on_signal)
+    })
+}
+
+fn install_with<N>(signals: &[libc::c_int], notifier: N) -> Result<()>
+where
+    N: FnOnce(OwnedFd) + Send + 'static,
+{
     let (reader, writer) = self_pipe()?;
     WRITE_FD.store(writer.as_raw_fd(), Ordering::SeqCst);
     std::thread::Builder::new()
         .name("shutdown-signals".into())
-        .spawn(move || notifier_loop(reader, on_shutdown))
+        .spawn(move || notifier(reader))
         .context("failed to spawn the shutdown-signal notifier thread")?;
     if let Err(e) = install_handlers(signals) {
         WRITE_FD.store(-1, Ordering::SeqCst);

@@ -18,7 +18,8 @@ const ok = (name, cond, extra = '') => {
   if (!cond) failures++
 }
 
-const browser = await chromium.launch()
+const browser = await chromium.launch({ headless: true })
+try {
 const page = await browser.newPage()
 const consoleLogs = []
 page.on('console', (m) => consoleLogs.push(m.text()))
@@ -86,7 +87,9 @@ const liveAfterReload = await page
   .catch(() => false)
 ok('console live right after reload', liveAfterReload)
 
-await browser.close()
+} finally {
+  await browser.close()
+}
 if (failures > 0) {
   console.error(`\n${failures} assertion(s) failed`)
   process.exit(1)

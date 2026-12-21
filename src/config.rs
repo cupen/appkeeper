@@ -1262,15 +1262,11 @@ pub struct LogOptions {
     /// > 0). Merged field-wise across `[program.*] > [app] > [app-default]`;
     /// the daemon-level `log_buffer_size` sits below those layers.
     pub buffer_size: Option<String>,
-}
-
-impl LogOptions {
-    /// Does this layer set a rotation field (`max_size` / `keep`)? Only
-    /// rotation triggers the foreground `ak dev` "log table ignored" note;
-    /// `buffer_size` alone is honored there (design D2 / foreground-run).
-    pub fn sets_rotation(&self) -> bool {
-        self.max_size.is_some() || self.keep.is_some()
-    }
+    /// Write log files at all (`true` → disk + rotation, `false` → memory
+    /// ring and terminal only). Unset falls back to the host default
+    /// (daemon `true`, `ak dev` `false`). Accepted alongside rotation keys
+    /// even when `false`; non-boolean values are rejected by deserialization.
+    pub file: Option<bool>,
 }
 
 /// Optional program-level knobs shared across layers. Each layer may set any
@@ -2014,6 +2010,11 @@ pub struct ResolvedProgram {
     pub restart_on_unhealthy: bool,
     pub log_max_size: Option<u64>,
     pub log_rotate_keep: u32,
+    /// Declared `log.file` (field-wise merged across program > app >
+    /// app-default). `None` = the host default applies (daemon true, dev
+    /// false); the effective value is fixed at program construction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<bool>,
     /// Declared per-program in-memory log buffer byte budget (`log.buffer_size`
     /// after the three-layer merge), `None` = use the daemon global budget.
     #[serde(default)]
@@ -2386,6 +2387,14 @@ pub fn resolve_program(
         .or_else(|| meta.and_then(|m| m.log.as_ref()).and_then(|l| l.keep))
         .or_else(|| defaults.and_then(|d| d.log.as_ref()).and_then(|l| l.keep))
         .unwrap_or(DEFAULT_LOG_ROTATE_KEEP);
+    // `file` merges field-wise across the same layers (program > app >
+    // app-default); `None` means the host default decides at construction.
+    let log_file = raw
+        .log
+        .as_ref()
+        .and_then(|l| l.file)
+        .or_else(|| meta.and_then(|m| m.log.as_ref()).and_then(|l| l.file))
+        .or_else(|| defaults.and_then(|d| d.log.as_ref()).and_then(|l| l.file));
     // `buffer_size` merges field-wise like max_size/keep. Every layer is
     // parsed (even a shadowed one) so an invalid [app]/[app-default] value is
     // rejected at resolve/validate time, not silently ignored.
@@ -2512,6 +2521,7 @@ pub fn resolve_program(
         restart_on_unhealthy,
         log_max_size,
         log_rotate_keep,
+        log_file,
         log_buffer_bytes,
         health,
         sandbox,
@@ -3130,9 +3140,6 @@ pub fn dev_entry_name(declared: Option<&str>, dir: &Path) -> Result<String> {
 #[derive(Debug)]
 pub struct ForegroundDeclaration {
     pub app: ResolvedApp,
-    /// True when the declaration (`[app] log` or any `[program.*] log`)
-    /// declares a rotation policy: `ak dev` writes no log files.
-    pub ignores_log_table: bool,
     /// True when any `[program.*.action.*]` table is declared: `ak dev` runs
     /// none of them on this terminal. They stay executable through the dev
     /// console (`POST /api/programs/{name}/actions/{action}`), so this only
@@ -3174,19 +3181,9 @@ pub fn resolve_declaration_for_run(
         let abs = resolve_command_on(caller_path, &p.command)?;
         p.command = abs.display().to_string();
     }
-    let ignores_log_table = raw
-        .app
-        .as_ref()
-        .and_then(|m| m.log.as_ref())
-        .is_some_and(LogOptions::sets_rotation)
-        || raw
-            .program
-            .values()
-            .any(|p| p.log.as_ref().is_some_and(LogOptions::sets_rotation));
     let ignores_actions = raw.program.values().any(|p| !p.action.is_empty());
     Ok(ForegroundDeclaration {
         app,
-        ignores_log_table,
         ignores_actions,
     })
 }
@@ -4884,6 +4881,100 @@ mod tests {
         .unwrap();
         assert_eq!(b.programs[0].log_max_size, Some(10 * 1024 * 1024));
         assert_eq!(b.programs[0].log_rotate_keep, 5);
+    }
+
+    /// configuration: `log.file` merges field-wise across program > app >
+    /// app-default, inline and section forms are equivalent, `file = false`
+    /// coexists with rotation keys, and non-boolean values are rejected.
+    #[test]
+    fn log_file_merges_and_validates() {
+        let raw: AppRaw =
+            toml::from_str("[program.a]\ncommand = \"x\"\nlog = { max_size = \"10MB\" }\n")
+                .unwrap();
+        let defaults = AppDefaults {
+            log: Some(LogOptions {
+                file: Some(true),
+                keep: Some(5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let a = resolve_app(
+            "demo",
+            Path::new("/opt/demo/appkeeper.toml"),
+            &raw,
+            Some(&defaults),
+        )
+        .unwrap();
+        assert_eq!(a.programs[0].log_file, Some(true));
+        assert_eq!(a.programs[0].log_max_size, Some(10 * 1024 * 1024));
+        assert_eq!(
+            a.programs[0].log_rotate_keep, 5,
+            "file merge keeps other fields"
+        );
+
+        let app_layer = app_of(
+            "[app]\nlog = { file = true, keep = 5 }\n\n\
+             [program.a]\ncommand = \"x\"\nlog = { max_size = \"10MB\" }\n",
+        )
+        .unwrap();
+        assert_eq!(app_layer.programs[0].log_file, Some(true));
+        assert_eq!(app_layer.programs[0].log_rotate_keep, 5);
+
+        let b = app_of(
+            "[app]\nlog = { file = true }\n\n\
+             [program.a]\ncommand = \"x\"\nlog = { file = false }\n\n\
+             [program.b]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        let pa = b.programs.iter().find(|p| p.name == "a").unwrap();
+        let pb = b.programs.iter().find(|p| p.name == "b").unwrap();
+        assert_eq!(pa.log_file, Some(false), "program override wins");
+        assert_eq!(pb.log_file, Some(true), "sibling keeps the app default");
+
+        let inline = app_of(
+            "[program.a]\ncommand = \"x\"\nlog = { file = false, max_size = \"10MB\", keep = 1 }\n",
+        )
+        .unwrap();
+        let section = app_of(
+            "[program.a]\ncommand = \"x\"\n\n[program.a.log]\nfile = false\nmax_size = \"10MB\"\nkeep = 1\n",
+        )
+        .unwrap();
+        assert_eq!(inline.programs[0].log_file, section.programs[0].log_file);
+        assert_eq!(inline.programs[0].log_file, Some(false));
+        assert_eq!(inline.programs[0].log_rotate_keep, 1);
+
+        let unset = app_of("[program.a]\ncommand = \"x\"\n").unwrap();
+        assert_eq!(unset.programs[0].log_file, None, "host default applies");
+
+        // A program-level `file` overrides the `[app-default]` layer too.
+        let raw: AppRaw = toml::from_str("[program.a]\ncommand = \"x\"\n").unwrap();
+        let defaults = AppDefaults {
+            log: Some(LogOptions {
+                file: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let layered = resolve_app(
+            "demo",
+            Path::new("/opt/demo/appkeeper.toml"),
+            &raw,
+            Some(&defaults),
+        )
+        .unwrap();
+        assert_eq!(layered.programs[0].log_file, Some(true));
+
+        for bad in [
+            "[program.a]\ncommand = \"x\"\nlog = { file = \"false\" }\n",
+            "[program.a]\ncommand = \"x\"\nlog = { file = 1 }\n",
+        ] {
+            let msg = format!("{:#}", app_of(bad).err().expect("non-bool file rejected"));
+            assert!(
+                msg.contains("file") && msg.to_lowercase().contains("bool"),
+                "{bad}: {msg}"
+            );
+        }
     }
 
     /// configuration: the removed flat keys are a hard error with a rewrite
@@ -7628,7 +7719,7 @@ log_buffer_size = \"2MB\"
             joined.contains("${HOME}"),
             "unknown vars stay verbatim: {joined}"
         );
-        assert!(!run.ignores_log_table && !run.ignores_actions);
+        assert!(!run.ignores_actions);
         // The render is purely in memory: no snapshot or record was written.
         let entries = std::fs::read_dir(&base).unwrap().count();
         assert_eq!(entries, 1, "only the `sub` directory exists");
@@ -7673,7 +7764,7 @@ log_buffer_size = \"2MB\"
     }
 
     /// The render reports the declarative features the foreground mode
-    /// ignores, so the CLI can explain them once.
+    /// ignores (custom actions); the `log` table is no longer ignored.
     #[test]
     fn resolve_declaration_for_run_flags_ignored_features() {
         let dir = fg_temp("ignored");
@@ -7685,16 +7776,15 @@ log_buffer_size = \"2MB\"
         );
         let run = resolve_declaration_for_run(&text, &base, "shop", None, &BTreeMap::new(), None)
             .unwrap();
-        assert!(run.ignores_log_table);
         assert!(run.ignores_actions);
+        assert_eq!(run.app.programs[0].log_file, None, "host default applies");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// configuration: `buffer_size` alone is honored by `ak dev` (no
-    /// rotation-ignored note); `max_size`/`keep` still trigger it; a `-c`
-    /// `[app-default]` log table supplies the default budget.
+    /// configuration: a `-c` `[app-default]` log table supplies the default
+    /// budget; rotation and `file` fields merge field-wise for the run.
     #[test]
-    fn dev_declaration_buffer_size_and_ignores_log_table() {
+    fn dev_declaration_buffer_size_and_log_table_layers() {
         let dir = fg_temp("buffer");
         let base = std::fs::canonicalize(&dir).unwrap();
         let only_buffer = format!(
@@ -7706,10 +7796,6 @@ log_buffer_size = \"2MB\"
                 .unwrap();
         let web = run.app.programs.iter().find(|p| p.name == "web").unwrap();
         assert_eq!(web.log_buffer_bytes, Some(1024 * 1024));
-        assert!(
-            !run.ignores_log_table,
-            "buffer_size alone must not print the rotation-ignored note"
-        );
 
         let with_rotation = format!(
             "[program.web]\ncommand = \"{}\"\n\
@@ -7728,9 +7814,10 @@ log_buffer_size = \"2MB\"
         assert_eq!(
             run.app.programs[0].log_buffer_bytes,
             Some(1024 * 1024),
-            "the budget survives while rotation is ignored"
+            "the budget merges field-wise with the rotation fields"
         );
-        assert!(run.ignores_log_table, "max_size still triggers the note");
+        assert_eq!(run.app.programs[0].log_max_size, Some(10 * 1024 * 1024));
+        assert_eq!(run.app.programs[0].log_file, None);
 
         // `-c` [app-default] log.buffer_size is a default the declaration can
         // override; a declaration without it inherits the default.
@@ -7752,7 +7839,6 @@ log_buffer_size = \"2MB\"
         )
         .unwrap();
         assert_eq!(run.app.programs[0].log_buffer_bytes, Some(2 * 1024 * 1024));
-        assert!(!run.ignores_log_table);
         let run = resolve_declaration_for_run(
             &only_buffer,
             &base,

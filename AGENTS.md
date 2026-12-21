@@ -20,9 +20,17 @@
     `uninstall` / `shutdown` 停全部程序并退出）；裸 `ak daemon` 是退出码 2 的用法错误。
   - `dev` 是本终端前台开发运行：读与 `compose up` 同一份声明（`dir/appkeeper.toml`、`-f` 任意文件、
     不向上查找、`${NAME}`/`${NAME:-默认}`/`$$` 替换），以当前用户直接起子进程——不联系守护进程、
-    不写 `app_dir`/`state_dir`/`log_dir`；euid 0 / 提权会话在读声明前即退出码 2。单程序直通 stdio
-    并透传退出码；多程序按 `priority`/`depends_on` 拓扑启动、输出行首加 `[<名>] `；信号
-    （INT/TERM/QUIT/HUP）按启动逆序停止后以 130 退出。
+    不写 `app_dir`/`state_dir`/`log_dir`；euid 0 / 提权会话在读声明前即退出码 2。单程序按
+    `ak dev` 自身的 stdin+stdout 是否都是终端选形态：都是终端时走 pty（独立 session/进程组、
+    子进程看到 TTY、转发 stdin 字节与窗口尺寸/SIGWINCH、退出与错误路径恢复 termios），否则
+    stdin 继承、stdout/stderr 管道（`isatty=false`）+ 独立进程组 + 原始回显；`--no-webui` 只
+    关闭控制台，不改变该形态；多程序按 `priority`/`depends_on` 拓扑启动、管道 + 前缀
+    `[<名>] ` + 独立进程组。程序输出始终进 pump/ring；dev 默认 `log.file=false` 不写日志文件，
+    声明 `log.file=true` 时写 `{声明目录}/.appkeeper/logs/{name}.{out,err}.log` 并按
+    `max_size`/`keep` 轮转，不触碰守护 `log_dir`。停止对整组 SIGTERM→等直接子回收且组空
+    ≤ `stop_timeout`→整组 SIGKILL→等空（自然退出先清理残留）；信号（INT/TERM/QUIT/HUP）入口
+    先向活着的程序组转发 INT/QUIT，再按启动逆序整树停止并以 130 退出（单程序非信号退出透传
+    退出码）。
   - `start|stop|restart <app> [<program>]`：裸 `<app>` 整 app 按序扇出，第二参数收窄单程序；`start`
     返回 `{程序名, 配置路径, PID}` 并支持 `--json`。`--app` 旗标已删。
   - `run` 仅用于 ad-hoc 注册（`--`/`--cmd` 二选一，`--name` 命名），**daemon-first**：经控制面由守护

@@ -108,7 +108,7 @@ ak webui --print-url   # 只打印完整 URL，复制到别的机器用
 ### 开发模式
 
 ```bash
-ak dev -f appkeeper.toml    # 本终端前台跑起整组声明，无守护、不落盘
+ak dev -f appkeeper.toml    # 本终端前台跑起整组声明，无守护（默认不写日志文件）
 ak dev -e PORT=8080         # 给声明里的 ${PORT} 占位符传值
 ak dev --no-open            # 启动控制台但不自动打开浏览器（URL 仍会打印）
 ak dev --no-webui           # 不启动控制台：无监听、无 URL、不打开浏览器
@@ -125,25 +125,30 @@ priority / depends_on 拓扑启动、stdout/stderr 行首带 `[名]`；Ctrl+C / 
 逆序停止后以 130 退出（单程序透传子进程的退出码）。要交给守护进程托管时用
 `ak compose up`——两者读同一份声明。
 
-子进程的 stdout/stderr 默认经管道采集并实时回显到当前终端：单程序原样回显
-原始字节（不加前缀，即时可见半行），多程序逐行加 `[名] ` 前缀；采集到的行同时
-进入内存环形缓冲供控制台查看（见下）。因此默认模式下单程序的 stdout/stderr
-不再是 TTY（stdin 仍继承终端）——需要 TTY/行缓冲语义时用 `ak dev --no-webui`，
-单程序会保持继承终端 stdio（TTY 检测与行缓冲不变），多程序仍逐行加前缀。程序
-没起来时也无需任何旗标：失败转移行会带上原因，例如
+子进程输出始终经日志泵采集并实时回显到当前终端：单程序按 `ak dev` 自身的
+stdin+stdout 是否都是终端选择形态——都是终端时子进程运行在 pty 中（独立
+session/进程组，子进程的 stdin/stdout 都是 TTY，`ak dev` 把自身终端设为非规范
+无回显并保留 `ISIG`，转发 stdin 字节与窗口尺寸/SIGWINCH，退出或错误路径恢复
+termios）；否则 stdin 继承、stdout/stderr 走管道（子进程 `isatty=false`）。
+单程序输出原样回显原始字节（不加前缀，即时可见半行），多程序逐行加 `[名] `
+前缀；采集到的行同时进入内存环形缓冲供控制台查看（见下）。`--no-webui` 只
+关闭控制台，不改变单程序 pty/管道形态；多程序始终是管道 + 前缀 + 独立进程组。
+程序没起来时也无需任何旗标：失败转移行会带上原因，例如
 `[api] restarting (spawn error: No such file or directory (os error 2))`、
 `[api] restarting (exit code 3)`，进入 fatal 时同样附带最后一次原因。
 
 `-v` / `-vv` 只打开 appkeeper 自身的内部日志：`-v` 为 info（启动 PID、重试、
 退出原因），`-vv` 为 debug（附解析后的 command / args / work_dir，不打印
 env 以免泄露凭据）。已设置 `RUST_LOG` 时总是启用日志，且 `RUST_LOG` 的过滤串
-优先于 `-v`。`-v` 不会把 `RUST_LOG` 写进进程环境（子进程不受影响），也不会
-写任何日志文件——`ak dev` 仍然零落盘。
+优先于 `-v`。`-v` 不会把 `RUST_LOG` 写进进程环境（子进程不受影响），也不写
+日志文件；程序日志文件只由 `log.file` 开关决定（见下）。
 
 `ak dev` 与守护进程复用同一个 Supervisor（同一状态机、命令队列、健康检查与
 控制面投影），差异只是一张宿主策略表：dev 全程内存运行，不扫注册目录，不写
-`state_dir` / `log_dir` / `state.json`；程序全部进入终态（停止/退出/故障，不再
-按 restart 策略拉起）后 dev 结束并给出退出码，不像守护那样常驻。
+`state_dir` / `state.json`，也不触碰守护的 `log_dir`；程序日志默认不落盘，
+只有声明 `log.file = true` 时才写声明目录下的 `.appkeeper/logs/`。程序全部
+进入终态（停止/退出/故障，不再按 restart 策略拉起）后 dev 结束并给出退出码，
+不像守护那样常驻。
 
 **内嵌 Web 控制台**（默认开启）：在 `127.0.0.1` 的系统分配端口上伺服与守护
 相同的路由，token 每次运行随机、仅存内存；启动后先把完整 URL 打印到当前终端
@@ -156,16 +161,22 @@ env 以免泄露凭据）。已设置 `RUST_LOG` 时总是启用日志，且 `RU
 应用/散装程序、pending 提示与 apply 入口不可用（页面也不展示），顶部显示
 `DEV` 标识。
 
-**程序日志（仅内存）**：默认 `ak dev` 为每个程序的 stdout 与 stderr 共享一份
-有界内存日志缓冲，按日志文本的 UTF-8 字节计数，默认上限 2MB，可由声明里的
-`log.buffer_size`（或 `-c` 的 `[app-default] log.buffer_size`）覆盖；超限时淘汰
-最旧整行，单行超限只保留行首合法 UTF-8 前缀。控制台的进程详情可查看历史 tail
-并 follow 新行；缓冲跨程序重启累积，随 `ak dev` 退出即清空。`ak dev` 仍然零落盘：
-不为程序输出创建、写入或轮转任何日志文件，声明里的轮转字段（`log.max_size` /
-`log.keep`）被忽略并在出现时于 stderr 提示一次（`log.buffer_size` 仍生效）。
-`--no-webui` 不伺服控制台，单程序保留继承终端 stdio（TTY）；默认（控制台开启）
-下单程序 stdout/stderr 走管道、不再是 TTY，但输出仍实时回显到当前终端（单程序
-原始字节无前缀，多程序逐行 `[名] ` 前缀）。
+**程序日志**：`ak dev` 为每个程序的 stdout 与 stderr（pty 单程序合并为 `out` 流）
+共享一份有界内存日志缓冲，按日志文本的 UTF-8 字节计数，默认上限 2MB，可由声明
+里的 `log.buffer_size`（或 `-c` 的 `[app-default] log.buffer_size`）覆盖；超限时
+淘汰最旧整行，单行超限只保留行首合法 UTF-8 前缀。控制台的进程详情可查看历史
+tail 并 follow 新行，与是否落盘无关；缓冲跨程序重启累积，随 `ak dev` 退出即
+清空。`log.file` 开关默认 `false`（不创建、不写入任何日志文件，轮转键可存在但
+不生效）；声明或 `[app-default]` 设 `log.file = true` 时写入
+`{声明文件所在目录}/.appkeeper/logs/{name}.out.log` 与 `.err.log`，按
+`log.max_size` / `log.keep` 轮转（如 `.1.gz`），且不触碰守护的 `log_dir`。
+
+**进程树与信号**：每个程序（含单程序）都有独立进程组（pty 单程序为新
+session/进程组）。停止时先对整组发 SIGTERM，等待直接子进程回收且整组为空
+（预算 `stop_timeout`），超时再对整组 SIGKILL 并等待清空（封顶 5s）；自然退出
+后也会清理残留后代。`ak dev` 收到 SIGINT/SIGQUIT 时先把信号转发给活着的程序
+组，再经逆序整树停止并最终以 130 退出。`--no-webui` 不伺服控制台，但不改变
+单程序的 pty/管道形态与上述进程树语义。
 声明动作的输出不进程序日志：完整结果在控制台的动作结果面板查看，终端侧仅在带
 `-v` / `RUST_LOG` 时能看到内部生命周期日志。
 

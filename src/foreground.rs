@@ -73,9 +73,21 @@ pub fn install_stop_signals(signalled: Arc<AtomicBool>, sup: &Arc<Supervisor>) -
     let sup = Arc::clone(sup);
     #[cfg(unix)]
     {
-        crate::shutdown_signal::install_signals(
+        crate::shutdown_signal::install_signals_with_signal(
             &crate::shutdown_signal::FOREGROUND_SIGNALS,
-            move || {
+            move |sig| {
+                // Restore the terminal's direct Ctrl+C semantics for the pty
+                // single-program shape: forward SIGINT/SIGQUIT to the live
+                // program groups BEFORE requesting shutdown. Repeated
+                // deliveries during the stop sequence are no-ops.
+                if matches!(sig, libc::SIGINT | libc::SIGQUIT) && !sup.shutdown_requested() {
+                    let mapped = if sig == libc::SIGINT {
+                        crate::platform::Signal::Int
+                    } else {
+                        crate::platform::Signal::Quit
+                    };
+                    sup.forward_signal_to_program_groups(mapped);
+                }
                 signalled.store(true, Ordering::SeqCst);
                 sup.request_shutdown();
             },
@@ -90,6 +102,18 @@ pub fn install_stop_signals(signalled: Arc<AtomicBool>, sup: &Arc<Supervisor>) -
         })
         .context("failed to install the Ctrl+C / Ctrl+Break handler")
     }
+}
+
+/// Forward terminal resizes (`SIGWINCH`) to every pty-backed program. The
+/// watcher is detached and only lives as long as the process.
+pub fn install_winch_forwarding(sup: &Arc<Supervisor>) -> Result<()> {
+    let sup = Arc::clone(sup);
+    crate::platform::install_winch_watcher(move || {
+        if let Some((rows, cols)) = crate::platform::terminal_size() {
+            sup.resize_ptys(rows, cols);
+        }
+    })
+    .map_err(anyhow::Error::msg)
 }
 
 // -- exit code ---------------------------------------------------------------

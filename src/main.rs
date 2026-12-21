@@ -321,8 +321,9 @@ enum Cmd {
         #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
         verbose: u8,
         /// Do not serve the embedded web console at all: no listener, no URL,
-        /// no browser; a single-program run keeps inheriting the terminal
-        /// stdio (TTY) instead of capturing it (the historical `ak dev` behavior)
+        /// no browser. This only disables the console; the single-program
+        /// output shape (pty when `ak dev`'s stdin+stdout are terminals, pipe
+        /// otherwise) does not depend on it
         #[arg(long = "no-webui")]
         no_webui: bool,
         /// Serve the console and print its URL, but never open a browser
@@ -907,14 +908,25 @@ on a system-assigned 127.0.0.1 port with a fresh per-run token; the bootstrap UR
 (`http://127.0.0.1:<port>/?token=...`) is printed before the browser open attempt \
 (which only warns on failure). `--no-open` keeps the URL but never opens a browser; \
 `--no-webui` disables the console entirely (no listener, no URL, no browser).\n\n\
-Program output: with the console on (the default) stdout/stderr are captured through \
-a pipe and echoed live to this terminal (single program: raw bytes, no prefix; multiple \
-programs: `[<name>] ` per line), and live in bounded in-memory ring buffers for the \
-console (never written to disk): each program's stdout and stderr share one byte budget \
-(default 2MB; declaration `log.buffer_size` overrides; rotation fields `max_size`/`keep` \
-are ignored). A single program's stdout/stderr is therefore NOT a TTY (stdin still \
-inherits the terminal). `--no-webui` keeps the single-program stdio inheritance, so the \
-child still detects a TTY.\n\n\
+Program output: a single program follows `ak dev`'s own stdin and stdout. When both \
+are terminals the child runs on a pty in its own session/process group (the child sees \
+TTYs, `ak dev` forwards stdin bytes and window size/SIGWINCH, and restores the terminal \
+termios on exit or error); otherwise stdin is inherited and stdout/stderr are pipes (the \
+child sees no TTYs). Output is always echoed live to this terminal (single program: raw \
+bytes, no prefix; multiple programs: `[<name>] ` per line) and pumped into bounded \
+in-memory ring buffers for the console. `--no-webui` only disables the console and does \
+not change this shape.\n\n\
+Program logs: dev defaults to `log.file = false` (no files written). With `log.file = \
+true` (declaration or `[app-default]`), each program writes \
+`{{declaration dir}}/.appkeeper/logs/{{name}}.out.log` and `.err.log` and rotates by \
+`log.max_size`/`log.keep`; the daemon `log_dir` is never touched. Each program's \
+stdout/stderr share one ring byte budget (default 2MB; `log.buffer_size` overrides).\n\n\
+Process tree: every program runs in its own process group (a pty single program is a \
+new session/process group). Stopping sends SIGTERM to the whole group and waits for the \
+direct child to be reaped and the group to be empty up to `stop_timeout`, then sends \
+SIGKILL to the group and waits for it to empty; a natural exit also cleans residual \
+descendants. SIGINT/SIGQUIT are forwarded to live program groups before shutdown, and \
+stopping exits 130.\n\n\
 `-v` / `-vv` enable internal lifecycle logs (info / debug); a set `RUST_LOG` always wins.",
         config::DECLARATION_FILE
     )
@@ -2772,7 +2784,7 @@ fn apply_after_add(config: &DaemonConfig, config_path: &Path, app: &str) -> AddA
 
 /// `ak dev [dir] [-f FILE] [-e K=V] [-v] [--no-webui] [--no-open]`: run the
 /// declaration in this terminal as the current user, with no daemon contact
-/// and zero on-disk artifacts (design D1-D10). All preflight failures are
+/// and no log files unless `log.file = true` (design D1-D10). All preflight failures are
 /// config-class errors (exit 2) before any process is started; the shared
 /// supervisor engine then drives the run and this host maps its outcome to
 /// the exit code.
@@ -2876,11 +2888,21 @@ fn dev_cmd(
         eprintln!("ak: error: {e:#}");
         std::process::exit(EXIT_CONFIG);
     }
-    if run.ignores_log_table {
-        eprintln!(
-            "ak: note: `log` tables (rotation) are ignored by `ak dev` — no log files are written"
-        );
-    }
+    // Single-program terminal shape: put `ak dev`'s own terminal into
+    // non-canonical, no-echo mode (ISIG kept so Ctrl+C still reaches `ak dev`
+    // and is forwarded to the program group). Restored on every exit path.
+    let single_terminal = run.app.programs.len() == 1 && crate::platform::stdio_is_tty();
+    let mut raw_terminal = if single_terminal {
+        match crate::platform::RawTerminalGuard::enter_keep_isig() {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("ak: warning: cannot switch the terminal to raw mode: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if run.ignores_actions {
         // Actions are supported in this mode — through the dev console, whose
         // `POST /api/programs/{name}/actions/{action}` runs them on the daemon
@@ -2899,20 +2921,23 @@ fn dev_cmd(
         }
     }
 
-    // The engine runs in-process with the dev host policy: memory-only (no
-    // log_dir/state_dir/state.json), no registry scans, always pull up, and
-    // ends when the programs do (add-dev-webui D2). Only the declaration's
-    // declared paths reach the projections; `-c` contributed its
-    // `[app-default]` during resolution, never the daemon-only keys.
+    // The engine runs in-process with the dev host policy: no
+    // state_dir/state.json, no registry scans, always pull up, and ends when
+    // the programs do (add-dev-webui D2). The daemon `log_dir` is untouched;
+    // program files are written only when `log.file = true` (under the
+    // declaration dir's `.appkeeper/logs/`). Only the declaration's declared
+    // paths reach the projections; `-c` contributed its `[app-default]`
+    // during resolution, never the daemon-only keys.
     let sup = Supervisor::new_for(Host::Dev, DaemonConfig::default(), &base_dir)
         .context("failed to create the dev supervisor")?;
-    // The console switch fixes the capture shape before the first spawn
-    // (dev-webui-program-logs D3): with the console on, a single program is
-    // piped into the pump and echoed raw; `--no-webui` keeps the inherited
-    // terminal stdio. A console start failure later never rolls this back.
-    // Load the in-memory declaration and start everything eligible: no
-    // app_dir scan, no pending, no file writes.
-    sup.bootstrap_resolved(run.app, !no_webui)?;
+    if single_terminal {
+        foreground::install_winch_forwarding(&sup)?;
+    }
+    // The attachment shape is fixed by the host (single vs multi) and, for a
+    // single program, by whether `ak dev` itself is on a terminal: pty when
+    // stdin+stdout are both TTYs, pipe otherwise. `--no-webui` only turns the
+    // console off and never changes the shape.
+    sup.bootstrap_resolved(run.app)?;
     // Health probes feed the same `record_health` + `Command::HealthRestart`
     // path as the daemon (no separate dev health loop).
     supervisor::spawn_health_checker(Arc::clone(&sup))?;
@@ -2922,7 +2947,7 @@ fn dev_cmd(
     let renderer = foreground::Renderer::spawn(Arc::clone(&sup));
     // The embedded console: system-assigned loopback port, fresh per-run
     // token, same router/projections/actions as the daemon (design D6).
-    // `--no-webui` keeps the historical behavior exactly; failures only warn.
+    // `--no-webui` only disables the console; failures only warn.
     let console = if no_webui {
         None
     } else {
@@ -2944,6 +2969,9 @@ fn dev_cmd(
         let single = st.programs.len() == 1;
         foreground::exit_code(outcome, signalled.load(Ordering::SeqCst), &st, single)
     };
+    if let Some(guard) = &mut raw_terminal {
+        guard.restore();
+    }
     if code != EXIT_OK {
         std::process::exit(code);
     }
@@ -6515,18 +6543,29 @@ mod dev_cli_tests {
         assert!(help.contains("--no-webui"), "{help}");
         assert!(help.contains("--no-open"), "{help}");
         assert!(help.contains("token="), "{help}");
-        // Default capture and the --no-webui TTY escape are documented.
+        // The terminal/pipe shape, the log.file switch and tree semantics are
+        // documented in the help.
         assert!(
-            help.contains("echoed live") && help.contains("NOT a TTY"),
-            "the help states the default capture/TTY behavior: {help}"
+            help.contains("stdin and stdout") && help.contains("pty"),
+            "the help states the single-program terminal shape: {help}"
         );
         assert!(
-            help.contains("still detects a TTY"),
-            "the help states --no-webui keeps TTY: {help}"
+            help.contains("only disables the console") && !help.contains("still detects a TTY"),
+            "the help states --no-webui does not change the shape: {help}"
         );
         assert!(
-            help.contains("in-memory ring buffers") && help.contains("never written to disk"),
-            "the help states logs are memory-only: {help}"
+            help.contains("log.file = false")
+                && help.contains("log.file = true")
+                && help.contains(".appkeeper/logs")
+                && help.contains("log.max_size"),
+            "the help states the log.file switch and project log directory: {help}"
+        );
+        assert!(
+            help.contains("process group")
+                && help.contains("stop_timeout")
+                && help.contains("SIGINT/SIGQUIT")
+                && help.contains("exits 130"),
+            "the help states the tree stop and signal semantics: {help}"
         );
         let top = Cli::command().render_help().to_string();
         assert!(top.contains("ak dev"), "the example list names `ak dev`");

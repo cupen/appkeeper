@@ -409,6 +409,28 @@ pub fn start(
     file_sink: FileSink,
     echo: EchoMode,
 ) -> PumpSet {
+    start_readers(
+        Box::new(out),
+        Box::new(err),
+        name,
+        out_ring,
+        err_ring,
+        file_sink,
+        echo,
+    )
+}
+
+/// Generic-reader form of [`start`] (a pty master stream and an empty err
+/// reader for the single-program terminal shape).
+pub fn start_readers(
+    out: Box<dyn Read + Send>,
+    err: Box<dyn Read + Send>,
+    name: &str,
+    out_ring: Arc<Ring>,
+    err_ring: Arc<Ring>,
+    file_sink: FileSink,
+    echo: EchoMode,
+) -> PumpSet {
     let out_target = file_sink.target(name, Stream::Out);
     let err_target = file_sink.target(name, Stream::Err);
     let out_echo = match &echo {

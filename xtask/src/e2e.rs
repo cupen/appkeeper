@@ -4885,6 +4885,72 @@ fn run_pty(cmd: &str, input: &[u8]) -> Result<(bool, String)> {
     Ok((out.status.success(), text))
 }
 
+/// Like [`run_pty`], but waits for the run to signal readiness (a marker file)
+/// before typing Ctrl+C (`0x03`) into the pty and lets `ak dev` exit on its
+/// own; returns `(exit_code, combined_output)`.
+#[cfg(unix)]
+fn run_pty_wait_then_ctrl_c(
+    cmd: &str,
+    ready: &Path,
+    timeout: Duration,
+) -> Result<(Option<i32>, String)> {
+    use std::io::{Read, Write};
+    let mut child = Command::new("script")
+        .args(["-qefc", cmd, "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn under a pty")?;
+    let deadline = Instant::now() + timeout;
+    while !ready.exists() {
+        if let Some(status) = child.try_wait()? {
+            bail!("the pty command exited before the ready marker ({status})");
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "timed out waiting for the pty ready marker {}",
+                ready.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut stdin = child.stdin.take().context("piped pty stdin")?;
+    stdin.write_all(b"\x03")?;
+    stdin.flush()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("timed out waiting for `ak dev` to exit after Ctrl+C");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(stdin);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr);
+    }
+    Ok((
+        status.code(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        ),
+    ))
+}
+
 // -- standalone programs (add-standalone-programs) ---------------------------
 
 /// The standalone-program acceptance matrix (add-standalone-programs 7.2):
@@ -16351,14 +16417,14 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
 
     step("FG0. `ak dev` refuses an elevated session before reading the declaration");
     if current_uid_e2e() == 0 {
-        let (ok, code, combined) = cli_try_raw(bin, &["dev", proj_s.as_str()])?;
+        let (ok, code, combined) = cli_try_raw(bin, &["dev", proj_s.as_str(), "--no-open"])?;
         expect(
             !ok && code == 2 && combined.contains("refuses elevation"),
             &format!("euid 0 is refused with exit 2, got {code}: {combined:?}"),
         )?;
     } else if sudo_available() {
         let out = Command::new("sudo")
-            .args(["-n", bin_s.as_str(), "dev", proj_s.as_str()])
+            .args(["-n", bin_s.as_str(), "dev", proj_s.as_str(), "--no-open"])
             .output()
             .context("run `sudo ak dev`")?;
         let combined = format!(
@@ -16396,6 +16462,7 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
         let mut child = Command::new(bin)
             .current_dir(proj)
             .arg("dev")
+            .arg("--no-open")
             .stdin(Stdio::null())
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err))
@@ -16439,7 +16506,7 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
     step("FG2. a single program passes its exit code through and keeps stdout unprefixed");
     let out = Command::new(bin)
         .current_dir(proj)
-        .args(["dev", "-f", "single.toml", "-e", "PORT=8080"])
+        .args(["dev", "-f", "single.toml", "-e", "PORT=8080", "--no-open"])
         .stdin(Stdio::null())
         .output()
         .context("run `ak dev -f single.toml`")?;
@@ -16451,7 +16518,7 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
     )?;
     expect(
         stdout.contains("fg-out") && stdout.contains("port=8080"),
-        &format!("stdout is inherited and `-e` substituted: {stdout:?}"),
+        &format!("stdout is captured raw and `-e` substituted: {stdout:?}"),
     )?;
     expect(
         !stdout.lines().any(|line| line.starts_with("[one] ")),
@@ -16461,19 +16528,167 @@ fn foreground_dev_scenarios(bin: &Path, root: &Path, proj: &Path) -> Result<()> 
         stderr.contains("[one] starting") && stderr.contains("[one] exited"),
         &format!("lifecycle events go to stderr: {stderr:?}"),
     )?;
+    {
+        let mut names: Vec<String> = std::fs::read_dir(proj)?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        expect(
+            names == [DECLARATION_FILE, "single.toml"],
+            &format!(
+                "single-program default dev writes nothing beside the declarations: {names:?}"
+            ),
+        )?;
+    }
+
+    #[cfg(unix)]
+    {
+        step(
+            "FG2b. `ak dev` uses a pty whenever ak's stdin+stdout are a terminal — also with `--no-webui`",
+        );
+        if Command::new("script")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            let pty_proj = root.join("ptyproj");
+            std::fs::create_dir_all(&pty_proj).context("create the pty scenario project")?;
+            let pty_decl = pty_proj.join(DECLARATION_FILE);
+            std::fs::write(
+                &pty_decl,
+                "[program.ttyprobe]\ncommand = \"sh\"\n\
+                 args = [\"-c\", \"if [ -t 0 ] && [ -t 1 ]; then echo ttyprobe=pty; else echo ttyprobe=pipe; fi; sleep 0.05\"]\n\
+                 startsecs = 0.0\nrestart = \"no\"\n",
+            )?;
+            let decl_s = pty_decl.display().to_string();
+            for (label, extra) in [("default", ""), ("--no-webui", "--no-webui")] {
+                let cmd = format!(
+                    "\"{}\" dev -f \"{}\" --no-open {}",
+                    bin.display(),
+                    decl_s,
+                    extra
+                );
+                let (ok, combined) = run_pty(&cmd, b"")?;
+                expect(
+                    ok && combined.contains("ttyprobe=pty") && !combined.contains("ttyprobe=pipe"),
+                    &format!(
+                        "{label}: a terminal-shaped `ak dev` gives the child a pty: {combined:?}"
+                    ),
+                )?;
+            }
+            let mut names: Vec<String> = std::fs::read_dir(&pty_proj)?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            expect(
+                names == [DECLARATION_FILE],
+                &format!("terminal-shaped default still writes nothing: {names:?}"),
+            )?;
+        } else {
+            println!("    skip: util-linux `script` is unavailable for the pty-shape assertion");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        step(
+            "FG2c. Ctrl+C on the pty forwards SIGINT and reclaims the whole tree before exiting 130",
+        );
+        let script_available = Command::new("script")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if script_available {
+            let tree_proj = root.join("treeproj");
+            std::fs::create_dir_all(&tree_proj).context("create the tree scenario project")?;
+            let tree_decl = tree_proj.join(DECLARATION_FILE);
+            let tree_decl_s = tree_decl.display().to_string();
+            let ready = tree_proj.join("ready");
+            let pid_file = tree_proj.join("grandchild.pid");
+            std::fs::write(
+                &tree_decl,
+                format!(
+                    "[program.tree]\ncommand = \"sh\"\n\
+                     args = [\"-c\", \"trap '' INT TERM; (trap '' INT TERM; sleep 100000) & echo $! > grandchild.pid; touch ready; while :; do sleep 0.05; done\"]\n\
+                     work_dir = \"{}\"\nstartsecs = 0.0\nrestart = \"no\"\nstop_timeout = 0.4\n",
+                    tree_proj.display()
+                ),
+            )?;
+            let cmd = format!("\"{}\" dev -f \"{}\" --no-open", bin.display(), tree_decl_s);
+            let started = Instant::now();
+            let (code, combined) = run_pty_wait_then_ctrl_c(&cmd, &ready, Duration::from_secs(20))?;
+            expect(
+                code == Some(130),
+                &format!("Ctrl+C exits 130, got {code:?}: {combined:?}"),
+            )?;
+            expect(
+                started.elapsed() >= Duration::from_millis(350),
+                "the stubborn tree waited for stop_timeout before being force-killed",
+            )?;
+            let grandchild: u32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+            let alive = |pid: u32| -> bool {
+                Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            };
+            expect(
+                !alive(grandchild),
+                &format!("grandchild {grandchild} survived Ctrl+C: {combined:?}"),
+            )?;
+            let direct = combined
+                .split_once("[tree] starting (pid ")
+                .and_then(|(_, rest)| {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    digits.parse::<u32>().ok()
+                });
+            if let Some(direct) = direct {
+                let group_alive = Command::new("kill")
+                    .args(["-0", "--", &format!("-{direct}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                expect(
+                    !group_alive,
+                    &format!("program group {direct} still has members after Ctrl+C"),
+                )?;
+            }
+            expect(
+                !tree_proj.join(".appkeeper").exists(),
+                "the tree scenario wrote no log directory by default",
+            )?;
+        } else {
+            println!("    skip: util-linux `script` is unavailable for the Ctrl+C pty assertion");
+        }
+    }
 
     step("FG3. a missing declaration and an unknown mode flag exit 2");
     let empty = root.join("empty");
     std::fs::create_dir_all(&empty)?;
     let empty_s = empty.to_string_lossy().into_owned();
-    let (ok, code, combined) = cli_try_raw(bin, &["dev", &empty_s])?;
+    let (ok, code, combined) = cli_try_raw(bin, &["dev", &empty_s, "--no-open"])?;
     expect(
         !ok && code == 2
             && combined.contains(DECLARATION_FILE)
             && combined.contains("does not search parent"),
         &format!("a missing declaration names the path and the lookup rule: {combined:?}"),
     )?;
-    let (ok, code, combined) = cli_try_raw(bin, &["dev", "--restart"])?;
+    let (ok, code, combined) = cli_try_raw(bin, &["dev", "--no-open", "--restart"])?;
     expect(
         !ok && code == 2,
         &format!("a daemon-mode flag is an unknown argument (exit 2): {combined:?}"),
@@ -17572,6 +17787,101 @@ fn dev_console_scenarios(
     )?;
 
     step(
+        "DC5d. `log.file = true` writes `{declaration dir}/.appkeeper/logs` and rotates `.1.gz`, while the webui log view reads the same ring",
+    );
+    let file_proj = root.join("fileproj");
+    std::fs::create_dir_all(&file_proj).context("create the log.file scenario project")?;
+    std::fs::write(
+        file_proj.join(DECLARATION_FILE),
+        "[program.loggy]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"echo first-line; i=0; while [ $i -lt 80 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; sleep 100000\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\
+         log = { file = true, max_size = \"1KB\", keep = 1 }\n",
+    )?;
+    let file_proj_s = file_proj.display().to_string();
+    let mut file_dev = spawn_dev(
+        bin,
+        &file_proj,
+        &["--config", &cfg_s, "dev", &file_proj_s, "--no-open"],
+        &env,
+        &root.join("dev-file.out"),
+        &root.join("dev-file.err"),
+    )?;
+    let file_err = wait_file_contains(
+        &root.join("dev-file.err"),
+        "ak: dev webui: ",
+        Duration::from_secs(20),
+    )?;
+    let (file_base, _file_port, file_token) = parse_dev_console_url(&file_err)?;
+    let (file_code, file_cookie) = dev_exchange(&file_base, &file_token)?;
+    expect(
+        file_code == 200 && file_cookie.is_some(),
+        &format!("the log.file scenario gets a session: {file_code}"),
+    )?;
+    let file_cookie = file_cookie.context("the log.file scenario session cookie")?;
+    dev_wait_state(
+        &file_base,
+        &file_cookie,
+        "loggy",
+        "running",
+        Duration::from_secs(20),
+    )?;
+    let log_dir = file_proj.join(".appkeeper").join("logs");
+    let current = log_dir.join("loggy.out.log");
+    let archive = log_dir.join("loggy.out.log.1.gz");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if current.exists() && archive.exists() {
+            break;
+        }
+        expect(
+            Instant::now() < deadline,
+            &format!(
+                "project log + rotation appear under {} (dir: {:?})",
+                log_dir.display(),
+                std::fs::read_dir(&log_dir).map(|rd| rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>())
+            ),
+        )?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    expect(
+        !log_dir.join("loggy.out.log.2.gz").exists(),
+        "keep = 1 bounds the project archives",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, body) = dev_http(
+            &file_base,
+            Some(&file_cookie),
+            "GET",
+            "/api/programs/loggy/logs?stream=out&tail=5",
+            None,
+        )?;
+        if code == 200 && body.contains("line-79-") {
+            break;
+        }
+        expect(
+            Instant::now() < deadline,
+            &format!("the webui log view sees the ring content: {code} {body}"),
+        )?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let current_text = std::fs::read_to_string(&current)?;
+    expect(
+        current_text.contains("line-79-"),
+        &format!("the current project log holds the newest lines: {current_text:?}"),
+    )?;
+    file_dev.sigterm()?;
+    let file_exit = file_dev.wait_exit(Duration::from_secs(20))?;
+    expect(
+        file_exit == 130,
+        &format!("the log.file scenario exits 130 on SIGTERM, got {file_exit}"),
+    )?;
+
+    step(
         "DC6. `/ws` needs a session, its first frame is a snapshot, a stop pushes STATUS, and an unsubscribed session gets no log frames",
     );
     match rt.block_on(dev_ws_connect(port, None)) {
@@ -18309,6 +18619,112 @@ fn byte_budget_scenarios(bin: &Path, ws: &Workspace) -> Result<()> {
     Ok(())
 }
 
+/// Linux-only scan for Chromium processes started by Playwright's test
+/// harness: Playwright's bundled browser lives under `ms-playwright` and its
+/// temporary profile is named `playwright_chromiumdev_profile-*`. A user's
+/// real desktop browser (e.g. system Chrome launched by a desktop session)
+/// does not match either marker and is never touched.
+#[cfg(target_os = "linux")]
+fn leftover_test_browser_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let mut matched = false;
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+            let text = String::from_utf8_lossy(&cmdline);
+            if text.contains("playwright_chromiumdev_profile") {
+                matched = true;
+            }
+        }
+        if !matched && let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
+            let text = exe.to_string_lossy();
+            if text.contains("ms-playwright")
+                || text.contains("chromium_headless_shell")
+                || text.contains("chrome-headless-shell")
+            {
+                matched = true;
+            }
+        }
+        if matched {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// e2e teardown: wait briefly for Playwright's finally-close to finish, then
+/// terminate any leftover bundled test browser and fail if something refuses
+/// to die. No test run may leave a Chromium process behind for the operator
+/// to clean up manually.
+fn cleanup_test_browsers() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let grace = Instant::now() + Duration::from_secs(1);
+        while !leftover_test_browser_pids().is_empty() && Instant::now() < grace {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let leftovers = leftover_test_browser_pids();
+        if leftovers.is_empty() {
+            println!("    ok: no Playwright/Chromium test browser process remains");
+            return Ok(());
+        }
+        for pid in &leftovers {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !leftover_test_browser_pids().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let stubborn = leftover_test_browser_pids();
+        for pid in &stubborn {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !leftover_test_browser_pids().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let after = leftover_test_browser_pids();
+        if !after.is_empty() {
+            bail!("test browser process(es) survived cleanup: {after:?}");
+        }
+        println!(
+            "    ok: terminated {} leftover test browser process(es)",
+            leftovers.len()
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = Instant::now();
+        println!(
+            "    skip: test browser process cleanup is linux-only (Playwright closes in finally)"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) fn run(args: Args) -> Result<()> {
     let started = Instant::now();
     // The e2e drives the MANUAL-start path end to end. A harness that itself
@@ -18380,16 +18796,22 @@ pub(crate) fn run(args: Args) -> Result<()> {
         Ok(())
     })();
 
+    step("BC. test browser cleanup: no Playwright/Chromium process is left behind");
+    let browser_cleanup = cleanup_test_browsers();
     shutdown_daemon(&ws, &mut daemon);
-    let outcome = match result {
-        Ok(()) => {
+    let outcome = match (result, browser_cleanup) {
+        (Ok(()), Ok(())) => {
             println!(
                 "\nACCEPTANCE E2E PASSED ({:.1}s)",
                 started.elapsed().as_secs_f64()
             );
             Ok(())
         }
-        Err(e) => {
+        (Ok(()), Err(e)) => {
+            eprintln!("\nACCEPTANCE E2E FAILED: {e:#}");
+            Err(e)
+        }
+        (Err(e), _) => {
             eprintln!("\nACCEPTANCE E2E FAILED: {e:#}");
             Err(e)
         }

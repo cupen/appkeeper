@@ -2,10 +2,15 @@
 //! restart policies, graceful stop and health marking.
 
 use std::fmt;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use portable_pty::{Child as _, ChildKiller as _};
+use portable_pty::{MasterPty, PtyPair, PtySize};
 
 use log::{debug, error, info, warn};
 
@@ -18,6 +23,13 @@ use crate::pump::{self, PumpSet, Stream};
 /// How long a foreground program's pump threads get to flush after the child
 /// exits (or its pipes close) before `ak dev` moves on.
 const DEV_PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Hard cap on the forced (SIGKILL / terminate-job) phase: after it expires
+/// appkeeper warns and continues instead of hanging on an unkillable tree.
+const FORCED_STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Poll cadence for the process-group / child-reap waits.
+const TREE_WAIT_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramState {
@@ -74,44 +86,169 @@ impl ProgramState {
     }
 }
 
-/// How a managed child is attached to its surroundings (design D5 of
-/// `add-foreground-run`; `DevCaptured` added by `dev-webui-program-logs` D2).
-/// The daemon keeps the historical shape; `ak dev` picks the foreground
-/// shapes.
+/// How a managed child is attached to its surroundings (design D2 of
+/// `dev-tree-logs-parity`). The daemon keeps its pipe shape; `ak dev` has one
+/// single-program shape chosen from whether `ak dev`'s own stdin+stdout are
+/// terminals (pty vs pipe) and one prefixed multi-program shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpawnMode {
     /// Daemon (default): own process group, stdin from `/dev/null`, stdout and
-    /// stderr piped into the log pump (ring + file sink); `stop` signals the
-    /// whole group.
+    /// stderr piped into the log pump (ring + file sink).
     #[default]
     Daemon,
-    /// Foreground single program without the console: inherit `ak dev`'s
-    /// stdio (so the child stays in the terminal's foreground process group
-    /// and keeps TTY semantics), and stop by signalling the child's pid — its
-    /// pid is NOT a process group id in this mode.
-    DevDirect,
-    /// Foreground single program with the console on: stdout/stderr piped
-    /// into the pump (memory ring + raw terminal echo), stdin still inherited;
-    /// stays in `ak dev`'s process group and stops by pid.
-    DevCaptured,
-    /// Foreground multi program: own process group, stdout/stderr piped into
-    /// the pump (memory ring + prefixed terminal echo); `stop` signals the
-    /// group.
+    /// Foreground single program: when `ak dev`'s stdin and stdout are both
+    /// terminals the child runs on a pty (its own session/process group, TTY
+    /// semantics, bytes echoed raw and pumped as the `out` stream); otherwise
+    /// stdin is inherited and stdout/stderr are piped with raw echo and its
+    /// own process group.
+    DevSingle,
+    /// Foreground multi program: own process group, stdin from `/dev/null`,
+    /// stdout/stderr piped into the pump (ring + `[<name>] ` prefixed echo).
     DevPrefixed,
 }
 
-impl SpawnMode {
-    /// Does the child live in its own process group? True for the daemon and
-    /// the prefixed foreground shape; false for the direct/captured ones,
-    /// which must stay in the terminal's foreground group so Ctrl+C reaches
-    /// them and TTY detection keeps its semantics.
-    pub fn own_process_group(self) -> bool {
-        matches!(self, SpawnMode::Daemon | SpawnMode::DevPrefixed)
+/// One observed child outcome, decoupled from the concrete child handle
+/// (`std::process::Child` or a portable-pty child).
+#[derive(Debug, Clone)]
+struct ChildExit {
+    code: Option<i32>,
+    signal: Option<i32>,
+    display: String,
+}
+
+impl ChildExit {
+    fn from_std(status: std::process::ExitStatus) -> Self {
+        Self {
+            code: status.code(),
+            signal: exit_signal(status),
+            display: status.to_string(),
+        }
     }
 
-    /// Must `stop` signal the pid alone instead of its process group?
-    pub fn stops_by_pid(self) -> bool {
-        matches!(self, SpawnMode::DevDirect | SpawnMode::DevCaptured)
+    #[cfg(windows)]
+    fn from_pty(status: portable_pty::ExitStatus) -> Self {
+        let code = status.exit_code() as i32;
+        Self {
+            code: Some(code),
+            signal: None,
+            display: status.to_string(),
+        }
+    }
+}
+
+/// Uniform child handle: the daemon/pipe/Unix-pty paths use a
+/// `std::process::Child`; the Windows pty path uses portable-pty's child.
+enum ChildHandle {
+    Std(Child),
+    #[cfg(windows)]
+    Pty(Box<dyn portable_pty::Child + Send + Sync>),
+}
+
+impl ChildHandle {
+    fn id(&self) -> Option<u32> {
+        match self {
+            ChildHandle::Std(child) => Some(child.id()),
+            #[cfg(windows)]
+            ChildHandle::Pty(child) => child.process_id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ChildExit>> {
+        match self {
+            ChildHandle::Std(child) => child.try_wait().map(|s| s.map(ChildExit::from_std)),
+            #[cfg(windows)]
+            ChildHandle::Pty(child) => child.try_wait().map(|s| s.map(ChildExit::from_pty)),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            ChildHandle::Std(child) => child.kill(),
+            #[cfg(windows)]
+            ChildHandle::Pty(child) => child.kill(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ChildExit> {
+        match self {
+            ChildHandle::Std(child) => child.wait().map(ChildExit::from_std),
+            #[cfg(windows)]
+            ChildHandle::Pty(child) => child.wait().map(ChildExit::from_pty),
+        }
+    }
+}
+
+/// Master side of a pty run plus the stdin forwarding thread. Dropping it
+/// stops the thread (bounded by the poll slice) and closes the master.
+struct PtyRuntime {
+    master: Box<dyn MasterPty + Send>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    input: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PtyRuntime {
+    fn start(
+        master: Box<dyn MasterPty + Send>,
+        mut writer: Box<dyn std::io::Write + Send>,
+    ) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let input = std::thread::Builder::new()
+            .name("ak-pty-stdin".into())
+            .spawn(move || {
+                let mut stdin = io::stdin();
+                let mut buf = [0u8; 4096];
+                loop {
+                    if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if !platform::poll_stdin(Duration::from_millis(100)) {
+                        continue;
+                    }
+                    let n = match stdin.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if writer.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            })
+            .ok();
+        Self {
+            master,
+            stop,
+            input,
+        }
+    }
+
+    fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for PtyRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // On Unix the forwarding thread polls stdin in 100ms slices and exits
+        // promptly; on Windows its read can block, so it is detached there.
+        #[cfg(unix)]
+        if let Some(handle) = self.input.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -136,8 +273,22 @@ pub struct ManagedProgram {
     /// Effective in-memory log buffer budget fixed at construction time
     /// (out+err shared); a config reload never resizes an existing buffer.
     log_buffer_bytes: u64,
+    /// Effective `log.file` switch fixed at construction: true writes
+    /// `{log_dir}/{name}.{out,err}.log` (and rotates), false keeps the ring
+    /// and terminal echo only.
+    log_file: bool,
+    /// Whether the last stop had to escalate to the forced phase (SIGKILL /
+    /// job termination).
+    last_stop_forced: bool,
     state: ProgramState,
-    child: Option<Child>,
+    child: Option<ChildHandle>,
+    /// Active pty master + stdin forwarder for the single-program terminal
+    /// shape (`None` for pipe modes and the daemon).
+    pty: Option<PtyRuntime>,
+    /// Test-only override of the stdin/stdout-tty decision in
+    /// [`ManagedProgram::pty_decision`].
+    #[cfg(test)]
+    pty_override: Option<bool>,
     job: Option<platform::JobHandle>,
     start_time: Option<Instant>,
     restart_at: Option<Instant>,
@@ -264,6 +415,9 @@ fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
 impl ManagedProgram {
     pub fn new(def: ResolvedProgram, log_dir: PathBuf, log_buffer_bytes: u64) -> Self {
         let (out_ring, err_ring) = pump::Ring::pair(log_buffer_bytes);
+        // Default to the daemon host policy; `with_log_file` overrides it
+        // for a host with a different default (dev: false).
+        let log_file = def.log_file.unwrap_or(true);
         Self {
             def,
             log_dir,
@@ -271,8 +425,13 @@ impl ManagedProgram {
             out_ring,
             err_ring,
             log_buffer_bytes,
+            log_file,
+            last_stop_forced: false,
             state: ProgramState::Stopped,
             child: None,
+            pty: None,
+            #[cfg(test)]
+            pty_override: None,
             job: None,
             start_time: None,
             restart_at: None,
@@ -315,6 +474,61 @@ impl ManagedProgram {
         self.mode
     }
 
+    /// Force the single-program pty/pipe decision (tests only).
+    #[cfg(test)]
+    pub fn with_pty_override(mut self, force: Option<bool>) -> Self {
+        self.pty_override = force;
+        self
+    }
+
+    /// Should this spawn use the pty shape? Only `DevSingle` can, and only
+    /// when `ak dev`'s stdin+stdout are terminals (unless a test overrides it).
+    fn pty_decision(&self) -> bool {
+        if self.mode != SpawnMode::DevSingle {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(force) = self.pty_override {
+            return force;
+        }
+        platform::stdio_is_tty()
+    }
+
+    /// Resize the active pty (SIGWINCH forwarding).
+    pub fn resize_pty(&mut self, rows: u16, cols: u16) {
+        if let Some(pty) = &self.pty
+            && let Err(e) = pty.resize(rows, cols)
+        {
+            debug!("program[{}] resize failed: {e}", self.def.name);
+        }
+    }
+
+    /// Is this run attached to a pty? (test accessor)
+    #[cfg(test)]
+    pub fn has_pty(&self) -> bool {
+        self.pty.is_some()
+    }
+
+    /// Fix the effective `log.file` switch for this program (the host default
+    /// applied to the resolved declaration, daemon true / dev false).
+    pub fn with_log_file(mut self, enabled: bool) -> Self {
+        self.log_file = enabled;
+        self
+    }
+
+    /// The effective `log.file` switch fixed at construction.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn log_file_enabled(&self) -> bool {
+        self.log_file
+    }
+
+    /// Whether the last stop escalated to the forced termination phase.
+    #[allow(dead_code)]
+    pub fn last_stop_forced(&self) -> bool {
+        self.last_stop_forced
+    }
+
     /// The last observed child outcome: `None` before any exit (and after a
     /// failed spawn), otherwise the exit code or terminating signal.
     pub fn last_outcome(&self) -> ExitOutcome {
@@ -337,7 +551,7 @@ impl ManagedProgram {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(|c| c.id())
+        self.child.as_ref().and_then(|c| c.id())
     }
 
     pub fn unhealthy(&self) -> bool {
@@ -464,29 +678,31 @@ impl ManagedProgram {
         self.user_stopped = false;
         self.cleanup_sandbox();
         let name = self.def.name.clone();
+        let use_pty = self.pty_decision();
+
+        #[cfg(windows)]
+        if use_pty {
+            self.spawn_windows_pty(&name);
+            return;
+        }
+
         let mut cmd = Command::new(&self.def.command);
         cmd.args(&self.def.args).envs(&self.def.env);
-        match self.mode {
-            SpawnMode::DevDirect => {
-                // Foreground single program without the console: the child
-                // shares ak dev's terminal (stdin/stdout/stderr and its
-                // foreground process group), keeping TTY semantics.
-                cmd.stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit());
-            }
-            SpawnMode::DevCaptured => {
-                // Foreground single program with the console: stdout/stderr
-                // are captured for the console and echoed raw; stdin still
-                // inherits the terminal.
-                cmd.stdin(Stdio::inherit())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-            }
-            SpawnMode::Daemon | SpawnMode::DevPrefixed => {
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
+        if !use_pty {
+            match self.mode {
+                SpawnMode::DevSingle => {
+                    // Foreground single program in pipe mode (ak dev's
+                    // stdin+stdout are not both terminals): stdin is
+                    // inherited, stdout/stderr are captured and echoed raw.
+                    cmd.stdin(Stdio::inherit())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
+                SpawnMode::Daemon | SpawnMode::DevPrefixed => {
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
             }
         }
         if !self.def.work_dir.as_os_str().is_empty() {
@@ -525,14 +741,69 @@ impl ManagedProgram {
         };
         #[cfg(target_os = "linux")]
         let prepared = Arc::new(prepared);
+
+        // Unix pty shape: allocate the pty pair and hand its slave to the
+        // unified spawn path (the child still goes through the identity /
+        // umask / landlock / cgroup pre_exec chain below).
+        #[cfg(unix)]
+        let pty_session: Option<(
+            Box<dyn MasterPty + Send>,
+            Box<dyn portable_pty::SlavePty + Send>,
+        )> = if use_pty {
+            let opened = (|| -> io::Result<_> {
+                let size = platform::terminal_size()
+                    .map(|(rows, cols)| PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .unwrap_or_default();
+                let PtyPair { slave, master } = portable_pty::native_pty_system()
+                    .openpty(size)
+                    .map_err(io::Error::other)?;
+                let tty = master
+                    .tty_name()
+                    .ok_or_else(|| io::Error::other("pty has no tty path"))?;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&tty)?;
+                let stdin = file.try_clone()?;
+                let stdout = file.try_clone()?;
+                Ok((master, slave, stdin, stdout, file))
+            })();
+            match opened {
+                Ok((master, slave, stdin, stdout, stderr)) => {
+                    cmd.stdin(Stdio::from(stdin))
+                        .stdout(Stdio::from(stdout))
+                        .stderr(Stdio::from(stderr));
+                    Some((master, slave))
+                }
+                Err(e) => {
+                    let message = format!("spawn error: {e}");
+                    self.last_exit = Some(message.clone());
+                    self.last_error = Some(message);
+                    self.total_exits += 1;
+                    self.handle_failed_start(Instant::now());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let use_pty_session = pty_session.is_some();
+        #[cfg(not(unix))]
+        let use_pty_session = false;
+
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
 
-            // Own process group so we can kill the whole tree later. The
-            // direct foreground shape deliberately stays in the terminal's
-            // foreground group (killing by group would then be wrong).
-            if self.mode.own_process_group() {
+            // Pipe modes get their own process group; the pty shape becomes a
+            // new session (and process group) in pre_exec via setsid.
+            if !use_pty_session {
                 cmd.process_group(0);
             }
 
@@ -574,9 +845,19 @@ impl ManagedProgram {
             // the success/error bookkeeping below.
             #[cfg(target_os = "linux")]
             let landlock = Arc::clone(&prepared);
+            let pty_flag = use_pty_session;
             // SAFETY: the hook only invokes raw syscalls and prepared, owned data.
             unsafe {
                 cmd.pre_exec(move || {
+                    if pty_flag {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        // SAFETY: fd 0 is the pty slave we attached above.
+                        if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
                     if let Some(gids) = &gids
                         && libc::setgroups(gids.len(), gids.as_ptr()) != 0
                     {
@@ -623,59 +904,93 @@ impl ManagedProgram {
                 // New process: the previous one's log rates must not carry over.
                 self.out_ring.reset_rate();
                 self.err_ring.reset_rate();
-                match self.mode {
-                    SpawnMode::Daemon => {
-                        let out = child.stdout.take().expect("stdout was piped");
-                        let err = child.stderr.take().expect("stderr was piped");
-                        self.pumps = Some(pump::start(
-                            out,
-                            err,
-                            &name,
-                            self.out_ring.clone(),
-                            self.err_ring.clone(),
-                            pump::FileSink::Disk {
-                                log_dir: self.log_dir.clone(),
-                                max_size: self.def.log_max_size,
-                                keep: self.def.log_rotate_keep,
-                            },
-                            pump::EchoMode::None,
-                        ));
+                let file_sink = self.file_sink();
+                let mut pty_failed: Option<io::Error> = None;
+                if use_pty_session {
+                    #[cfg(unix)]
+                    if let Some((master, slave)) = pty_session {
+                        // The parent must not keep the slave open: the child
+                        // owns it, and EOF on the master depends on that.
+                        drop(slave);
+                        let setup = (|| -> io::Result<_> {
+                            let reader = master.try_clone_reader().map_err(io::Error::other)?;
+                            let writer = master.take_writer().map_err(io::Error::other)?;
+                            Ok((reader, writer))
+                        })();
+                        match setup {
+                            Ok((reader, writer)) => {
+                                self.pty = Some(PtyRuntime::start(master, writer));
+                                self.pumps = Some(pump::start_readers(
+                                    reader,
+                                    Box::new(io::empty()),
+                                    &name,
+                                    self.out_ring.clone(),
+                                    self.err_ring.clone(),
+                                    file_sink,
+                                    pump::EchoMode::Raw,
+                                ));
+                            }
+                            Err(e) => pty_failed = Some(e),
+                        }
                     }
-                    SpawnMode::DevCaptured => {
-                        // Dev single program with the console on: pipe into the
-                        // pump (memory ring + raw terminal echo), never a file.
-                        let out = child.stdout.take().expect("stdout was piped");
-                        let err = child.stderr.take().expect("stderr was piped");
-                        self.pumps = Some(pump::start(
-                            out,
-                            err,
-                            &name,
-                            self.out_ring.clone(),
-                            self.err_ring.clone(),
-                            pump::FileSink::None,
-                            pump::EchoMode::Raw,
-                        ));
-                    }
-                    SpawnMode::DevPrefixed => {
-                        // Dev multi program: pipe into the pump (memory ring +
-                        // `[<name>] ` prefixed terminal echo), never a file.
-                        let out = child.stdout.take().expect("stdout was piped");
-                        let err = child.stderr.take().expect("stderr was piped");
-                        self.pumps = Some(pump::start(
-                            out,
-                            err,
-                            &name,
-                            self.out_ring.clone(),
-                            self.err_ring.clone(),
-                            pump::FileSink::None,
-                            pump::EchoMode::Prefixed(name.clone()),
-                        ));
-                    }
-                    SpawnMode::DevDirect => {
-                        // Inherited stdio: nothing to drain or forward.
+                } else {
+                    match self.mode {
+                        SpawnMode::Daemon => {
+                            let out = child.stdout.take().expect("stdout was piped");
+                            let err = child.stderr.take().expect("stderr was piped");
+                            self.pumps = Some(pump::start(
+                                out,
+                                err,
+                                &name,
+                                self.out_ring.clone(),
+                                self.err_ring.clone(),
+                                file_sink,
+                                pump::EchoMode::None,
+                            ));
+                        }
+                        SpawnMode::DevSingle => {
+                            let out = child.stdout.take().expect("stdout was piped");
+                            let err = child.stderr.take().expect("stderr was piped");
+                            self.pumps = Some(pump::start(
+                                out,
+                                err,
+                                &name,
+                                self.out_ring.clone(),
+                                self.err_ring.clone(),
+                                file_sink,
+                                pump::EchoMode::Raw,
+                            ));
+                        }
+                        SpawnMode::DevPrefixed => {
+                            let out = child.stdout.take().expect("stdout was piped");
+                            let err = child.stderr.take().expect("stderr was piped");
+                            self.pumps = Some(pump::start(
+                                out,
+                                err,
+                                &name,
+                                self.out_ring.clone(),
+                                self.err_ring.clone(),
+                                file_sink,
+                                pump::EchoMode::Prefixed(name.clone()),
+                            ));
+                        }
                     }
                 }
-                self.child = Some(child);
+                if let Some(e) = pty_failed {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.pty = None;
+                    self.pumps = None;
+                    self.job = None;
+                    self.cleanup_sandbox();
+                    let message = format!("spawn error: {e}");
+                    self.last_exit = Some(message.clone());
+                    self.last_error = Some(message);
+                    self.total_exits += 1;
+                    self.handle_failed_start(Instant::now());
+                    return;
+                }
+                self.child = Some(ChildHandle::Std(child));
                 self.start_time = Some(Instant::now());
                 self.state = ProgramState::Starting;
                 // No health check → nothing to confirm; a checked program
@@ -699,6 +1014,86 @@ impl ManagedProgram {
                     format!("spawn error: {e}")
                 };
                 #[cfg(not(target_os = "linux"))]
+                let message = format!("spawn error: {e}");
+                self.last_exit = Some(message.clone());
+                self.last_error = Some(message);
+                self.total_exits += 1;
+                self.handle_failed_start(Instant::now());
+            }
+        }
+    }
+
+    /// Windows pty spawn (ConPTY): portable-pty owns the spawn; the child is
+    /// associated with a Job Object for tree cleanup.
+    #[cfg(windows)]
+    fn spawn_windows_pty(&mut self, name: &str) {
+        let opened = (|| -> anyhow::Result<_> {
+            let size = platform::terminal_size()
+                .map(|(rows, cols)| PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap_or_default();
+            let PtyPair { slave, master } = portable_pty::native_pty_system().openpty(size)?;
+            let mut builder = portable_pty::CommandBuilder::new(&self.def.command);
+            builder.args(&self.def.args);
+            for (key, value) in &self.def.env {
+                builder.env(key, value);
+            }
+            // Identity environment: fill only keys the declaration did not set
+            // (same rule as the pipe spawn path).
+            if let Some(user) = &self.def.user {
+                let values = [
+                    ("HOME", user.home.to_string_lossy().into_owned()),
+                    ("USER", user.name.clone()),
+                    ("LOGNAME", user.name.clone()),
+                    ("SHELL", user.shell.to_string_lossy().into_owned()),
+                ];
+                for (key, value) in values {
+                    if !self.def.env.contains_key(key) {
+                        builder.env(key, value);
+                    }
+                }
+            }
+            if !self.def.work_dir.as_os_str().is_empty() {
+                builder.cwd(&self.def.work_dir);
+            }
+            builder.set_controlling_tty(true);
+            let child = slave.spawn_command(builder)?;
+            let reader = master.try_clone_reader()?;
+            let writer = master.take_writer()?;
+            Ok((child, master, reader, writer))
+        })();
+        match opened {
+            Ok((child, master, reader, writer)) => {
+                let pid = child.process_id();
+                // Associate the ConPTY child with a Job Object right away so
+                // stop/exit cleanup can terminate and wait for its whole tree.
+                self.job = child
+                    .as_raw_handle()
+                    .and_then(platform::JobHandle::attach_raw);
+                self.out_ring.reset_rate();
+                self.err_ring.reset_rate();
+                let file_sink = self.file_sink();
+                self.pty = Some(PtyRuntime::start(master, writer));
+                self.pumps = Some(pump::start_readers(
+                    reader,
+                    Box::new(io::empty()),
+                    name,
+                    self.out_ring.clone(),
+                    self.err_ring.clone(),
+                    file_sink,
+                    pump::EchoMode::Raw,
+                ));
+                self.child = Some(ChildHandle::Pty(child));
+                self.start_time = Some(Instant::now());
+                self.state = ProgramState::Starting;
+                self.health_confirmed = self.def.health.is_none();
+                info!("program[{name}] starting (pid {})", pid.unwrap_or(0));
+            }
+            Err(e) => {
                 let message = format!("spawn error: {e}");
                 self.last_exit = Some(message.clone());
                 self.last_error = Some(message);
@@ -745,13 +1140,15 @@ impl ManagedProgram {
                 };
                 if let Some(status) = exited {
                     let uptime = self.start_time.map(|t| t.elapsed()).unwrap_or_default();
+                    let (code, signal, display) =
+                        (status.code, status.signal, status.display.clone());
                     self.finish_child(status);
                     self.total_exits += 1;
-                    self.last_code = status.code();
-                    self.last_signal = exit_signal(status);
+                    self.last_code = code;
+                    self.last_signal = signal;
                     self.last_duration_secs = Some(uptime.as_secs_f64());
                     self.last_error = None;
-                    self.last_exit = Some(format!("{status} after {:.1}s", uptime.as_secs_f64()));
+                    self.last_exit = Some(format!("{display} after {:.1}s", uptime.as_secs_f64()));
                     self.handle_failed_start(now);
                 } else if self
                     .start_time
@@ -781,14 +1178,16 @@ impl ManagedProgram {
                     None => None,
                 };
                 if let Some(status) = status {
+                    let uptime = self.start_time.map(|t| t.elapsed()).unwrap_or_default();
+                    let (code, signal, display) =
+                        (status.code, status.signal, status.display.clone());
                     self.finish_child(status);
                     self.total_exits += 1;
-                    self.last_code = status.code();
-                    self.last_signal = exit_signal(status);
-                    let uptime = self.start_time.map(|t| t.elapsed()).unwrap_or_default();
+                    self.last_code = code;
+                    self.last_signal = signal;
                     self.last_duration_secs = Some(uptime.as_secs_f64());
                     self.last_error = None;
-                    self.last_exit = Some(format!("{status} after {:.1}s", uptime.as_secs_f64()));
+                    self.last_exit = Some(format!("{display} after {:.1}s", uptime.as_secs_f64()));
                     info!(
                         "program[{}] exited: {} (exit #{})",
                         self.def.name,
@@ -815,10 +1214,32 @@ impl ManagedProgram {
         }
     }
 
-    fn finish_child(&mut self, status: std::process::ExitStatus) {
+    /// Disk sink for this program's pump when the effective `log.file` is
+    /// true; `None` otherwise (memory ring + terminal echo only).
+    fn file_sink(&self) -> pump::FileSink {
+        if self.log_file {
+            pump::FileSink::Disk {
+                log_dir: self.log_dir.clone(),
+                max_size: self.def.log_max_size,
+                keep: self.def.log_rotate_keep,
+            }
+        } else {
+            pump::FileSink::None
+        }
+    }
+
+    fn finish_child(&mut self, status: ChildExit) {
+        let pid = self.child.as_ref().and_then(|c| c.id());
+        // A natural exit may leave grandchildren in the process group / job.
+        // Clean them before declaring the terminal state or restarting so the
+        // old tree is gone before anything else runs (process-management
+        // spec: 自然退出清理残留进程组).
+        self.cleanup_residual_tree(pid);
         self.child = None;
-        // Dropping the job handle lets the kernel clean up leftovers (Windows);
-        // pumps finish on EOF.
+        // Stop the stdin forwarder and close the pty master; dropping the job
+        // handle lets the kernel clean up leftovers (Windows); pumps finish
+        // on EOF.
+        self.pty = None;
         self.job = None;
         // Foreground dev shapes wait briefly for the pump threads to reach
         // EOF so the child's last output is echoed/ringed before `ak dev`
@@ -896,58 +1317,160 @@ impl ManagedProgram {
         );
     }
 
-    /// Stop the child (if any) and wait for it to die.
+    /// Result of one non-blocking reap attempt on the direct child.
+    #[cfg(unix)]
+    fn try_reap(child: &mut ChildHandle) -> bool {
+        match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                debug!("try_wait failed while stopping: {e}");
+                true
+            }
+        }
+    }
+
+    /// Clean a leftover process group / job after the direct child exited on
+    /// its own: TERM → wait group empty up to `stop_timeout` → KILL → wait
+    /// empty up to [`FORCED_STOP_WAIT`]; Windows terminates the job and waits
+    /// for it to empty. A group that is already empty costs one syscall.
+    fn cleanup_residual_tree(&mut self, pid: Option<u32>) {
+        #[cfg(unix)]
+        if let Some(pid) = pid
+            && platform::group_alive(pid)
+        {
+            let grace = Duration::from_secs_f64(self.def.stop_timeout.max(0.0));
+            let _ = platform::terminate_gracefully(pid);
+            let deadline = Instant::now() + grace;
+            while platform::group_alive(pid) && Instant::now() < deadline {
+                std::thread::sleep(TREE_WAIT_POLL);
+            }
+            if platform::group_alive(pid) {
+                let _ = platform::kill_group(pid);
+                let deadline = Instant::now() + FORCED_STOP_WAIT;
+                while platform::group_alive(pid) && Instant::now() < deadline {
+                    std::thread::sleep(TREE_WAIT_POLL);
+                }
+                if platform::group_alive(pid) {
+                    warn!(
+                        "program[{}] process group {pid} still has members after natural-exit cleanup",
+                        self.def.name
+                    );
+                }
+            }
+        }
+        #[cfg(unix)]
+        let _ = pid;
+        #[cfg(not(unix))]
+        if let Some(job) = self.job.take() {
+            let _ = pid;
+            if !job.wait_empty(Duration::ZERO) {
+                let _ = job.terminate();
+                if !job.wait_empty(FORCED_STOP_WAIT) {
+                    warn!(
+                        "program[{}] job object still has processes after natural-exit cleanup",
+                        self.def.name
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+
+    /// Stop the child (if any) and wait for its whole process tree to exit.
     pub fn stop(&mut self) {
         self.user_stopped = true;
         self.restart_at = None;
+        self.last_stop_forced = false;
         let Some(mut child) = self.child.take() else {
             if matches!(self.state, ProgramState::Backoff) {
                 self.state = ProgramState::Stopped;
             }
             // A stop request always releases this run's sandbox, even if the
             // child is already gone (backoff after a failed start).
+            self.pty = None;
             self.cleanup_sandbox();
             return;
         };
-        let pid = child.id();
+        let Some(pid) = child.id() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.pty = None;
+            self.job = None;
+            self.drain_pumps();
+            self.unhealthy = false;
+            self.health_confirmed = false;
+            self.cleanup_sandbox();
+            self.state = ProgramState::Stopped;
+            return;
+        };
         self.state = ProgramState::Stopping;
         info!("program[{}] stopping (pid {pid})...", self.def.name);
 
         #[cfg(unix)]
         {
-            // The direct foreground shape's child is NOT a process group
-            // leader (it stays in the terminal's foreground group), so the
-            // graceful request must target its pid. killpg would fail there
-            // and silently degrade the stop into an immediate SIGKILL.
-            let signalled = if self.mode.stops_by_pid() {
-                platform::send_signal(pid, platform::Signal::Term).is_ok()
-            } else {
-                platform::terminate_gracefully(pid)
-            };
+            let grace = Duration::from_secs_f64(self.def.stop_timeout.max(0.0));
+            let signalled = platform::terminate_gracefully(pid);
             if signalled {
-                let deadline =
-                    Instant::now() + Duration::from_secs_f64(self.def.stop_timeout.max(0.0));
+                // Wait for BOTH the direct child to be reaped and the whole
+                // group to be empty: a grandchild outliving the direct child
+                // must not end the graceful phase early.
+                let deadline = Instant::now() + grace;
                 loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if Instant::now() >= deadline => break,
-                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                        Err(_) => break,
+                    if Self::try_reap(&mut child) && !platform::group_alive(pid) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(TREE_WAIT_POLL);
+                }
+            }
+            let clean = Self::try_reap(&mut child) && !platform::group_alive(pid);
+            if !clean {
+                self.last_stop_forced = true;
+                warn!(
+                    "program[{}] did not exit within {:.1}s; killing process group {pid}",
+                    self.def.name, self.def.stop_timeout
+                );
+                let _ = platform::kill_group(pid);
+                let _ = child.kill();
+                let deadline = Instant::now() + FORCED_STOP_WAIT;
+                loop {
+                    if Self::try_reap(&mut child) && !platform::group_alive(pid) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        warn!(
+                            "program[{}] process group {pid} still has members after forced kill",
+                            self.def.name
+                        );
+                        break;
+                    }
+                    std::thread::sleep(TREE_WAIT_POLL);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.last_stop_forced = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(job) = self.job.take() {
+                if !job.wait_empty(Duration::ZERO) {
+                    let _ = job.terminate();
+                    if !job.wait_empty(FORCED_STOP_WAIT) {
+                        warn!(
+                            "program[{}] job object still has processes after forced termination",
+                            self.def.name
+                        );
                     }
                 }
             }
         }
-
-        // Last resort (and the only option on Windows): hard kill the tree.
-        // A direct foreground child has no group of its own; killing the pid
-        // is exactly like running the program directly in a terminal.
-        #[cfg(unix)]
-        if self.mode.own_process_group() {
-            let _ = platform::kill_group(pid);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
         self.job = None;
+        self.pty = None;
         self.drain_pumps();
         self.unhealthy = false;
         self.health_confirmed = false;
@@ -1960,26 +2483,348 @@ mod tests {
         }
     }
 
-    /// The spawn-mode predicates the stop path relies on (design D5 / D2 of
-    /// `dev-webui-program-logs`): the daemon and the prefixed foreground
-    /// shape own a process group; the direct and captured foreground shapes
-    /// stay in `ak dev`'s group and stop by pid.
+    /// The converged shapes: daemon, single-program dev (pty/pipe chosen at
+    /// spawn) and multi-program dev; the builder still selects the shape.
     #[test]
     fn spawn_mode_predicates_match_the_contract() {
         assert_eq!(SpawnMode::default(), SpawnMode::Daemon);
-        assert!(SpawnMode::Daemon.own_process_group());
-        assert!(!SpawnMode::Daemon.stops_by_pid());
-        assert!(!SpawnMode::DevDirect.own_process_group());
-        assert!(SpawnMode::DevDirect.stops_by_pid());
-        assert!(!SpawnMode::DevCaptured.own_process_group());
-        assert!(SpawnMode::DevCaptured.stops_by_pid());
-        assert!(SpawnMode::DevPrefixed.own_process_group());
-        assert!(!SpawnMode::DevPrefixed.stops_by_pid());
-        // The builder selects the shape without changing anything else.
         let def = resolved("[program.t]\ncommand = 'sh'");
         let p =
-            ManagedProgram::new(def, tmp_dir("mode"), 100).with_spawn_mode(SpawnMode::DevCaptured);
-        assert_eq!(p.spawn_mode(), SpawnMode::DevCaptured);
+            ManagedProgram::new(def, tmp_dir("mode"), 100).with_spawn_mode(SpawnMode::DevSingle);
+        assert_eq!(p.spawn_mode(), SpawnMode::DevSingle);
+        assert!(!p.pty_decision(), "tests are not a terminal unless forced");
+        let p = p.with_pty_override(Some(true));
+        assert!(p.pty_decision());
+    }
+
+    /// Single-program terminal shape (forced pty in the unit harness): the
+    /// child sees TTYs on stdin/stdout, its merged output is pumped into the
+    /// `out` ring and the default pty size is visible to `stty`.
+    #[cfg(unix)]
+    #[test]
+    fn pty_single_program_exposes_ttys_and_pumps_out_stream() {
+        let mut p = stop_script(
+            "pty-tty",
+            "if [ -t 0 ] && [ -t 1 ]; then echo tty=1; else echo tty=0; fi; stty size",
+            "startsecs = 0.0\nstartretries = 0\n",
+        )
+        .with_spawn_mode(SpawnMode::DevSingle)
+        .with_pty_override(Some(true));
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert!(!p.has_pty(), "the pty is released on child exit");
+        let lines = p.ring(Stream::Out).tail(10);
+        assert!(
+            lines.iter().any(|l| l == "tty=1"),
+            "child sees tty stdin+stdout: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "24 80"),
+            "default pty size passes through: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// Resizing the pty master updates the child's window size.
+    #[cfg(unix)]
+    #[test]
+    fn pty_resize_updates_the_child_window_size() {
+        let mut p = stop_script(
+            "pty-resize",
+            "i=0; last=\"\"; while [ $i -lt 50 ]; do s=$(stty size); if [ \"$s\" != \"$last\" ]; then echo size:$s; last=\"$s\"; fi; sleep 0.1; i=$((i+1)); done",
+            "startsecs = 0.0\nstartretries = 0\n",
+        )
+        .with_spawn_mode(SpawnMode::DevSingle)
+        .with_pty_override(Some(true));
+        p.spawn();
+        drive(&mut p, |p| {
+            p.ring(Stream::Out)
+                .tail(10)
+                .iter()
+                .any(|l| l == "size:24 80")
+        });
+        assert!(
+            p.ring(Stream::Out)
+                .tail(10)
+                .iter()
+                .any(|l| l == "size:24 80"),
+            "initial size observed: {:?}",
+            p.ring(Stream::Out).tail(10)
+        );
+        p.resize_pty(31, 111);
+        drive(&mut p, |p| {
+            p.ring(Stream::Out)
+                .tail(20)
+                .iter()
+                .any(|l| l == "size:31 111")
+        });
+        let lines = p.ring(Stream::Out).tail(20);
+        assert!(
+            lines.iter().any(|l| l == "size:31 111"),
+            "resized size observed by child: {lines:?}"
+        );
+        p.stop();
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// The pty spawn keeps the pre_exec restriction chain: `umask` is applied.
+    #[cfg(unix)]
+    #[test]
+    fn pty_preserves_the_umask_pre_exec_chain() {
+        let mut p = make(
+            "[program.t]\ncommand = \"sh\"\nargs = [\"-c\", \"echo mask=$(umask)\"]\n\
+             startsecs = 0.0\nrestart = \"no\"\numask = \"0027\"\n",
+            "pty-umask",
+        )
+        .with_spawn_mode(SpawnMode::DevSingle)
+        .with_pty_override(Some(true));
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        let lines = p.ring(Stream::Out).tail(10);
+        assert!(
+            lines.iter().any(|l| l == "mask=0027"),
+            "umask applied in pty pre_exec: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// The pty spawn keeps the Linux landlock pre_exec chain: allowed writes
+    /// succeed and denied paths fail before user code runs away.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pty_preserves_the_landlock_pre_exec_chain() {
+        if let Err(error) = crate::sandbox::landlock::available_for_tests() {
+            eprintln!("NOT RUN: Landlock kernel test: {error:#}");
+            return;
+        }
+        let (root, work, read, data) = sandbox_roots("pty");
+        let rules = sandbox_file_rules(&work, &read, &data);
+        let input = toml_path(&read.join("input"));
+        let output = toml_path(&data.join("pty-out"));
+        let denied = toml_path(&read.join("denied"));
+        let body = format!(
+            "cat '{input}'\nprintf pty > '{output}'\nif printf no > '{denied}'; then exit 81; fi\n"
+        );
+        let mut p = sandbox_shell(&work, &body, &rules)
+            .with_spawn_mode(SpawnMode::DevSingle)
+            .with_pty_override(Some(true));
+        p.spawn();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert_eq!(
+            std::fs::read_to_string(data.join("pty-out")).unwrap(),
+            "pty"
+        );
+        assert_eq!(std::fs::read_to_string(read.join("input")).unwrap(), "read");
+        assert!(!read.join("denied").exists(), "r rule still denies writes");
+        let lines = p.ring(Stream::Out).tail(10);
+        assert!(
+            lines.iter().any(|l| l.contains("read")),
+            "child output reached the pty ring: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// `log.file = false` keeps the pump memory/terminal only (no log files);
+    /// `log.file = true` writes the program's log file.
+    #[cfg(unix)]
+    #[test]
+    fn log_file_switch_selects_the_disk_sink() {
+        for (tag, declared, writes) in [
+            ("log-file-off", "file = false", false),
+            ("log-file-on", "file = true", true),
+        ] {
+            let dir = tmp_dir(tag);
+            let def = resolved(&format!(
+                "[program.t]\ncommand = \"sh\"\nargs = [\"-c\", \"echo visible\"]\n\
+                 startsecs = 0.0\nrestart = \"no\"\nlog = {{ {declared} }}\n"
+            ));
+            let mut p = ManagedProgram::new(def, dir.clone(), 100);
+            p.spawn();
+            drive(&mut p, |p| p.state() == ProgramState::Exited);
+            assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+            assert_eq!(
+                dir.join("t.out.log").exists(),
+                writes,
+                "{tag}: disk sink selection"
+            );
+            assert!(
+                p.ring(Stream::Out).tail(10).iter().any(|l| l == "visible"),
+                "{tag}: the ring always receives the output"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn stop_script(tag: &str, body: &str, overrides: &str) -> ManagedProgram {
+        let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+        make(
+            &format!(
+                "[program.t]\ncommand = \"sh\"\nargs = [\"-c\", \"{escaped}\"]\n\
+                 restart = \"no\"\n{overrides}"
+            ),
+            tag,
+        )
+    }
+
+    /// process-management: the graceful budget covers the whole group, not
+    /// just the direct child. A grandchild that ignores TERM is force-killed
+    /// after `stop_timeout` and the group is empty before `stopped`.
+    #[cfg(unix)]
+    #[test]
+    fn stop_does_not_return_while_grandchild_survives_direct_child() {
+        let mut p = stop_script(
+            "stop-grandchild",
+            "trap 'exit 0' TERM; (trap \"\" TERM; exec sleep 30) & wait",
+            "startsecs = 0.05\nstop_timeout = 0.3\n",
+        );
+        p.spawn();
+        let pid = p.pid().unwrap();
+        drive(&mut p, |p| p.state() == ProgramState::Running);
+        assert_eq!(p.state(), ProgramState::Running);
+        let t0 = Instant::now();
+        p.stop();
+        let elapsed = t0.elapsed();
+        assert_eq!(p.state(), ProgramState::Stopped);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "waited for the stubborn grandchild's budget, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "forced phase is bounded, got {elapsed:?}"
+        );
+        assert!(p.last_stop_forced(), "the grandchild required SIGKILL");
+        assert!(
+            !platform::group_alive(pid),
+            "the whole process group is gone before stop returns"
+        );
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// A grandchild that exits on its own within the graceful budget is
+    /// waited for even though the direct child exited immediately.
+    #[cfg(unix)]
+    #[test]
+    fn stop_waits_for_grandchild_after_direct_child_exits() {
+        let mut p = stop_script(
+            "stop-slow-grandchild",
+            "trap 'exit 0' TERM; (trap \"\" TERM; sleep 0.35) & wait",
+            "startsecs = 0.05\nstop_timeout = 3.0\n",
+        );
+        p.spawn();
+        let pid = p.pid().unwrap();
+        drive(&mut p, |p| p.state() == ProgramState::Running);
+        let t0 = Instant::now();
+        p.stop();
+        let elapsed = t0.elapsed();
+        assert_eq!(p.state(), ProgramState::Stopped);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "did not return early when the direct child was reaped: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "no forced wait: {elapsed:?}"
+        );
+        assert!(!p.last_stop_forced(), "graceful exit needs no force");
+        assert!(!platform::group_alive(pid), "grandchild exited in time");
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// A well-behaved program stops long before its `stop_timeout`.
+    #[cfg(unix)]
+    #[test]
+    fn stop_fast_exit_does_not_wait_the_full_budget() {
+        let mut p = stop_script(
+            "stop-fast",
+            "exec sleep 30",
+            "startsecs = 0.05\nstop_timeout = 5.0\n",
+        );
+        p.spawn();
+        let pid = p.pid().unwrap();
+        drive(&mut p, |p| p.state() == ProgramState::Running);
+        let t0 = Instant::now();
+        p.stop();
+        let elapsed = t0.elapsed();
+        assert_eq!(p.state(), ProgramState::Stopped);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "graceful stop returned promptly: {elapsed:?}"
+        );
+        assert!(!p.last_stop_forced());
+        assert!(!platform::group_alive(pid));
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// process-management: a natural exit cleans a leftover process group
+    /// before the program is declared exited.
+    #[cfg(unix)]
+    #[test]
+    fn natural_exit_cleans_residual_grandchild_group() {
+        let mut p = stop_script(
+            "natural-grandchild",
+            "sleep 30 & echo done; exit 0",
+            "startsecs = 0.0\nstartretries = 0\n",
+        );
+        p.spawn();
+        let pid = p.pid().unwrap();
+        drive(&mut p, |p| p.state() == ProgramState::Exited);
+        assert_eq!(p.state(), ProgramState::Exited, "{:?}", p.last_exit());
+        assert_eq!(p.last_exit_code(), Some(0));
+        assert!(
+            !platform::group_alive(pid),
+            "the grandchild is gone before the terminal state"
+        );
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+    }
+
+    /// process-management: a restart starts only after the previous run's
+    /// leftover grandchild was cleaned up.
+    #[cfg(unix)]
+    #[test]
+    fn restart_cleans_the_old_grandchild_before_respawning() {
+        let dir = tmp_dir("restart-grandchild");
+        let marker = dir.join("first-run");
+        let body = format!(
+            "if [ ! -e '{}' ]; then : > '{}'; sleep 30 & exit 1; else exec sleep 30; fi",
+            marker.display(),
+            marker.display()
+        );
+        let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut p = make(
+            &format!(
+                "[program.t]\ncommand = \"sh\"\nargs = [\"-c\", \"{escaped}\"]\n\
+                 startsecs = 0.0\nrestart = \"always\"\nrestart_backoff = 0.05\n\
+                 max_restart_backoff = 0.05\n"
+            ),
+            "restart-grandchild",
+        );
+        p.spawn();
+        let first_pid = p.pid().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            p.tick(Instant::now());
+            if p.total_exits() >= 1
+                && p.state() == ProgramState::Running
+                && p.pid().is_some_and(|pid| pid != first_pid)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(p.state(), ProgramState::Running, "{:?}", p.last_exit());
+        assert!(p.total_exits() >= 1);
+        assert!(
+            !platform::group_alive(first_pid),
+            "the old run's grandchild was gone before the restart"
+        );
+        p.stop();
+        let _ = std::fs::remove_dir_all(p.log_dir.clone());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `last_outcome`: none before an exit, the numeric code on a normal exit,

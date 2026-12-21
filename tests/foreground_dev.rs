@@ -15,8 +15,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+
 fn bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_ak"))
+}
+
+/// Every ordinary `ak dev` test run disables the browser open; no test here
+/// exercises launching a system browser, so nothing may call xdg-open.
+fn no_open_args<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut with = args.to_vec();
+    if !with.iter().any(|a| *a == "--no-open" || *a == "--no-webui") {
+        with.push("--no-open");
+    }
+    with
 }
 
 /// Is the current session elevated (root on unix, an administrator prompt on
@@ -93,7 +108,7 @@ impl Ws {
         Command::new(bin())
             .current_dir(&self.root)
             .arg("dev")
-            .args(args)
+            .args(no_open_args(args))
             .stdin(Stdio::null())
             .output()
             .expect("run ak dev")
@@ -106,7 +121,7 @@ impl Ws {
         let child = Command::new(bin())
             .current_dir(&self.root)
             .arg("dev")
-            .args(args)
+            .args(no_open_args(args))
             .stdin(Stdio::null())
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err))
@@ -180,12 +195,163 @@ fn child_pid(stderr: &str) -> u32 {
         .expect("a starting (pid N) line")
 }
 
+/// Extract the pid digits immediately after `marker` (tolerates trailing
+/// ANSI/CR/')' decorations in merged pty output).
+fn pid_after(text: &str, marker: &str) -> Option<u32> {
+    let (_, rest) = text.split_once(marker)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 fn skip_if_root() -> bool {
     if running_as_root() {
         eprintln!("skipping: `ak dev` refuses to run elevated");
         true
     } else {
         false
+    }
+}
+
+/// `ak dev` spawned under a real pseudo-terminal (portable-pty), with
+/// concurrent output capture, stdin writer and window resizing. Used by the
+/// pty shape tests: terminal detection, stdin forwarding, SIGWINCH, Ctrl+C
+/// signal forwarding and whole-tree reclamation.
+#[cfg(unix)]
+struct PtyAk {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    writer: Option<Box<dyn Write + Send>>,
+    output: Arc<Mutex<Vec<u8>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    exited: Option<u32>,
+}
+
+#[cfg(unix)]
+impl PtyAk {
+    fn spawn(ws: &Ws, args: &[&str], rows: u16, cols: u16) -> PtyAk {
+        let pty = portable_pty::native_pty_system();
+        let pair = pty
+            .openpty(portable_pty::PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut cmd = portable_pty::CommandBuilder::new(bin());
+        cmd.arg("dev");
+        for arg in no_open_args(args) {
+            cmd.arg(arg);
+        }
+        cmd.cwd(&ws.root);
+        cmd.env("TERM", "xterm-256color");
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .expect("spawn ak dev under pty");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let writer = pair.master.take_writer().expect("pty writer");
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sink.lock().unwrap().extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        PtyAk {
+            child,
+            master: pair.master,
+            writer: Some(writer),
+            output,
+            reader: Some(thread),
+            exited: None,
+        }
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+
+    fn wait_for(&mut self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.output();
+            if text.contains(needle) {
+                return text;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "timed out waiting for {needle:?} in pty output:
+{text}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        let writer = self.writer.as_mut().expect("pty writer open");
+        writer.write_all(bytes).expect("write pty stdin");
+        writer.flush().expect("flush pty stdin");
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.master
+            .resize(portable_pty::PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize pty");
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait ak dev") {
+                self.exited = Some(status.exit_code());
+                // Drain the pty master to EOF so all lifecycle/output bytes are
+                // in the buffer before the assertion reads it.
+                if let Some(thread) = self.reader.take() {
+                    let _ = thread.join();
+                }
+                return status.exit_code();
+            }
+            if Instant::now() > deadline {
+                let text = self.output();
+                self.kill();
+                panic!(
+                    "ak dev did not exit within {timeout:?}; output:
+{text}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn kill(&mut self) {
+        if self.exited.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.exited = Some(u32::MAX);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PtyAk {
+    fn drop(&mut self) {
+        self.kill();
+        self.writer.take();
+        if let Some(thread) = self.reader.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -567,6 +733,240 @@ fn single_program_killed_by_signal_passes_137() {
     assert_eq!(running.wait(), 137);
 }
 
+/// Whole process group (negative pid) liveness probe via `kill -0`.
+#[cfg(unix)]
+fn process_group_alive(pgid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn single_pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Extract the pid following `key` in the accumulated output.
+#[cfg(unix)]
+fn keyed_pid(text: &str, key: &str) -> u32 {
+    text.split_once(key)
+        .and_then(|(_, rest)| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .unwrap_or_else(|| panic!("pid after {key:?} in output:\n{text}"))
+}
+
+/// Single program under a pty: the child gets the pty size, stdin bytes are
+/// forwarded to the program, and resizing the outer terminal (SIGWINCH) is
+/// forwarded as a pty resize visible to `stty size`. Single default writes
+/// nothing to disk.
+#[cfg(unix)]
+#[test]
+fn pty_single_program_forwards_stdin_size_and_resize() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("pty-io");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"if [ -t 0 ] && [ -t 1 ]; then echo tty=1; fi; stty size; read line; echo got:$line; i=0; while [ $i -lt 120 ]; do echo size:$(stty size); sleep 0.05; i=$((i+1)); done\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+    );
+    let mut run = PtyAk::spawn(&ws, &["--no-open"], 30, 100);
+    let out = run.wait_for("30 100", Duration::from_secs(10));
+    assert!(out.contains("tty=1"), "child sees a tty: {out:?}");
+    run.send(b"hello-pty\n");
+    run.wait_for("got:hello-pty", Duration::from_secs(5));
+    run.resize(41, 120);
+    run.wait_for("size:41 120", Duration::from_secs(8));
+    assert_eq!(
+        run.wait_exit(Duration::from_secs(10)),
+        0,
+        "{}",
+        run.output()
+    );
+    assert!(
+        !ws.path(".appkeeper").exists(),
+        "pty single default writes no log files"
+    );
+}
+
+/// Ctrl+C on the pty is forwarded as SIGINT to the live program group before
+/// shutdown: a program that ignores TERM but handles INT observes the INT and
+/// `ak dev` exits 130.
+#[cfg(unix)]
+#[test]
+fn pty_ctrl_c_forwards_sigint_to_program_group() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("pty-ctrlc");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"trap '' TERM; trap 'echo handled-int; exit 5' INT; echo ready; while :; do sleep 0.05; done\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\nstop_timeout = 3.0\n",
+    );
+    let mut run = PtyAk::spawn(&ws, &["--no-open"], 24, 80);
+    run.wait_for("ready", Duration::from_secs(10));
+    let started = Instant::now();
+    run.send(b"\x03");
+    assert_eq!(
+        run.wait_exit(Duration::from_secs(10)),
+        130,
+        "{}",
+        run.output()
+    );
+    assert!(
+        run.output().contains("handled-int"),
+        "SIGINT reached the program group before shutdown:\n{}",
+        run.output()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the child handled INT instead of hitting stop_timeout"
+    );
+}
+
+/// A stubborn tree (direct child and grandchild ignoring INT and TERM) is
+/// force-killed after `stop_timeout`; `ak dev` exits 130 only once the whole
+/// process group is empty, with no surviving descendants.
+#[cfg(unix)]
+#[test]
+fn pty_stubborn_tree_is_force_killed_before_130() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("pty-tree-kill");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"trap '' INT TERM; (trap '' INT TERM; sleep 30) & echo grandchild:$!; while :; do sleep 0.05; done\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\nstop_timeout = 0.5\n",
+    );
+    let mut run = PtyAk::spawn(&ws, &["-v", "--no-open"], 24, 80);
+    let out = run.wait_for("grandchild:", Duration::from_secs(10));
+    let grandchild = keyed_pid(&out, "grandchild:");
+    let started = Instant::now();
+    run.send(b"\x03");
+    assert_eq!(
+        run.wait_exit(Duration::from_secs(10)),
+        130,
+        "{}",
+        run.output()
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "must wait the stop_timeout grace before forcing"
+    );
+    assert!(
+        !single_pid_alive(grandchild),
+        "grandchild {grandchild} survived the forced kill"
+    );
+    let all = run.output();
+    let err = all.clone();
+    let direct = pid_after(&all, "[api] starting (pid ").expect("starting pid in pty output");
+    assert!(
+        !process_group_alive(direct),
+        "process group {direct} still has members after ak exited 130"
+    );
+    assert!(
+        all.contains("killing process group"),
+        "forced kill was logged:\n{all}\n{err}"
+    );
+}
+
+/// Natural exit of the direct child cleans residual grandchildren (TERM
+/// grace, then force kill) before the run is reported finished.
+#[cfg(unix)]
+#[test]
+fn pty_natural_exit_cleans_residual_descendants() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("pty-natural-clean");
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"(trap '' INT TERM; sleep 30) & echo grandchild:$!; echo direct-done; exit 0\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\nstop_timeout = 0.4\n",
+    );
+    let mut run = PtyAk::spawn(&ws, &["--no-open"], 24, 80);
+    let out = run.wait_for("grandchild:", Duration::from_secs(10));
+    let grandchild = keyed_pid(&out, "grandchild:");
+    assert_eq!(
+        run.wait_exit(Duration::from_secs(10)),
+        0,
+        "{}",
+        run.output()
+    );
+    assert!(
+        !single_pid_alive(grandchild),
+        "residual grandchild {grandchild} was left alive after natural exit"
+    );
+    let all = run.output();
+    let direct = pid_after(&all, "[api] starting (pid ").expect("starting pid in pty output");
+    assert!(
+        !process_group_alive(direct),
+        "process group {direct} still has members after natural exit"
+    );
+}
+
+/// Multi-program shutdown stops whole trees in reverse start order; each
+/// program's stubborn grandchild is force-killed with its group and the run
+/// exits 130.
+#[cfg(unix)]
+#[test]
+fn multi_program_sigterm_reaps_grandchildren_in_reverse_order() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("multi-tree");
+    ws.decl(
+        "[program.web]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"(trap '' INT TERM; sleep 30) & echo web-ready:$!; while :; do sleep 0.05; done\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\nstop_timeout = 0.4\n\
+         \n[program.worker]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"(trap '' INT TERM; sleep 30) & echo worker-ready:$!; while :; do sleep 0.05; done\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\nstop_timeout = 0.4\n\
+         depends_on = [\"web\"]\n",
+    );
+    let running = ws.start(&[]);
+    let out = ws.wait_stream("ak.out", "worker-ready:", Duration::from_secs(10));
+    let web_grandchild = keyed_pid(&out, "web-ready:");
+    let worker_grandchild = keyed_pid(&out, "worker-ready:");
+    let err = ws.wait_stream("ak.err", "[worker] starting (pid ", Duration::from_secs(5));
+    let web_pid = pid_after(&err, "[web] starting (pid ").expect("web starting pid");
+    let worker_pid = pid_after(&err, "[worker] starting (pid ").expect("worker starting pid");
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
+    let err = ws.read("ak.err");
+    let worker_stop = err.find("[worker] stopping").expect(&err);
+    let web_stop = err.find("[web] stopping").expect(&err);
+    assert!(worker_stop < web_stop, "reverse start order:\n{err}");
+    for (label, grandchild, direct) in [
+        ("web", web_grandchild, web_pid),
+        ("worker", worker_grandchild, worker_pid),
+    ] {
+        assert!(
+            !single_pid_alive(grandchild),
+            "{label} grandchild {grandchild} survived"
+        );
+        assert!(
+            !process_group_alive(direct),
+            "{label} process group {direct} still has members"
+        );
+    }
+}
+
 // -- exit-code matrix ----------------------------------------------------------
 
 #[test]
@@ -805,7 +1205,7 @@ fn rust_log_enables_logs_and_overrides_verbose() {
         Command::new(bin())
             .current_dir(&ws.root)
             .arg("dev")
-            .args(args)
+            .args(no_open_args(args))
             .env("RUST_LOG", filter)
             .stdin(Stdio::null())
             .output()
@@ -842,6 +1242,7 @@ fn verbose_does_not_leak_rust_log_into_the_child_environment() {
     let out = Command::new(bin())
         .current_dir(&ws.root)
         .arg("dev")
+        .arg("--no-open")
         .arg("-v")
         .env_remove("RUST_LOG")
         .stdin(Stdio::null())
@@ -1142,6 +1543,7 @@ fn builtin_vars_curdir_pwd_user() {
     let out = Command::new(bin())
         .current_dir(&caller_cwd)
         .arg("dev")
+        .arg("--no-open")
         .args(["-f", decl.to_str().unwrap()])
         .stdin(Stdio::null())
         .output()
@@ -1221,6 +1623,7 @@ fn builtin_user_is_omitted_when_the_environment_has_none() {
     let out = Command::new(bin())
         .current_dir(&ws.root)
         .arg("dev")
+        .arg("--no-open")
         .env_remove("USER")
         .env_remove("LOGNAME")
         .stdin(Stdio::null())
@@ -1253,6 +1656,7 @@ fn declared_name_may_differ_from_directory() {
     let out = Command::new(bin())
         .current_dir(&root)
         .arg("dev")
+        .arg("--no-open")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1260,13 +1664,14 @@ fn declared_name_may_differ_from_directory() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 }
 
-/// Single program under a real pseudo-terminal: with the console on (the
-/// default) stdout is a pipe (not a TTY) and the output still appears on the
-/// terminal; `--no-webui` keeps the inherited stdio/TTY. Linux-only: the
-/// check rides util-linux `script`.
+/// Single program under a real pseudo-terminal: `ak dev`'s stdin and stdout
+/// are both TTYs, so `DevSingle` uses a pty — with the console on (default)
+/// and with `--no-webui` alike. The child detects TTYs, output is echoed raw
+/// without a prefix, and the default still writes nothing to disk. Linux-only:
+/// the harness rides util-linux `script`.
 #[cfg(target_os = "linux")]
 #[test]
-fn single_program_stdout_tty_depends_on_the_console() {
+fn single_program_uses_pty_when_ak_stdio_is_a_terminal() {
     if skip_if_root() {
         return;
     }
@@ -1286,7 +1691,7 @@ fn single_program_stdout_tty_depends_on_the_console() {
     std::fs::write(
         &decl,
         "[program.api]\ncommand = \"sh\"\n\
-         args = [\"-c\", \"if [ -t 1 ]; then echo stdout_is_tty=1; else echo stdout_is_tty=0; fi; echo visible-line; sleep 0.1\"]\n\
+         args = [\"-c\", \"if [ -t 0 ] && [ -t 1 ]; then echo isatty=1; else echo isatty=0; fi; echo visible-line; sleep 0.1\"]\n\
          startsecs = 0.0\nrestart = \"no\"\n",
     )
     .unwrap();
@@ -1294,7 +1699,12 @@ fn single_program_stdout_tty_depends_on_the_console() {
         let cmd = if extra.is_empty() {
             format!("{} dev -f {} --no-open", bin().display(), decl.display())
         } else {
-            format!("{} dev -f {} {}", bin().display(), decl.display(), extra)
+            format!(
+                "{} dev -f {} {} --no-open",
+                bin().display(),
+                decl.display(),
+                extra
+            )
         };
         Command::new("script")
             .args(["-q", "-e", "-c", &cmd, "/dev/null"])
@@ -1302,47 +1712,102 @@ fn single_program_stdout_tty_depends_on_the_console() {
             .output()
             .expect("run script")
     };
-    // Default (console on): captured through a pipe, output still echoed raw.
-    let out = run("");
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("stdout_is_tty=0") && !stdout.contains("stdout_is_tty=1"),
-        "default capture makes stdout a pipe: {stdout:?} / {out:?}"
-    );
-    assert!(
-        stdout.contains("visible-line"),
-        "captured output is still echoed to the terminal: {stdout:?}"
-    );
+    for (label, extra) in [("default", ""), ("--no-webui", "--no-webui")] {
+        let out = run(extra);
+        assert_eq!(out.status.code(), Some(0), "{label}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("isatty=1") && !stdout.contains("isatty=0"),
+            "{label}: terminal shape uses a pty for the child: {stdout:?} / {out:?}"
+        );
+        assert!(
+            stdout.lines().any(|l| l.trim() == "visible-line"),
+            "{label}: program output is echoed raw without a prefix: {stdout:?}"
+        );
+        assert!(
+            !ws.path(".appkeeper").exists(),
+            "{label}: default dev writes nothing to disk"
+        );
+    }
+}
 
-    // --no-webui: inherited stdio, the child detects a TTY.
-    let out = run("--no-webui");
+/// Terminal shape: `ak dev` switches its own terminal to non-canonical,
+/// no-echo mode while keeping ISIG (Ctrl+C still reaches `ak dev`), and
+/// restores the exact attributes when the program exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_terminal_enters_raw_keeps_isig_and_restores() {
+    if skip_if_root() {
+        return;
+    }
+    if Command::new("script")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| !s.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipping: util-linux `script` is unavailable");
+        return;
+    }
+    let ws = Ws::new("pty-termios");
+    let ready = ws.path("ready");
+    let mid = ws.path("terminal-mid");
+    let decl = ws.decl(&format!(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"touch '{}'; sleep 0.4; exit 0\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n",
+        ready.display()
+    ));
+    let cmd = format!(
+        "before=$(stty -g); \
+         ( while [ ! -e '{}' ]; do sleep 0.02; done; stty -a < /dev/tty > '{}' ) & \
+         '{}' dev -f '{}' --no-open; rc=$?; wait; after=$(stty -g); \
+         if [ \"$before\" = \"$after\" ]; then echo termios-restored=$rc; \
+         else echo termios-changed=$rc; fi",
+        ready.display(),
+        mid.display(),
+        bin().display(),
+        decl.display()
+    );
+    let out = Command::new("script")
+        .args(["-q", "-e", "-c", &cmd, "/dev/null"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run script");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("stdout_is_tty=1"),
-        "--no-webui keeps the child's TTY: {stdout:?} / {out:?}"
+        stdout.contains("termios-restored=0"),
+        "the terminal attributes are restored on exit: {stdout:?} / {out:?}"
+    );
+    let mid_text = std::fs::read_to_string(&mid).expect("mid-run stty -a output");
+    let tokens: Vec<&str> = mid_text.split_whitespace().collect();
+    assert!(
+        tokens.contains(&"-icanon") && tokens.contains(&"-echo"),
+        "ak dev enters non-canonical no-echo mode while running: {mid_text:?}"
     );
     assert!(
-        stdout.contains("visible-line"),
-        "the passthrough output still appears: {stdout:?}"
+        tokens.contains(&"isig"),
+        "ISIG stays enabled so Ctrl+C reaches ak dev: {mid_text:?}"
     );
 }
 
-/// Single program with the console on: stdin still inherits `ak dev`'s stdin
-/// (only stdout/stderr are captured).
+/// Non-TTY single program: stdin is inherited, stdout/stderr are pipes with
+/// raw echo, the child sees `isatty=false` on every stdio fd, and the exit
+/// code is still passed through.
 #[test]
-fn default_capture_still_inherits_stdin() {
+fn non_tty_single_program_reports_isatty_false_and_inherits_stdin() {
     if skip_if_root() {
         return;
     }
     let ws = Ws::new("stdin");
     ws.decl(
         "[program.api]\ncommand = \"sh\"\n\
-         args = [\"-c\", \"read line; echo got:$line\"]\n\
+         args = [\"-c\", \"if [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; then echo isatty=1; else echo isatty=0; fi; read line; echo got:$line; exit 7\"]\n\
          startsecs = 0.0\nrestart = \"no\"\n",
     );
-    use std::io::Write;
     let mut child = Command::new(bin())
         .current_dir(&ws.root)
         .args(["dev", "--no-open"])
@@ -1359,23 +1824,27 @@ fn default_capture_still_inherits_stdin() {
         .unwrap();
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("wait ak dev");
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.status.code(), Some(7), "exit code passthrough: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("got:hello-stdin"),
+        stdout.contains("isatty=0") && !stdout.contains("isatty=1"),
+        "non-tty child sees pipes: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("got:hello-stdin"),
         "the child read the inherited stdin: {out:?}"
     );
 }
 
-/// `log` tables are unsupported in this mode and custom actions run only
-/// through the dev console: the log table gets exactly one stderr note, the
-/// actions note says where they run (add-dev-webui), nothing runs unasked and
-/// no log file is written (task 3.4).
+/// The `log` table is honored (not ignored) in dev; custom actions run only
+/// through the dev console: the actions note appears once, nothing runs
+/// unasked, and with the default `file = false` no log file is written.
 #[test]
-fn ignored_log_and_action_features_are_announced_once() {
+fn log_table_is_honored_and_actions_are_announced_once() {
     if skip_if_root() {
         return;
     }
-    let ws = Ws::new("ignore");
+    let ws = Ws::new("log-actions");
     let marker = ws.path("action-ran");
     ws.decl(&format!(
         "[app]\nlog = {{ keep = 3 }}\n\n\
@@ -1384,15 +1853,12 @@ fn ignored_log_and_action_features_are_announced_once() {
          [program.api.action.ping]\ncommand = \"touch '{}'\"\n",
         marker.display()
     ));
-    let out = ws.run(&[]);
+    let out = ws.run(&["--no-open"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr
-            .matches("`log` tables (rotation) are ignored")
-            .count(),
-        1,
-        "{stderr}"
+    assert!(
+        !stderr.contains("`log` tables") && !stderr.contains("are ignored"),
+        "the log table is no longer announced as ignored: {stderr}"
     );
     assert_eq!(
         stderr
@@ -1402,11 +1868,242 @@ fn ignored_log_and_action_features_are_announced_once() {
         "{stderr}"
     );
     assert!(!marker.exists(), "a declared action must not run");
-    let entries: Vec<_> = std::fs::read_dir(&ws.root)
+    let mut entries: Vec<_> = std::fs::read_dir(&ws.root)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    entries.sort();
     assert_eq!(entries, [DECLARATION_FILE], "no log file was created");
+}
+
+/// Dev defaults to `log.file = false`: rotation keys are accepted but produce
+/// no file, no archive and no ignore note; `file = false` behaves the same.
+#[cfg(unix)]
+#[test]
+fn dev_log_file_default_and_false_write_no_files() {
+    if skip_if_root() {
+        return;
+    }
+    for (tag, log_table) in [
+        ("default", "log = { max_size = \"1KB\", keep = 1 }"),
+        (
+            "off",
+            "log = { file = false, max_size = \"1KB\", keep = 1 }",
+        ),
+    ] {
+        let ws = Ws::new(&format!("log-off-{tag}"));
+        for d in ["apps", "state", "logs"] {
+            std::fs::create_dir_all(ws.path(d)).unwrap();
+        }
+        let cfg = ws.path("daemon.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[daemon]\napp_dir = \"{}\"\nstate_dir = \"{}\"\nlog_dir = \"{}\"\n\
+                 socket = \"{}\"\n\n[app-default]\nstartsecs = 0.0\n",
+                ws.path("apps").display(),
+                ws.path("state").display(),
+                ws.path("logs").display(),
+                ws.path("ak.sock").display()
+            ),
+        )
+        .unwrap();
+        ws.decl(&format!(
+            "[program.api]\ncommand = \"sh\"\n\
+             args = [\"-c\", \"i=0; while [ $i -lt 40 ]; do echo line-$i-xxxxxxxxxxxxxxxx; i=$((i+1)); done\"]\n\
+             startsecs = 0.0\nrestart = \"no\"\n{log_table}\n"
+        ));
+        let out = ws.run(&["-c", cfg.to_str().unwrap(), "--no-open"]);
+        assert_eq!(out.status.code(), Some(0), "{tag}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("line-39-"), "{tag}: {stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("ignored"), "{tag}: {stderr}");
+        assert!(
+            !ws.path(".appkeeper").exists(),
+            "{tag}: default/file=false writes no log directory"
+        );
+        for d in ["apps", "state", "logs"] {
+            let count = std::fs::read_dir(ws.path(d)).unwrap().count();
+            assert_eq!(count, 0, "{tag}: {d} stays empty");
+        }
+    }
+}
+
+/// `log.file = true` writes `{declaration dir}/.appkeeper/logs/{name}.out.log`
+/// and rotates archives (`.1.gz`, keep = 1) while leaving the daemon `log_dir`
+/// untouched.
+#[cfg(unix)]
+#[test]
+fn dev_log_file_true_writes_beside_declaration_and_rotates() {
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("log-file-on");
+    for d in ["apps", "state", "logs"] {
+        std::fs::create_dir_all(ws.path(d)).unwrap();
+    }
+    let cfg = ws.path("daemon.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[daemon]\napp_dir = \"{}\"\nstate_dir = \"{}\"\nlog_dir = \"{}\"\n\
+             socket = \"{}\"\n\n[app-default]\nstartsecs = 0.0\n",
+            ws.path("apps").display(),
+            ws.path("state").display(),
+            ws.path("logs").display(),
+            ws.path("ak.sock").display()
+        ),
+    )
+    .unwrap();
+    ws.decl(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"i=0; while [ $i -lt 80 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); sleep 0.01; done\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\
+         log = { file = true, max_size = \"1KB\", keep = 1 }\n",
+    );
+    let out = ws.run(&["-c", cfg.to_str().unwrap(), "--no-open"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ignored"), "{stderr}");
+
+    let dir = ws.path(".appkeeper").join("logs");
+    let current = dir.join("api.out.log");
+    assert!(
+        current.exists(),
+        "current log file at {}",
+        current.display()
+    );
+    let text = std::fs::read_to_string(&current).unwrap();
+    assert!(
+        text.contains("line-79-"),
+        "newest lines in current: {text:?}"
+    );
+    let archive = dir.join("api.out.log.1.gz");
+    assert!(
+        archive.exists(),
+        "rotation produced the .1.gz archive under {}",
+        dir.display()
+    );
+    assert!(
+        !dir.join("api.out.log.2.gz").exists(),
+        "keep = 1 bounds the archives"
+    );
+    // The archive is a real gzip file with earlier log content.
+    {
+        use std::io::Read;
+        let file = std::fs::File::open(&archive).unwrap();
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(file)
+            .read_to_string(&mut text)
+            .expect("archive decompresses");
+        assert!(
+            text.contains("line-"),
+            "archive holds rotated lines: {text:?}"
+        );
+    }
+    // The daemon's configured dirs were never touched.
+    for d in ["apps", "state", "logs"] {
+        let count = std::fs::read_dir(ws.path(d)).unwrap().count();
+        assert_eq!(count, 0, "daemon {d} dir stays empty");
+    }
+}
+
+/// The dev web console log view reads the in-memory ring (query + follow),
+/// independent of whether `log.file = true` also writes files.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_console_ring_query_and_follow_work_with_log_file() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    if skip_if_root() {
+        return;
+    }
+    let ws = Ws::new("log-file-console");
+    let trigger = ws.path("follow-trigger");
+    ws.decl(&format!(
+        "[program.api]\ncommand = \"sh\"\n\
+         args = [\"-c\", \"echo first-line; while [ ! -e '{}' ]; do sleep 0.05; done; echo follow-line; sleep 30\"]\n\
+         startsecs = 0.0\nrestart = \"no\"\n\
+         log = {{ file = true, max_size = \"1KB\", keep = 1 }}\n",
+        trigger.display()
+    ));
+    let running = ws.start(&["--no-open"]);
+    let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
+    let (base, token) = dev_console_parts(&err);
+    let cookie = dev_session(&base, &token);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines = log_lines(&dev_logs(&base, &cookie, "api", "out"));
+        if lines.iter().any(|l| l == "first-line") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ring query did not see first-line: {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    // The file sink is active at the same time.
+    assert!(ws.path(".appkeeper/logs/api.out.log").exists());
+
+    let ws_url = base.replacen("http://", "ws://", 1) + "/ws";
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+            ws_url.as_str(),
+        )
+        .expect("ws request");
+    request
+        .headers_mut()
+        .insert("Cookie", cookie.parse().expect("cookie header"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws connect");
+    let action = serde_json::json!({
+        "action": "subscribe", "program": "api", "stream": "out"
+    });
+    socket
+        .send(ClientMessage::Binary(
+            serde_json::to_vec(&action).unwrap().into(),
+        ))
+        .await
+        .expect("subscribe send");
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut triggered = false;
+    while tokio::time::Instant::now() < deadline && !collected.contains("follow-line") {
+        let msg = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .expect("a ws frame arrives")
+            .expect("stream stays open")
+            .unwrap();
+        let data = msg.into_data();
+        if data.first() != Some(&3) || data.len() < 4 {
+            continue;
+        }
+        let name_len = u16::from_be_bytes([data[1], data[2]]) as usize;
+        if data.len() < 3 + name_len + 1 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&data[3 + name_len + 1..]);
+        collected.push_str(&text);
+        if !triggered && collected.contains("first-line") {
+            triggered = true;
+            std::fs::write(&trigger, "").unwrap();
+        }
+    }
+    assert!(
+        collected.contains("first-line"),
+        "ring tail was replayed: {collected:?}"
+    );
+    assert!(
+        collected.contains("follow-line"),
+        "new line was followed: {collected:?}"
+    );
+    let _ = socket.close(None).await;
+    signal(running.pid(), "TERM");
+    assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
 }
 
 /// The bootstrap URL `ak dev` prints on stderr: `(base, token)`.
@@ -1523,8 +2220,8 @@ fn dev_log_buffer_bytes_follow_the_declaration_and_app_default() {
     let running = ws.start(&["-c", cfg.to_str().unwrap(), "--no-open"]);
     let err = ws.wait_stream("ak.err", "ak: dev webui: ", Duration::from_secs(10));
     assert!(
-        !err.contains("`log` tables (rotation) are ignored"),
-        "log.buffer_size alone is not an ignored rotation field: {err}"
+        !err.contains("`log` tables") && !err.contains("ignored"),
+        "the log table is no longer ignored: {err}"
     );
     let (base, token) = dev_console_parts(&err);
     let cookie = dev_session(&base, &token);
@@ -1578,9 +2275,8 @@ fn dev_log_buffer_bytes_follow_the_declaration_and_app_default() {
     signal(running.pid(), "TERM");
     assert_eq!(running.wait(), 130, "{:?}", ws.read("ak.err"));
     assert!(
-        !ws.read("ak.err")
-            .contains("`log` tables (rotation) are ignored"),
-        "no rotation ignore note is printed for log.buffer_size: {}",
+        !ws.read("ak.err").contains("ignored"),
+        "no ignore note is printed: {}",
         ws.read("ak.err")
     );
     for path in ["apps", "state", "logs", "ak.sock"] {
